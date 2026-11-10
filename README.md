@@ -25,6 +25,13 @@ task is not replayed on resume or native navigation. Prompt text is task input,
 not a Pi slash command or `@file` argument.
 Ctrl-C reaches Pi. Ctrl-] only disconnects the terminal.
 
+Detached sessions shut down gracefully after 30 continuous minutes of genuine
+idleness. Attached sessions, active work, and live approvals/dialogs are exempt;
+terminal silence alone is not idle. Workspace files and the saved conversation
+remain. Reopen a stopped session with `pact resume 42`; `pact attach 42` is live-only
+and gives the resume command if it has stopped. Opening never replays a prompt.
+`pact sessions show 42` exposes the stop reason and time.
+
 Configure providers on the host in `~/.pi/agent/auth.json` and
 `~/.pi/agent/models.json`. Pact snapshots these files for every new execution;
 host Pi settings, extensions, and packages are not copied. API keys and ChatGPT

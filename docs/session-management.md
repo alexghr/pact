@@ -79,6 +79,35 @@ The daemon prevents a resume request from creating a second execution of an
 already live session. It adds no cross-daemon writer exclusion, durable input
 queue, or catalogue schema. See the README for commands.
 
+## Detached idle shutdown
+
+The daemon stops an execution after 30 continuous minutes both detached and
+semantically idle. Attachment, new work, pending host calls (including approvals),
+and unknown activity reset eligibility. A completed answer waiting for ordinary
+input is idle, whether or not the operator has read it. Terminal output and
+catalogue update times are not activity signals.
+
+Each execution has its own private `/harness/activity` handler. Ordered native
+reports carry a work revision, so a missed busy report still resets the interval
+on the next idle report. A reporting gap longer than five seconds also resets it.
+The next idle report after the deadline reserves shutdown under the same lock
+that admits terminal attachments. Pi rechecks its current state before accepting;
+new work declines the offer and starts a fresh idle period. During the reservation,
+attach/resume reports stopping rather than admitting input or another execution.
+
+Only acknowledged native shutdown permits escalation: Pi gets 20 seconds to exit,
+then the daemon cancels the run and performs its existing bounded resource cleanup.
+An unacknowledged offer is uncertain, not permission to kill potentially active
+work. It is logged and exposed in attachment errors; a later native report can
+clear it. Cleanup failures remain in the execution outcome and daemon diagnostics.
+The latest execution records `stopReason: "detachedIdle"` and `stoppedAt` (Unix
+milliseconds); resuming creates a new execution with neither field set.
+
+Workspace files and private native state are retained. `attach ID` stays live-only
+and directs a stopped session to `pact resume ID`. Resume cannot create another execution
+until the old run's cleanup finishes; it does not replay input.
+There is no automatic pruning or shared-Nix collection.
+
 ## Backend binding
 
 Each session starts with an empty `BackendRef`. The adapter reports the first
@@ -117,7 +146,7 @@ been removed.
 - `internal/state`: SQLite connections, migrations, transactions, and record
   queries/updates for sessions, workspaces, storage, executions, and bindings.
   It does not inspect paths or manage directories.
-- `internal/harness`: Pact-owned launch intent and binding payload.
+- `internal/harness`: Pact-owned launch intent, binding and activity/control payloads.
   Native protocol shapes stay inside the backend adapter.
 - `internal/pi`: native state/configuration mounts, login projection, CLI
   invocation, MCP registration, and binding publication through a Pi extension.

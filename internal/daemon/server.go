@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/docker"
@@ -115,6 +116,7 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 					}
 					if err == nil {
 						current = newLiveSession()
+						current.id = run.Record.ID
 						req.SessionID = run.Record.ID
 						sessions[req.SessionID] = current
 						workers.Go(func() { current.run(ctx, run, req.Size) })
@@ -123,7 +125,22 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 			}
 			mu.Unlock()
 			if err == nil && current == nil {
-				err = fmt.Errorf("session %d is not owned by this daemon", req.SessionID)
+				saved, lookupErr := store.Session(ctx, req.SessionID)
+				switch {
+				case errors.Is(lookupErr, sql.ErrNoRows):
+					err = fmt.Errorf("unknown session %d", req.SessionID)
+				case lookupErr != nil:
+					err = lookupErr
+				case saved.Status == "starting" || saved.Status == "running":
+					err = fmt.Errorf("session %d is unavailable in this daemon; reopen it with pact resume %d", req.SessionID, req.SessionID)
+				default:
+					err = stoppedSession(req.SessionID)
+				}
+			}
+			if err == nil {
+				current.mu.Lock()
+				err = current.openError()
+				current.mu.Unlock()
 			}
 			if err != nil {
 				_ = encoder.Encode(response{Error: err.Error()})
@@ -162,6 +179,9 @@ func resumeTarget(ctx context.Context, store *state.Store, sessions map[int64]*l
 		}
 	} else {
 		saved, err = store.Session(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = fmt.Errorf("unknown session %d", id)
+		}
 	}
 	if err != nil {
 		return 0, nil, err
@@ -179,6 +199,7 @@ func resumeTarget(ctx context.Context, store *state.Store, sessions map[int64]*l
 
 type liveSession struct {
 	mu        sync.Mutex
+	id        int64
 	input     chan []byte
 	output    []byte
 	client    chan []byte
@@ -186,13 +207,37 @@ type liveSession struct {
 	err       error
 	container string
 	size      docker.TerminalSize
+
+	sequence        uint64
+	revision        uint64
+	checkTimer      *time.Timer
+	stopFailure     error
+	pendingCalls    int
+	idleSince       time.Time
+	lastReport      time.Time
+	idleTimeout     time.Duration
+	shutdownTimeout time.Duration
+	checking        bool
+	stopping        bool
+	shutdown        chan struct{}
 }
 
 func newLiveSession() *liveSession {
-	return &liveSession{input: make(chan []byte, 64), done: make(chan struct{})}
+	return &liveSession{
+		input: make(chan []byte, 64), done: make(chan struct{}), shutdown: make(chan struct{}),
+		idleTimeout: 30 * time.Minute, shutdownTimeout: 20 * time.Second,
+	}
 }
 
 func (s *liveSession) run(ctx context.Context, run *session.Session, size docker.TerminalSize) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	exited := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		s.awaitShutdown(exited, cancel)
+	}()
 	input, writer := io.Pipe()
 	inputCtx, stopInput := context.WithCancel(ctx)
 	inputDone := make(chan struct{})
@@ -205,6 +250,7 @@ func (s *liveSession) run(ctx context.Context, run *session.Session, size docker
 	s.mu.Unlock()
 	err := run.StartTerminal(ctx, session.Terminal{
 		Stdin: input, Stdout: s, Stderr: s, Size: size,
+		Report: s.report, Pending: s.pending,
 		Ready: func(id string) {
 			s.mu.Lock()
 			s.container = id
@@ -213,23 +259,37 @@ func (s *liveSession) run(ctx context.Context, run *session.Session, size docker
 			_ = docker.ResizeTerminal(ctx, id, size)
 		},
 	})
+	close(exited)
+	<-shutdownDone
 	_ = input.Close()
 	stopInput()
 	<-inputDone
 	_ = writer.Close()
-	err = errors.Join(err, run.Cleanup())
+	s.mu.Lock()
+	stopReason := ""
+	if s.checking {
+		stopReason = "detachedIdle"
+		if !s.stopping {
+			err = errors.Join(err, errors.New("native idle shutdown exited without acknowledgement"))
+		}
+	}
+	s.mu.Unlock()
+	err = errors.Join(err, run.Cleanup(err, stopReason))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Pact session %d ended with error: %v\n", run.Record.ID, err)
 	}
 	s.mu.Lock()
 	s.err = err
+	if s.checkTimer != nil {
+		s.checkTimer.Stop()
+	}
 	close(s.done)
 	s.mu.Unlock()
 }
 
 // Input delivery belongs to the session, not the connection reader. A stalled
 // native stdin must not prevent the reader from noticing client disconnection.
-func (s *liveSession) copyInput(ctx context.Context, writer *io.PipeWriter) {
+func (s *liveSession) copyInput(ctx context.Context, writer io.Writer) {
 	for {
 		select {
 		case data := <-s.input:
@@ -266,10 +326,15 @@ func (s *liveSession) Write(data []byte) (int, error) {
 
 func (s *liveSession) attach(ctx context.Context, decoder *json.Decoder, encoder *json.Encoder, size docker.TerminalSize) error {
 	s.mu.Lock()
+	if err := s.openError(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	if s.client != nil {
 		s.mu.Unlock()
 		return errors.New("session already has an attached terminal")
 	}
+	s.idleSince = time.Time{}
 	updates := make(chan []byte, 64)
 	s.client = updates
 	history := append([]byte(nil), s.output...)
@@ -278,6 +343,7 @@ func (s *liveSession) attach(ctx context.Context, decoder *json.Decoder, encoder
 		s.mu.Lock()
 		if s.client == updates {
 			s.client = nil
+			s.idleSince = time.Time{}
 		}
 		s.mu.Unlock()
 	}()
@@ -336,6 +402,24 @@ func (s *liveSession) attach(ctx context.Context, decoder *json.Decoder, encoder
 			return err
 		}
 	}
+}
+
+// openError requires s.mu. Every open path, including detached resume, must
+// respect the idle-stop reservation; attachment rechecks before admitting input.
+func (s *liveSession) openError() error {
+	select {
+	case <-s.done:
+		return stoppedSession(s.id)
+	default:
+	}
+	if s.checking || s.stopping {
+		return errors.Join(fmt.Errorf("session %d is stopping; retry pact resume %d after cleanup", s.id, s.id), s.stopFailure)
+	}
+	return nil
+}
+
+func stoppedSession(id int64) error {
+	return fmt.Errorf("session %d is stopped; reopen it with pact resume %d", id, id)
 }
 
 func (s *liveSession) resize(ctx context.Context, size docker.TerminalSize) {

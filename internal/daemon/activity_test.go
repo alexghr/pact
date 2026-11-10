@@ -1,0 +1,512 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/alexghr/pact/internal/docker"
+	"github.com/alexghr/pact/internal/harness"
+	"github.com/alexghr/pact/internal/pi"
+	"github.com/alexghr/pact/internal/session"
+	"github.com/alexghr/pact/internal/state"
+)
+
+// Run the shipped integration in the real native TUI, with a PTY supplied by
+// socat instead of Docker. Attachments still use the daemon's socket protocol.
+func TestNativeDetachedIdleLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+	home, workspace := t.TempDir(), t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", home)
+	t.Setenv("NO_PROXY", "127.0.0.1")
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("PI_SKIP_VERSION_CHECK", "1")
+	type completion struct {
+		body  []byte
+		reply chan int
+	}
+	var completeCompaction atomic.Bool
+	requests := make(chan completion, 8)
+	offers := make(chan chan struct{}, 4)
+	raceEntered := make(chan struct{}, 1)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		request := completion{body: body, reply: make(chan int, 1)}
+		if completeCompaction.Load() {
+			request.reply <- http.StatusOK
+		}
+		select {
+		case requests <- request:
+		case <-r.Context().Done():
+			return
+		}
+		select {
+		case status := <-request.reply:
+			if status != http.StatusOK {
+				http.Error(w, "temporarily unavailable", status)
+				return
+			}
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Saved answer.\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(provider.Close)
+	models := fmt.Sprintf(`{"providers":{"idle-test":{"baseUrl":%q,"api":"openai-completions","apiKey":"local","models":[{"id":"test","contextWindow":32768,"maxTokens":4096,"input":["text"]}]}}}`, provider.URL)
+	if err := os.WriteFile(filepath.Join(home, "models.json"), []byte(models), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(`{"compaction":{"keepRecentTokens":1}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.Open(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	saved, err := store.CreateSession(ctx, state.Workspace{Path: workspace, Status: "ready"}, state.Session{Backend: "pi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/race" {
+			raceEntered <- struct{}{}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var value harness.Binding
+		if json.NewDecoder(r.Body).Decode(&value) != nil || store.BindBackendRef(r.Context(), saved.ID, value.BackendRef) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(binding.Close)
+	file := filepath.Join(workspace, "unfinished")
+	if err := os.WriteFile(file, []byte("retain this workspace"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise final-boundary continuation and work queued by a later settled
+	// handler, rather than equating the first agent_end with idle.
+	continuations := filepath.Join(t.TempDir(), "continuations.ts")
+	if err := os.WriteFile(continuations, fmt.Appendf(nil, `export default function(pi) {
+		let continued = false, queued = false;
+		pi.on("agent_before_settle", (event) => {
+			if (continued) return;
+			continued = true;
+			return { entries: [...event.entries, { type: "custom_message", customType: "continue", content: "Continue once.", display: false }], continue: true };
+		});
+		pi.on("agent_settled", () => {
+			if (!queued) { queued = true; pi.sendUserMessage("Queued continuation."); }
+		});
+		pi.registerCommand("idle-dialog", { handler: async (_args, ctx) => { await ctx.ui.input("Live decision"); } });
+		pi.registerCommand("idle-race", { handler: () => { pi.sendUserMessage("Racing native input."); void fetch(%q); } });
+	}`, binding.URL+"/race"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	type observation struct {
+		harness.Activity
+		shutdown bool
+	}
+	var native *liveSession
+	start := func(current *liveSession, options harness.Options, extra string) (<-chan observation, <-chan error) {
+		t.Helper()
+		native = current
+		observed := make(chan observation, 128)
+		terminal := session.Terminal{Report: func(activity harness.Activity) (harness.Control, error) {
+			control, err := current.report(activity)
+			observed <- observation{activity, control.Shutdown}
+			if control.Shutdown {
+				release := make(chan struct{})
+				offers <- release
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			return control, err
+		}}
+		activity := httptest.NewServer(http.HandlerFunc(terminal.ServeActivity))
+		t.Cleanup(activity.Close)
+		options.ActivityURL = activity.URL
+		extension, err := pi.WriteExtension(t.TempDir(), options, binding.URL, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"pi", "--model", "idle-test/test", "--thinking", "off", "--extension", extension}
+		if extra != "" {
+			args = append(args, "--extension", extra)
+		}
+		if options.BackendRef != "" {
+			args = append(args, "--session", options.BackendRef)
+		}
+		input, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputCtx, stopInput := context.WithCancel(ctx)
+		inputDone := make(chan struct{})
+		go func() { defer close(inputDone); current.copyInput(inputCtx, writer) }()
+		runCtx, stopRun := context.WithCancelCause(ctx)
+		command := exec.CommandContext(runCtx, "socat", "-", "EXEC:"+strings.Join(args, " ")+",pty,setsid,ctty,rawer,echo=0")
+		command.Dir = workspace
+		command.Stdin, command.Stdout = input, current
+		var logs bytes.Buffer
+		command.Stderr = &logs
+		command.Cancel = func() error { return command.Process.Signal(syscall.SIGTERM) }
+		command.WaitDelay = 2 * time.Second
+		if err := command.Start(); err != nil {
+			t.Fatal(err)
+		}
+		shutdownDone := make(chan struct{})
+		go func() { defer close(shutdownDone); current.awaitShutdown(current.done, stopRun) }()
+		done := make(chan error, 1)
+		go func() {
+			err := command.Wait()
+			_ = input.Close()
+			stopInput()
+			<-inputDone
+			_ = writer.Close()
+			current.mu.Lock()
+			current.err = err
+			close(current.done)
+			current.mu.Unlock()
+			<-shutdownDone
+			stopRun(nil)
+			if err != nil {
+				err = fmt.Errorf("Pi TUI: %w: %s", err, logs.String())
+			}
+			done <- err
+		}()
+		t.Cleanup(func() {
+			_ = input.Close()
+			stopInput()
+			select {
+			case <-current.done:
+			case <-time.After(3 * time.Second):
+				_ = command.Process.Signal(syscall.SIGTERM)
+				<-current.done
+			}
+		})
+		return observed, done
+	}
+	await := func(observed <-chan observation, state string, minimum time.Duration) {
+		t.Helper()
+		start := time.Now()
+		for {
+			select {
+			case event := <-observed:
+				if event.shutdown || event.State == "stopping" {
+					t.Fatalf("stopped protected %s session: %+v", state, event)
+				}
+				if event.State == state && time.Since(start) >= minimum {
+					return
+				}
+			case <-ctx.Done():
+				native.mu.Lock()
+				output := string(native.output)
+				native.mu.Unlock()
+				t.Fatalf("Pi did not report %s; terminal tail: %q", state, output[max(0, len(output)-2000):])
+			}
+		}
+	}
+	current := newLiveSession()
+	nextRequest := func() completion {
+		t.Helper()
+		select {
+		case request := <-requests:
+			return request
+		case <-ctx.Done():
+			current.mu.Lock()
+			output := string(current.output)
+			current.mu.Unlock()
+			t.Fatalf("missing native provider request; terminal tail: %q", output[max(0, len(output)-3000):])
+			return completion{}
+		}
+	}
+	current.id, current.idleTimeout = saved.ID, 250*time.Millisecond
+	const original = "Remember the codename cobalt-otter."
+	observed, done := start(current, harness.Options{Prompt: original}, continuations)
+	first := nextRequest()
+	first.reply <- http.StatusServiceUnavailable
+	await(observed, "working", 2*current.idleTimeout) // Retry backoff is work.
+	second := nextRequest()
+	await(observed, "working", 2*current.idleTimeout) // Silent model call is work.
+	attachment, detached := attachNativeTest(t, ctx, current)
+	second.reply <- http.StatusOK
+	for range 2 { // Boundary continuation, then a later settled handler's queue.
+		request := nextRequest()
+		await(observed, "working", 2*current.idleTimeout)
+		request.reply <- http.StatusOK
+	}
+	await(observed, "idle", 2*current.idleTimeout) // Attached idle is exempt.
+	// A live native dialog is not an ordinary editor waiting for a follow-up.
+	if err := json.NewEncoder(attachment).Encode(request{Data: []byte("/idle-dialog\r")}); err != nil {
+		t.Fatal(err)
+	}
+	await(observed, "blocked", 0)
+	_ = attachment.Close()
+	<-detached
+	await(observed, "blocked", 2*current.idleTimeout)
+	attachment, detached = attachNativeTest(t, ctx, current)
+	if err := json.NewEncoder(attachment).Encode(request{Data: []byte("decision\r")}); err != nil {
+		t.Fatal(err)
+	}
+	await(observed, "idle", 0)
+	_ = attachment.Close()
+	<-detached
+	awaitOffer := func() chan struct{} {
+		t.Helper()
+		for {
+			select {
+			case event := <-observed:
+				if event.shutdown {
+					return <-offers
+				}
+			case <-ctx.Done():
+				t.Fatal("idle deadline did not request shutdown")
+			}
+		}
+	}
+	release := awaitOffer()
+	if err := current.attach(ctx, nil, nil, docker.TerminalSize{}); err == nil || !strings.Contains(err.Error(), "is stopping") {
+		t.Fatalf("deadline admitted an attachment: %v", err)
+	}
+	// Input already in transit can reach Pi after detach. Hold the expiry reply
+	// until native input starts, proving that Pi rejects this stale idle offer.
+	current.input <- []byte("/idle-race\r")
+	select {
+	case <-raceEntered:
+	case <-ctx.Done():
+		t.Fatal("native input did not race the deadline")
+	}
+	close(release)
+	racing := nextRequest()
+	await(observed, "working", 2*current.idleTimeout)
+	racing.reply <- http.StatusOK
+	close(awaitOffer())
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		current.mu.Lock()
+		output, stopping, checking := string(current.output), current.stopping, current.checking
+		current.mu.Unlock()
+		t.Fatalf("detached idle Pi did not shut down (checking=%t stopping=%t); terminal tail: %q", checking, stopping, output[max(0, len(output)-2000):])
+	}
+	current.mu.Lock()
+	stopped := current.stopping
+	current.mu.Unlock()
+	if !stopped {
+		t.Fatal("Pi exited without acknowledging native idle shutdown")
+	}
+	saved, err = store.Session(ctx, saved.ID)
+	if err != nil || saved.BackendRef == "" {
+		t.Fatalf("lost saved conversation: %+v, %v", saved, err)
+	}
+	_, target, err := resumeTarget(ctx, store, map[int64]*liveSession{saved.ID: current}, saved.ID)
+	if err != nil || target != nil {
+		t.Fatalf("stopped execution is not reopenable: %p, %v", target, err)
+	}
+	if err := current.attach(ctx, nil, nil, docker.TerminalSize{}); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("pact resume %d", saved.ID)) {
+		t.Fatalf("stopped attachment did not explain how to reopen: %v", err)
+	}
+	resumed := newLiveSession()
+	resumed.id, resumed.idleTimeout = saved.ID, current.idleTimeout
+	attachment, detached = attachNativeTest(t, ctx, resumed)
+	observed, _ = start(resumed, harness.Options{BackendRef: saved.BackendRef}, "")
+	await(observed, "idle", 2*resumed.idleTimeout)
+	select {
+	case <-requests:
+		t.Fatal("reopening replayed a prompt")
+	default:
+	}
+	if _, err := current.report(harness.Activity{Sequence: 1 << 50, State: "stopping"}); err == nil {
+		t.Fatal("old execution accepted a late activity report")
+	}
+	if err := json.NewEncoder(attachment).Encode(request{Data: []byte("/reload\r")}); err != nil {
+		t.Fatal(err)
+	}
+	await(observed, "unknown", 0)
+	await(observed, "idle", 0)
+	const followUp = "Continue with the saved codename."
+	if err := json.NewEncoder(attachment).Encode(request{Data: []byte(followUp + "\r")}); err != nil {
+		t.Fatal(err)
+	}
+	requestBody := nextRequest()
+	if bytes.Count(requestBody.body, []byte(original)) != 1 || !bytes.Contains(requestBody.body, []byte(followUp)) || !bytes.Contains(requestBody.body, []byte("Saved answer.")) {
+		t.Fatalf("resume lost or replayed the exact conversation: %s", requestBody.body)
+	}
+	requestBody.reply <- http.StatusOK
+	await(observed, "idle", 0)
+	if data, err := os.ReadFile(file); err != nil || string(data) != "retain this workspace" {
+		t.Fatalf("resume changed workspace: %q, %v", data, err)
+	}
+	if err := json.NewEncoder(attachment).Encode(request{Data: []byte("/compact\r")}); err != nil {
+		t.Fatal(err)
+	}
+	summary := nextRequest()
+	_ = attachment.Close()
+	<-detached
+	await(observed, "working", 2*resumed.idleTimeout)
+	attachment, detached = attachNativeTest(t, ctx, resumed)
+	completeCompaction.Store(true)
+	summary.reply <- http.StatusOK
+	await(observed, "idle", 0)
+	if err := json.NewEncoder(attachment).Encode(request{Data: []byte{4}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = attachment.Close()
+	<-detached
+}
+
+func TestIdleShutdownHostCallsAndEscalation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	current := newLiveSession()
+	current.idleTimeout, current.shutdownTimeout = time.Nanosecond, 10*time.Millisecond
+	var sequence uint64
+	report := func(state string) harness.Control {
+		t.Helper()
+		sequence++
+		control, err := current.report(harness.Activity{Sequence: sequence, Revision: 1, State: state})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return control
+	}
+	report("idle")
+	serviceCtx, stopService := context.WithCancel(ctx)
+	defer stopService()
+	entered := make(chan struct{}, 1)
+	terminal := session.Terminal{Pending: current.pending}
+	service := httptest.NewServer(terminal.Service(serviceCtx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- struct{}{}
+		<-r.Context().Done()
+	})))
+	defer service.Close()
+	returned := make(chan struct{}, 2)
+	invoke := func(method string) {
+		go func() {
+			defer func() { returned <- struct{}{} }()
+			request, err := http.NewRequestWithContext(ctx, method, service.URL, strings.NewReader("{}"))
+			if err == nil {
+				response, err := http.DefaultClient.Do(request)
+				if err == nil {
+					_ = response.Body.Close()
+				}
+			}
+		}()
+	}
+	invoke(http.MethodGet)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("notification stream did not arrive")
+	}
+	if !report("idle").Shutdown {
+		t.Fatal("a notification stream prevented idle shutdown")
+	}
+	report("working")
+	invoke(http.MethodPost)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("host call did not arrive")
+	}
+	if report("idle").Shutdown {
+		t.Fatal("live host call was mistaken for idle")
+	}
+	stopService()
+	<-returned
+	<-returned
+	if report("idle").Shutdown || !report("idle").Shutdown {
+		t.Fatal("host call did not reset the continuous idle interval")
+	}
+	report("working") // Decline an offer that raced new work.
+	if report("idle").Shutdown || !report("idle").Shutdown {
+		t.Fatal("new work did not start a fresh idle interval")
+	}
+	report("stopping")
+	response, err := http.Post(service.URL, "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusConflict {
+		t.Fatal("stopping execution admitted another host call")
+	}
+	forceCtx, force := context.WithCancelCause(ctx)
+	defer force(nil)
+	command := exec.CommandContext(forceCtx, "cat")
+	input, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go current.awaitShutdown(exited, force)
+	err = command.Wait()
+	close(exited)
+	cause := context.Cause(forceCtx)
+	if err == nil || cause == nil || !strings.Contains(cause.Error(), "native idle shutdown") {
+		t.Fatalf("unresponsive native shutdown was not escalated with a visible reason: %v", err)
+	}
+}
+
+func attachNativeTest(t *testing.T, ctx context.Context, current *liveSession) (net.Conn, <-chan error) {
+	t.Helper()
+	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "attach.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer listener.Close()
+		conn, err := listener.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		done <- current.attach(ctx, json.NewDecoder(conn), json.NewEncoder(conn), docker.TerminalSize{Rows: 24, Cols: 80})
+	}()
+	conn, err := net.Dial("unix", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	decoder := json.NewDecoder(conn)
+	var history response
+	if err := decoder.Decode(&history); err != nil {
+		t.Fatal(err)
+	}
+	if history.Error != "" {
+		t.Fatal(history.Error)
+	}
+	go func() {
+		for decoder.Decode(&response{}) == nil {
+		}
+	}()
+	return conn, done
+}

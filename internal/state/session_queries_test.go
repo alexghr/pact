@@ -28,7 +28,7 @@ func TestLastSession(t *testing.T) {
 	}
 	checkLast(first.ID)
 	// A previously launched session finishing later must not change the target.
-	if err := store.FinishExecution(t.Context(), second.ExecutionID, Succeeded, 0, ""); err != nil {
+	if err := store.FinishExecution(t.Context(), second.ExecutionID, Succeeded, 0, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	checkLast(first.ID)
@@ -40,8 +40,12 @@ func TestSessionListing(t *testing.T) {
 	workspace := t.TempDir()
 	first := createSession(t, store, workspace)
 	other := createSession(t, store, t.TempDir())
-	if err := store.FinishExecution(t.Context(), first.ExecutionID, Failed, 1, "original failure"); err != nil {
+	if err := store.FinishExecution(t.Context(), first.ExecutionID, Failed, 1, "original failure", "detachedIdle"); err != nil {
 		t.Fatal(err)
+	}
+	stopped, err := store.Session(t.Context(), first.ID)
+	if err != nil || stopped.StopReason != "detachedIdle" || stopped.StoppedAt < first.CreatedAt || stopped.Error != "original failure" {
+		t.Fatalf("lost stop reason, time or cleanup failure: %+v, %v", stopped, err)
 	}
 	// A subsequent execution is the displayed state, even if the first failed.
 	if _, err := store.db.ExecContext(t.Context(), `INSERT INTO executions(session_id, settings, status, created_at)
@@ -52,7 +56,7 @@ func TestSessionListing(t *testing.T) {
 	if err != nil || len(sessions) != 1 {
 		t.Fatalf("workspace listing: %v, %v", sessions, err)
 	}
-	if sessions[0].ID != first.ID || sessions[0].Status != "running" || sessions[0].Error != "" || sessions[0].Settings.Model != "continued" {
+	if sessions[0].ID != first.ID || sessions[0].Status != "running" || sessions[0].Error != "" || sessions[0].StopReason != "" || sessions[0].StoppedAt != 0 || sessions[0].Settings.Model != "continued" {
 		t.Fatalf("listing did not select latest execution: %+v", sessions[0])
 	}
 	all, err := store.Sessions(t.Context(), "")

@@ -6,6 +6,7 @@ type Options struct {
 	Effort                    string            `json:"effort,omitempty"`
 	Prompt                    string            `json:"prompt,omitempty"`
 	BackendRef                string            `json:"backendRef,omitempty"`
+	ActivityURL               string            `json:"activityURL,omitempty"`
 	MCP                       map[string]string `json:"mcp,omitempty"`
 	MCPApprovalTimeoutSeconds int               `json:"mcpApprovalTimeoutSeconds,omitempty"`
 }

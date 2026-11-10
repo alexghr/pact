@@ -106,10 +106,10 @@ func (s *Store) StartExecution(ctx context.Context, id int64) error {
 	return recordUpdate(result, err)
 }
 
-func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionStatus, exitCode int, message string) error {
+func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionStatus, exitCode int, message, stopReason string) error {
 	result, err := s.db.ExecContext(ctx,
-		"UPDATE executions SET status = ?, finished_at = ?, exit_code = ?, error = ? WHERE id = ?",
-		status, time.Now().UnixMilli(), exitCode, message, id,
+		"UPDATE executions SET status = ?, finished_at = ?, exit_code = ?, error = ?, stop_reason = ? WHERE id = ?",
+		status, time.Now().UnixMilli(), exitCode, message, stopReason, id,
 	)
 	return recordUpdate(result, err)
 }

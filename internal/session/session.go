@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
@@ -37,8 +38,10 @@ type Options struct {
 
 type Terminal struct {
 	docker.Streams
-	Size  docker.TerminalSize
-	Ready func(string)
+	Size    docker.TerminalSize
+	Ready   func(string)
+	Report  func(harness.Activity) (harness.Control, error)
+	Pending func(int) bool
 }
 
 // Session represents one execution of retained Pact state. Cleanup removes
@@ -57,7 +60,7 @@ type Session struct {
 	dindCleanup                  func() error
 	cancel                       context.CancelCauseFunc
 	started, interrupted, closed bool
-	runErr, cleanupErr           error
+	cleanupErr                   error
 }
 
 func New(ctx context.Context, store *state.Store, nix Nix, workspaceRoot string, options Options) (*Session, error) {
@@ -84,8 +87,7 @@ func Restore(ctx context.Context, store *state.Store, nix Nix, id int64, configP
 func prepare(ctx context.Context, store *state.Store, nix Nix, record state.Session, configPath string) (*Session, error) {
 	s := &Session{store: store, Record: record, nix: nix, configPath: configPath}
 	if err := prepareStorage(ctx, store, record.Storage); err != nil {
-		s.runErr = err
-		return nil, fmt.Errorf("prepare session %d: %w", record.ID, errors.Join(err, s.Cleanup()))
+		return nil, fmt.Errorf("prepare session %d: %w", record.ID, errors.Join(err, s.Cleanup(err, "")))
 	}
 	s.Record.Storage.Provisioned = true
 	return s, nil
@@ -100,7 +102,6 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	defer func() {
 		s.interrupted = parent.Err() != nil
 		runErr = errors.Join(runErr, context.Cause(ctx))
-		s.runErr = runErr
 	}()
 	settings, err := config.Load(s.configPath)
 	if err != nil {
@@ -121,6 +122,12 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	servers, err := mcpServers(settings.MCP, approvals)
 	if err != nil {
 		return err
+	}
+	for i := range servers {
+		servers[i].Handler = terminal.Service(ctx, servers[i].Handler)
+	}
+	if terminal.Report != nil {
+		servers = append(servers, hostbridge.Server{Path: "/harness/activity", Handler: http.HandlerFunc(terminal.ServeActivity)})
 	}
 	s.broker, err = gitbroker.New(s.configPath)
 	if err != nil {
@@ -185,7 +192,8 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume, harness.Options{
 		Model: s.Record.Settings.Model, Effort: s.Record.Settings.Effort, Prompt: s.prompt,
-		BackendRef: s.Record.BackendRef, MCP: mcp, MCPApprovalTimeoutSeconds: approvalTimeout,
+		BackendRef: s.Record.BackendRef, ActivityURL: s.bridge.AgentURL() + "/harness/activity",
+		MCP: mcp, MCPApprovalTimeoutSeconds: approvalTimeout,
 	})
 	if err != nil {
 		return err
@@ -210,8 +218,9 @@ func (s *Session) runContainer(ctx context.Context, config docker.ContainerConfi
 }
 
 // Cleanup releases temporary resources and records the outcome. Persistent
-// workspace files, agent state, and the shared service are retained.
-func (s *Session) Cleanup() error {
+// workspace files, agent state, and the shared service are retained. The caller
+// supplies the run outcome and any requested stop reason.
+func (s *Session) Cleanup(runErr error, stopReason string) error {
 	if s.closed {
 		return s.cleanupErr
 	}
@@ -239,7 +248,7 @@ func (s *Session) Cleanup() error {
 	if s.backendCleanup != nil {
 		s.cleanupErr = errors.Join(s.cleanupErr, s.backendCleanup())
 	}
-	outcome := errors.Join(s.runErr, s.cleanupErr)
+	outcome := errors.Join(runErr, s.cleanupErr)
 	status := state.Succeeded
 	if outcome != nil {
 		status = state.StartupFailed
@@ -256,7 +265,7 @@ func (s *Session) Cleanup() error {
 	}
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer finishCancel()
-	s.cleanupErr = errors.Join(s.cleanupErr, s.store.FinishExecution(finishCtx, s.Record.ExecutionID, status, exitCode(outcome), message))
+	s.cleanupErr = errors.Join(s.cleanupErr, s.store.FinishExecution(finishCtx, s.Record.ExecutionID, status, exitCode(outcome), message, stopReason))
 	return s.cleanupErr
 }
 

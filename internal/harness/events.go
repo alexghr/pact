@@ -6,3 +6,15 @@ package harness
 type Binding struct {
 	BackendRef string `json:"backendRef"`
 }
+
+// Activity is scoped to one execution's private bridge. Sequence orders reports
+// across asynchronous hooks and native extension reloads.
+type Activity struct {
+	Sequence uint64 `json:"sequence"`
+	Revision uint64 `json:"revision"`
+	State    string `json:"state"`
+}
+
+type Control struct {
+	Shutdown bool `json:"shutdown"`
+}

@@ -55,7 +55,7 @@ func Run(ctx context.Context, options harness.Options, instructions, bindingURL,
 		return err
 	}
 	defer os.RemoveAll(dir)
-	path, err := writeExtension(dir, options, bindingURL, authURL)
+	path, err := WriteExtension(dir, options, bindingURL, authURL)
 	if err != nil {
 		return err
 	}
@@ -88,7 +88,8 @@ func Run(ctx context.Context, options harness.Options, instructions, bindingURL,
 	return command.Run()
 }
 
-func writeExtension(dir string, options harness.Options, bindingURL, authURL string) (string, error) {
+// WriteExtension prepares the invocation-private Pi integration and its options.
+func WriteExtension(dir string, options harness.Options, bindingURL, authURL string) (string, error) {
 	data, err := json.Marshal(struct {
 		harness.Options
 		BindingURL string `json:"bindingURL"`

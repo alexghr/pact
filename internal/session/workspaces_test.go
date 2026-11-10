@@ -93,7 +93,7 @@ func TestManagedWorkspaceLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := git("status", "--porcelain") + git("rev-parse", "HEAD", "MERGE_HEAD")
-	if err := store.FinishExecution(t.Context(), a.ExecutionID, state.StartupFailed, 1, "runtime unavailable"); err != nil {
+	if err := store.FinishExecution(t.Context(), a.ExecutionID, state.StartupFailed, 1, "runtime unavailable", ""); err != nil {
 		t.Fatal(err)
 	}
 	resumed, err := restoreRecord(t.Context(), store, a.ID)
@@ -171,11 +171,11 @@ func TestResumeRetainsSettingsAndRejectsMovedWorkspace(t *testing.T) {
 	}
 	// Finishing an older run must not finish the newer one of the same session.
 	previous := &Session{Record: resumed, store: store}
-	if err := previous.Cleanup(); err != nil {
+	if err := previous.Cleanup(nil, "detachedIdle"); err != nil {
 		t.Fatal(err)
 	}
 	latest, err := store.Session(t.Context(), original.ID)
-	if err != nil || latest.ExecutionID != next.ExecutionID || latest.Status != "starting" {
+	if err != nil || latest.ExecutionID != next.ExecutionID || latest.Status != "starting" || latest.StopReason != "" || latest.StoppedAt != 0 {
 		t.Fatalf("older cleanup changed the current run: %+v, %v", latest, err)
 	}
 	if err := os.Rename(workspace, workspace+"-moved"); err != nil {

@@ -89,7 +89,7 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 	if err := json.NewDecoder(conn).Decode(&reply); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(reply.Error, "not owned by this daemon") {
+	if !strings.Contains(reply.Error, "unknown session 999") {
 		t.Fatalf("unknown session response: %+v", reply)
 	}
 	for _, id := range []int64{0, 999} {
@@ -109,7 +109,7 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 		}
 		want := "no sessions to resume"
 		if id != 0 {
-			want = "no rows"
+			want = "unknown session 999"
 		}
 		if !strings.Contains(result.Error, want) {
 			t.Fatalf("resume %d without a saved session: %+v", id, result)

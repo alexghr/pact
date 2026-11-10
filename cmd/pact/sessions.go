@@ -100,6 +100,10 @@ func showSession(ctx context.Context, args []string, output, errOut io.Writer, h
 		session.ID, session.Title, time.UnixMilli(session.UpdatedAt).UTC().Format(time.RFC3339), session.Workspace, session.Backend, session.BackendRef, session.Status)
 	fmt.Fprintf(output, "Workspace managed: %t\nWorkspace status: %s\n", session.WorkspaceManaged, session.WorkspaceStatus)
 
+	if session.StopReason != "" {
+		fmt.Fprintf(output, "Stop reason: %s\nStopped: %s\n", session.StopReason, time.UnixMilli(session.StoppedAt).UTC().Format(time.RFC3339))
+	}
+
 	if session.Error != "" {
 		fmt.Fprintln(output, "Last error:", session.Error)
 	}

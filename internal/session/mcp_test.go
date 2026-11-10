@@ -356,6 +356,25 @@ func TestMCPApprovals(t *testing.T) {
 			}
 		})
 	}
+	t.Run("execution shutdown cancels approval", func(t *testing.T) {
+		executionCtx, stopExecution := context.WithCancel(ctx)
+		defer stopExecution()
+		before := upstreamCalls.Load()
+		response := invoke(ctx, (Terminal{}).Service(executionCtx, proxy), call("create_issue"))
+		var p pending
+		select {
+		case p = <-requests:
+		case <-ctx.Done():
+			t.Fatal("missing live approval")
+		}
+		stopExecution()
+		w := awaitResponse(response)
+		data, _ := json.Marshal(approval.Response{ID: p.request.ID, Decision: "approve"})
+		p.reply <- reply{status: http.StatusOK, body: string(data)}
+		if w.Code != http.StatusServiceUnavailable || upstreamCalls.Load() != before {
+			t.Fatal("a cancelled execution dispatched a stale approval")
+		}
+	})
 	t.Run("case-sensitive arguments", func(t *testing.T) {
 		before := upstreamCalls.Load()
 		response := invoke(ctx, proxy, `{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"create_issue","arguments":{"repo":"production"},"Arguments":{"repo":"sandbox"}}}`)

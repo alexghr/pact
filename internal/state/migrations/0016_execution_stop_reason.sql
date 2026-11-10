@@ -1,0 +1,1 @@
+ALTER TABLE executions ADD COLUMN stop_reason TEXT NOT NULL DEFAULT '';

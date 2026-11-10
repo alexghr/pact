@@ -117,12 +117,34 @@ prompts or skills. Dependencies belong in the Nix closure, not a runtime npm ins
 Project skills and `.pi/extensions` use Pi's normal discovery and project trust;
 Pact does not disable or pre-approve it.
 
+## Activity and graceful shutdown
+
+The invocation extension reports current activity on transitions and once per
+second through the private execution bridge. It uses `agent_settled`,
+`ctx.isIdle()`, pending messages, startup input, compaction and live UI prompt
+spans, not `agent_end` or terminal silence. Before accepting a shutdown offer it
+rechecks both the work revision and current native state, then calls
+`ctx.shutdown()` without an intervening await. Its acknowledgement lets the
+daemon bound graceful exit without treating an offer as proof that Pi stopped.
+`session_shutdown` waits for that acknowledgement before extension teardown.
+
+Reports are ordered across native reloads; replacing the Pact execution creates
+a separate handler and timer state. Native `!`/`!!` shell commands conservatively
+leave activity unknown until another model run or runtime replacement, because Pi
+has no corresponding completion notification. Unknown activity is never idle.
+Host service calls are tracked independently and cancelled with their execution;
+a cancelled live approval cannot later authorize dispatch.
+
 ## Validation
 
 Run `./shell p-ci` for all checks, including the pinned Pi 1.5 client against
 local protocol endpoints without real host credentials. It covers custom models,
 initial task input, binding, native navigation without resubmission, and saved
-conversation continuation. On Linux it also runs two live Pi processes through
+conversation continuation. Real native TUI/PTY checks exercise daemon attachment,
+retries, silent model calls, continuation, dialogs, compaction, expiry racing new
+input, graceful idle exit, and exact cold resume at bounded intervals without
+Docker. Host-call cancellation and bounded escalation use real HTTP requests and
+subprocesses. On Linux it also runs two live Pi processes through
 the actual Unix host bridge and shipped relay, with native host OAuth
 renewal against a minimal HTTPS token endpoint. It checks cross-process refresh
 coordination, rotated-credential persistence, access-only delivery through native

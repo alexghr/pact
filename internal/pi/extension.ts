@@ -34,9 +34,121 @@ async function renewOpenAI(url: string, signal: AbortSignal): Promise<OAuthCrede
   throw new Error(unavailable);
 }
 
+// One ordered report stream per runtime; the shared counter survives /reload.
+const sequenceKey = Symbol.for("pact.activitySequence");
+const shared = globalThis as typeof globalThis & { [sequenceKey]?: number };
+function nextSequence() {
+  return shared[sequenceKey] = (shared[sequenceKey] ?? 0) + 1;
+}
+
+function trackActivity(pi: ExtensionAPI, url: string, hasPrompt: boolean) {
+  if (!url) return;
+  let ctx: ExtensionContext | undefined;
+  let timer: ReturnType<typeof setInterval>;
+  let revision = nextSequence();
+  let starting = false, dialog = false, unknown = false, closed = false, stopping = false, polling = false;
+  let reports = Promise.resolve();
+  let shutdownAck: Promise<void> | undefined;
+  const controller = new AbortController();
+
+  function current() {
+    if (!ctx) return "unknown";
+    if (dialog) return "blocked";
+    if (starting || !ctx.isIdle() || ctx.hasPendingMessages()) return "working";
+    return unknown ? "unknown" : "idle";
+  }
+
+  async function post(state: string, sequence: number, observed: number, signal: AbortSignal) {
+    const response = await fetch(url, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state, sequence, revision: observed }), signal, redirect: "error",
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("activity report rejected");
+    }
+    return await response.json() as { shutdown: boolean };
+  }
+
+  function report(state = current()) {
+    const observed = revision, sequence = nextSequence();
+    reports = reports.then(async () => {
+      if (closed || stopping) return;
+      const control = await post(state, sequence, observed,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]));
+      if (closed || stopping || !control.shutdown) return;
+      // Later settled handlers may queue continuation, and work/dialogs may
+      // start while the reply is in flight. Never turn an old idle report into
+      // a deferred shutdown of that new work.
+      if (state !== "idle" || revision !== observed || current() !== "idle") {
+        void report();
+        return;
+      }
+      stopping = true;
+      // No await between the native recheck and shutdown. Acknowledgement lets
+      // the daemon bound cleanup, but an unacknowledged offer cannot force-kill.
+      shutdownAck = post("stopping", nextSequence(), revision, AbortSignal.timeout(4000))
+        .then(() => {});
+      ctx!.shutdown();
+      await shutdownAck;
+    }).catch(() => {
+      if (!closed) process.stderr.write("Pact could not report Pi activity; idle shutdown is unconfirmed.\n");
+    });
+    return reports;
+  }
+
+  pi.on("session_start", (event, context) => {
+    ctx = context;
+    starting = event.reason === "startup" && hasPrompt;
+    timer = setInterval(() => {
+      if (polling) return;
+      polling = true;
+      void report().finally(() => { polling = false; });
+    }, 1000);
+    void report();
+  });
+  pi.on("input", async () => {
+    starting = true;
+    revision = nextSequence();
+    await report("working");
+  });
+  pi.on("before_agent_start", async () => {
+    starting = false;
+    unknown = false;
+    revision = nextSequence();
+    await report("working");
+  });
+  pi.on("agent_settled", () => {
+    starting = false;
+    revision = nextSequence();
+    void report();
+  });
+  pi.on("session_before_compact", async () => {
+    revision = nextSequence();
+    await report("working");
+  });
+  pi.on("ui_prompt_start", () => { dialog = true; revision = nextSequence(); void report("blocked"); });
+  pi.on("ui_prompt_end", () => { dialog = false; revision = nextSequence(); void report(); });
+  // Pi has no matching user_bash completion notification. Stay conservative
+  // until another model run or runtime replacement establishes known activity.
+  pi.on("user_bash", async () => { unknown = true; revision = nextSequence(); await report("unknown"); });
+  pi.on("session_shutdown", async () => {
+    closed = true;
+    clearInterval(timer);
+    controller.abort();
+    try {
+      if (shutdownAck) await shutdownAck;
+      else await post("unknown", nextSequence(), nextSequence(), AbortSignal.timeout(4000));
+    } catch {
+      process.stderr.write("Pact could not confirm Pi shutdown.\n");
+    }
+  });
+}
+
 export default function (pi: ExtensionAPI) {
   const dir = dirname(fileURLToPath(import.meta.url));
   const options = JSON.parse(readFileSync(join(dir, "options.json"), "utf8"));
+  trackActivity(pi, options.activityURL, Boolean(options.prompt));
   // Keep this invocation's binding across native /new, /resume and /reload.
   const bound = join(dir, "bound");
 

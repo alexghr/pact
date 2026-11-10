@@ -57,7 +57,7 @@ func createRecord(ctx context.Context, store *state.Store, workspaceRoot string,
 			failure := fmt.Errorf("session %d workspace allocation at %s needs recovery: %w", record.ID, workspace.Path, err)
 			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			return state.Session{}, errors.Join(failure, store.FinishExecution(finishCtx, record.ExecutionID, state.StartupFailed, 1, failure.Error()))
+			return state.Session{}, errors.Join(failure, store.FinishExecution(finishCtx, record.ExecutionID, state.StartupFailed, 1, failure.Error(), ""))
 		}
 		record.WorkspaceStatus = "ready"
 	}

@@ -151,7 +151,7 @@ func TestLiveOAuthRenewal(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(`{"retry":{"enabled":false}}`), 0600); err != nil {
 			t.Fatal(err)
 		}
-		extension, err := writeExtension(t.TempDir(), harness.Options{}, url+"/harness/binding", url+AuthPath)
+		extension, err := WriteExtension(t.TempDir(), harness.Options{}, url+"/harness/binding", url+AuthPath)
 		if err != nil {
 			t.Fatal(err)
 		}

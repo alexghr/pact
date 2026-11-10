@@ -106,7 +106,7 @@ func TestPiBindingAndContinuation(t *testing.T) {
 	options := harness.Options{Model: "local-llama/gpt-oss-20b", Effort: "high", MCP: map[string]string{"test": mcp.URL}}
 	start := func() *piRPC {
 		t.Helper()
-		extension, err := writeExtension(t.TempDir(), options, binding.URL, "")
+		extension, err := WriteExtension(t.TempDir(), options, binding.URL, "")
 		if err != nil {
 			t.Fatal(err)
 		}
