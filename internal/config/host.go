@@ -50,17 +50,17 @@ func RuntimeDir() string {
 	return filepath.Join(root, fmt.Sprintf("pact-%d", os.Getuid()))
 }
 
-func DefaultHostPath() (string, error) {
+func DefaultHostPath() string {
 	dir := os.Getenv("XDG_CONFIG_HOME")
 	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", err
+			return "config.json"
 		}
 		dir = filepath.Join(home, ".config")
 	}
 
-	return filepath.Join(dir, "pact", "config.json"), nil
+	return filepath.Join(dir, "pact", "config.json")
 }
 
 func InitEmptyConfig(path string) error {

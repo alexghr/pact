@@ -7,64 +7,74 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
-	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/session"
 )
 
-type listSessionsConfig struct {
-	workspace string
-	json      bool
+type listSessionsOptions struct {
+	configPath string
+	workspace  string
+	json       bool
 }
 
-type showSessionConfig struct {
-	sessionID int64
-	json      bool
+type showSessionOptions struct {
+	configPath string
+	sessionID  int64
+	json       bool
 }
 
-func manageSessions(ctx context.Context, args []string, output, errOut io.Writer, hostCfg config.HostConfig) error {
+var listSessionsUsage = "sessions list [--workspace PATH | --all] [--json]"
+var showSessionsUsage = "sessions show [--json] ID"
+
+func manageSessions(ctx context.Context, args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
 		case "list":
-			return listSessions(ctx, args[1:], output, errOut, hostCfg)
+			return listSessions(ctx, args[1:])
 		case "show":
-			return showSession(ctx, args[1:], output, errOut, hostCfg)
+			return showSession(ctx, args[1:])
 		default:
 			return fmt.Errorf("unknown sessions command %q", args[0])
 		}
 	}
 
-	return errors.New("usage: pact sessions list [--workspace PATH | --all] [--json] | show ID [--json]")
+	return errors.New("usage: pact sessions list|show")
 }
 
-func listSessions(ctx context.Context, args []string, output, errOut io.Writer, hostCfg config.HostConfig) (runErr error) {
-	cfg, err := parseListSessionsArgs(args, errOut)
+func listSessions(ctx context.Context, args []string) (runErr error) {
+	opts, err := parseListSessionsOptions(args, os.Stderr)
 	if err != nil {
 		return err
 	}
 
-	store, err := session.OpenStore(ctx, hostCfg.DatabasePath)
+	cfg, err := loadConfig(opts.configPath)
+	if err != nil {
+		return err
+	}
+
+	store, err := session.OpenStore(ctx, cfg.DatabasePath)
 	if err != nil {
 		return err
 	}
 
 	defer func() { runErr = errors.Join(runErr, store.Close()) }()
 
-	sessions, err := store.Sessions(ctx, cfg.workspace)
+	sessions, err := store.Sessions(ctx, opts.workspace)
 	if err != nil {
 		return err
 	}
 
-	if cfg.json {
-		return json.NewEncoder(output).Encode(sessions)
+	if opts.json {
+		return json.NewEncoder(os.Stdout).Encode(sessions)
 	}
 
-	writer := tabwriter.NewWriter(output, 0, 4, 2, ' ', 0)
+	writer := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(writer, "SESSION\tSTATUS\tUPDATED\tTITLE")
 	for _, session := range sessions {
 		fmt.Fprintf(writer, "%d\t%s\t%s\t%s\n", session.ID, session.Status,
@@ -74,48 +84,58 @@ func listSessions(ctx context.Context, args []string, output, errOut io.Writer, 
 	return writer.Flush()
 }
 
-func showSession(ctx context.Context, args []string, output, errOut io.Writer, hostCfg config.HostConfig) (runErr error) {
-	cfg, err := parseShowSessionArgs(args, errOut)
+func showSession(ctx context.Context, args []string) (runErr error) {
+	opts, err := parseShowSessionOptions(args, os.Stderr)
 	if err != nil {
 		return err
 	}
 
-	store, err := session.OpenStore(ctx, hostCfg.DatabasePath)
+	cfg, err := loadConfig(opts.configPath)
+	if err != nil {
+		return err
+	}
+
+	store, err := session.OpenStore(ctx, cfg.DatabasePath)
 	if err != nil {
 		return err
 	}
 
 	defer func() { runErr = errors.Join(runErr, store.Close()) }()
 
-	session, err := store.Session(ctx, cfg.sessionID)
+	session, err := store.Session(ctx, opts.sessionID)
 	if err != nil {
 		return err
 	}
 
-	if cfg.json {
-		return json.NewEncoder(output).Encode(session)
+	if opts.json {
+		return json.NewEncoder(os.Stdout).Encode(session)
 	}
 
-	fmt.Fprintf(output, "Session: %d\nTitle: %s\nUpdated: %s\nWorkspace: %s\nBackend: %s\nBackend ref: %s\nStatus: %s\n",
+	fmt.Fprintf(os.Stdout, "Session: %d\nTitle: %s\nUpdated: %s\nWorkspace: %s\nBackend: %s\nBackend ref: %s\nStatus: %s\n",
 		session.ID, session.Title, time.UnixMilli(session.UpdatedAt).UTC().Format(time.RFC3339), session.Workspace, session.Backend, session.BackendRef, session.Status)
-	fmt.Fprintf(output, "Workspace managed: %t\nWorkspace status: %s\n", session.WorkspaceManaged, session.WorkspaceStatus)
+	fmt.Fprintf(os.Stdout, "Workspace managed: %t\nWorkspace status: %s\n", session.WorkspaceManaged, session.WorkspaceStatus)
 
 	if session.StopReason != "" {
-		fmt.Fprintf(output, "Stop reason: %s\nStopped: %s\n", session.StopReason, time.UnixMilli(session.StoppedAt).UTC().Format(time.RFC3339))
+		fmt.Fprintf(os.Stdout, "Stop reason: %s\nStopped: %s\n", session.StopReason, time.UnixMilli(session.StoppedAt).UTC().Format(time.RFC3339))
 	}
 
 	if session.Error != "" {
-		fmt.Fprintln(output, "Last error:", session.Error)
+		fmt.Fprintln(os.Stdout, "Last error:", session.Error)
 	}
 
 	return nil
 }
 
-func parseListSessionsArgs(args []string, output io.Writer) (listSessionsConfig, error) {
-	var cfg listSessionsConfig
+func parseListSessionsOptions(args []string, out io.Writer) (listSessionsOptions, error) {
+	var cfg listSessionsOptions
 
 	flags := flag.NewFlagSet("pact sessions list", flag.ContinueOnError)
-	flags.SetOutput(output)
+	flags.SetOutput(out)
+	flags.Usage = func() {
+		printUsage(out, listSessionsUsage)
+		flags.PrintDefaults()
+	}
+
 	flags.BoolVar(&cfg.json, "json", false, "Print machine-readable JSON")
 	flags.StringVar(&cfg.workspace, "workspace", "", "Filter by host workspace (default: all workspaces)")
 
@@ -143,8 +163,8 @@ func parseListSessionsArgs(args []string, output io.Writer) (listSessionsConfig,
 	return cfg, nil
 }
 
-func parseShowSessionArgs(args []string, output io.Writer) (showSessionConfig, error) {
-	var cfg showSessionConfig
+func parseShowSessionOptions(args []string, out io.Writer) (showSessionOptions, error) {
+	var cfg showSessionOptions
 
 	if len(args) == 0 {
 		return cfg, errors.New("a session ID is required")
@@ -157,7 +177,12 @@ func parseShowSessionArgs(args []string, output io.Writer) (showSessionConfig, e
 	cfg.sessionID = id
 
 	flags := flag.NewFlagSet("pact sessions show", flag.ContinueOnError)
-	flags.SetOutput(output)
+	flags.SetOutput(out)
+	flags.Usage = func() {
+		printUsage(out, "pact", showSessionsUsage)
+		flags.PrintDefaults()
+	}
+
 	flags.BoolVar(&cfg.json, "json", false, "Print machine-readable JSON")
 
 	if err := flags.Parse(args[1:]); err != nil {

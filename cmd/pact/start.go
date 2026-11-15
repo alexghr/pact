@@ -1,0 +1,112 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/alexghr/pact/internal/daemon"
+	"github.com/alexghr/pact/internal/session"
+)
+
+type startOptions struct {
+	configPath            string
+	detach, dind, hostNet bool
+	model, effort, prompt string
+	workspace             string
+}
+
+var startUsage = "start [--config PATH]  [--detach] [--prompt TEXT] [--workspace PATH] [--model MODEL] [--effort EFFORT]"
+
+func startSession(ctx context.Context, args []string) error {
+	opts, err := parseStartOptions(args, os.Stderr)
+	if err != nil {
+		return err
+	}
+
+	workspace, err := resolveWorkspace(opts.workspace)
+	if err != nil {
+		return err
+	}
+
+	return daemon.Start(ctx, session.Options{
+		Workspace:    workspace,
+		Title:        "Interactive session",
+		Model:        opts.model,
+		Effort:       opts.effort,
+		Prompt:       opts.prompt,
+		ConfigPath:   opts.configPath,
+		Capabilities: session.Capabilities{DIND: opts.dind, HostNetwork: opts.hostNet},
+	}, opts.detach)
+}
+
+func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
+	var opts startOptions
+
+	flags := flag.NewFlagSet("pact start", flag.ContinueOnError)
+	flags.SetOutput(out)
+	flags.Usage = func() {
+		printUsage(out, startUsage)
+		flags.PrintDefaults()
+	}
+
+	addConfigPathFlag(flags, &opts.configPath)
+
+	flags.BoolVar(&opts.detach, "detach", false, "Return without attaching")
+	flags.BoolVar(&opts.detach, "d", false, "Alias for --detach")
+
+	flags.BoolVar(&opts.dind, "dind", false, "Give the agent a dedicated Docker-in-Docker daemon")
+	flags.BoolVar(&opts.hostNet, "hostnet", false, "Run the container on the host's network")
+
+	flags.StringVar(&opts.model, "model", "", "Pi model ID or provider/model (default: Pi's model selection)")
+	flags.StringVar(&opts.model, "m", opts.model, "Alias for --model")
+
+	flags.StringVar(&opts.effort, "effort", "", "Reasoning effort (omit to use the model default)")
+	flags.StringVar(&opts.effort, "e", opts.effort, "Alias for --effort")
+
+	flags.StringVar(&opts.prompt, "prompt", "", "Initial task input (not replayed on resume)")
+	flags.StringVar(&opts.prompt, "p", "", "Alias for --prompt")
+
+	flags.StringVar(&opts.workspace, "workspace", "", "Use an existing workspace directory (default: a fresh managed workspace)")
+	flags.StringVar(&opts.workspace, "w", "", "Alias for --workspace")
+
+	if err := flags.Parse(args); err != nil {
+		return opts, err
+	}
+
+	if flags.NArg() != 0 {
+		return opts, fmt.Errorf("unexpected argument: %s", flags.Arg(0))
+	}
+
+	return opts, nil
+}
+
+func resolveWorkspace(workspace string) (string, error) {
+	if workspace == "" {
+		return "", nil
+	}
+
+	workspace, err := filepath.Abs(workspace)
+	if err != nil {
+		return "", err
+	}
+
+	workspace, err = filepath.EvalSymlinks(workspace)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace: %w", err)
+	}
+
+	info, err := os.Stat(workspace)
+	if err != nil {
+		return "", err
+	}
+
+	if !info.IsDir() {
+		return "", fmt.Errorf("workspace must be a directory")
+	}
+
+	return workspace, nil
+}

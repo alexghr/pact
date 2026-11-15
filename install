@@ -9,6 +9,3 @@ else
 fi
 
 mv ./pact ~/.local/bin
-if [[ -f ./pact-approvals ]]; then
-  mv ./pact-approvals ~/.local/bin
-fi
