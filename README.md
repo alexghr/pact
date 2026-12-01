@@ -72,7 +72,7 @@ space is used efficiently.
 
 Each new session prints its Pact ID. Find sessions from any directory with
 `pact sessions list`, or inspect one with `pact sessions show 42`. Both accept
-`--json`; listing supports `--workspace PATH`.
+`--config PATH` and `--json`; listing supports `--workspace PATH`.
 The catalogue defaults to `~/.local/state/pact/store.sqlite`; managed workspaces
 default to `~/.local/state/pact/workspaces/`. `XDG_STATE_HOME` overrides
 `~/.local/state`.

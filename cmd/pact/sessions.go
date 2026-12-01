@@ -29,8 +29,8 @@ type showSessionOptions struct {
 	json       bool
 }
 
-var listSessionsUsage = "sessions list [--workspace PATH | --all] [--json]"
-var showSessionsUsage = "sessions show [--json] ID"
+var listSessionsUsage = "sessions list [--config PATH] [--workspace PATH] [--json]"
+var showSessionsUsage = "sessions show ID [--config PATH] [--json]"
 
 func manageSessions(ctx context.Context, args []string) error {
 	if len(args) > 0 {
@@ -136,6 +136,7 @@ func parseListSessionsOptions(args []string, out io.Writer) (listSessionsOptions
 		flags.PrintDefaults()
 	}
 
+	addConfigPathFlag(flags, &cfg.configPath)
 	flags.BoolVar(&cfg.json, "json", false, "Print machine-readable JSON")
 	flags.StringVar(&cfg.workspace, "workspace", "", "Filter by host workspace (default: all workspaces)")
 
@@ -179,10 +180,11 @@ func parseShowSessionOptions(args []string, out io.Writer) (showSessionOptions, 
 	flags := flag.NewFlagSet("pact sessions show", flag.ContinueOnError)
 	flags.SetOutput(out)
 	flags.Usage = func() {
-		printUsage(out, "pact", showSessionsUsage)
+		printUsage(out, showSessionsUsage)
 		flags.PrintDefaults()
 	}
 
+	addConfigPathFlag(flags, &cfg.configPath)
 	flags.BoolVar(&cfg.json, "json", false, "Print machine-readable JSON")
 
 	if err := flags.Parse(args[1:]); err != nil {

@@ -46,9 +46,17 @@ func TestManagedWorkspaceLifecycle(t *testing.T) {
 	if a.Workspace == b.Workspace || a.Storage.StateVolume == b.Storage.StateVolume {
 		t.Fatal("independent launches share workspace or agent state")
 	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, launch := range []state.Session{a, b} {
-		if filepath.Dir(launch.Workspace) != root {
-			t.Fatalf("managed workspace ignored the configured root: %s", launch.Workspace)
+		parentInfo, err := os.Stat(filepath.Dir(launch.Workspace))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(rootInfo, parentInfo) {
+			t.Fatalf("managed workspace %s is not directly under %s", launch.Workspace, root)
 		}
 		entries, err := os.ReadDir(launch.Workspace)
 		if err != nil || len(entries) != 0 {
