@@ -11,14 +11,26 @@ import (
 )
 
 type InboxItem struct {
-	ID         int64  `json:"id"`
-	Assignment string `json:"assignment"`
-	Origin     string `json:"origin"`
-	CreatedAt  int64  `json:"createdAt"`
-	Status     string `json:"status"`
+	ID                 int64  `json:"id"`
+	Assignment         string `json:"assignment"`
+	Origin             string `json:"origin"`
+	CreatedAt          int64  `json:"createdAt"`
+	Status             string `json:"status"`
+	AttemptID          int64  `json:"attemptId,omitempty"`
+	Detail             string `json:"detail,omitempty"`
+	HoldsSlot          bool   `json:"holdsSlot,omitempty"`
+	WaitingForCapacity bool   `json:"waitingForCapacity,omitempty"`
 }
 
-const inboxQuery = `SELECT id, assignment, origin, created_at, status FROM inbox_items`
+const inboxQuery = `
+	SELECT i.id, i.assignment, i.origin, i.created_at,
+	       CASE WHEN i.queued THEN 'queued' ELSE a.phase END,
+	       COALESCE(a.id, 0), COALESCE(a.detail, ''),
+	       NOT i.queued AND COALESCE(a.` + holdingSlot + `, 0),
+	       i.queued AND p.enabled AND p.active_limit <= (SELECT COUNT(*) FROM inbox_attempts WHERE ` + holdingSlot + `)
+	FROM inbox_items i
+	CROSS JOIN inbox_scheduler p
+	LEFT JOIN inbox_attempts a ON a.id = (SELECT MAX(id) FROM inbox_attempts WHERE item_id = i.id)`
 
 // AddInboxItem commits the assignment before returning its identity. An empty
 // request key means a new submission even if the assignment already exists.
@@ -52,7 +64,7 @@ func (s *Store) AddInboxItem(ctx context.Context, assignment, requestKey string)
 }
 
 func (s *Store) InboxItems(ctx context.Context) ([]InboxItem, error) {
-	rows, err := s.db.QueryContext(ctx, inboxQuery+" ORDER BY id")
+	rows, err := s.db.QueryContext(ctx, inboxQuery+" ORDER BY i.id")
 	if err != nil {
 		return nil, fmt.Errorf("list inbox: %w", err)
 	}
@@ -69,12 +81,13 @@ func (s *Store) InboxItems(ctx context.Context) ([]InboxItem, error) {
 }
 
 func (s *Store) InboxItem(ctx context.Context, id int64) (InboxItem, error) {
-	return scanInboxItem(s.db.QueryRowContext(ctx, inboxQuery+" WHERE id = ?", id))
+	return scanInboxItem(s.db.QueryRowContext(ctx, inboxQuery+" WHERE i.id = ?", id))
 }
 
 func scanInboxItem(row interface{ Scan(...any) error }) (InboxItem, error) {
 	var item InboxItem
-	err := row.Scan(&item.ID, &item.Assignment, &item.Origin, &item.CreatedAt, &item.Status)
+	err := row.Scan(&item.ID, &item.Assignment, &item.Origin, &item.CreatedAt, &item.Status,
+		&item.AttemptID, &item.Detail, &item.HoldsSlot, &item.WaitingForCapacity)
 	if err != nil {
 		return InboxItem{}, fmt.Errorf("read inbox item: %w", err)
 	}

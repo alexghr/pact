@@ -42,7 +42,7 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 	if err != nil {
 		return err
 	}
-	listener, err := net.Listen("unix", socket)
+	listener, err := listenDaemon(socket)
 	if err != nil {
 		return err
 	}
@@ -57,6 +57,16 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 		return err
 	}
 	defer store.Close()
+
+	lock, err := lockCatalogue(store.Path())
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := store.RecoverInbox(ctx); err != nil {
+		return fmt.Errorf("reconcile inbox attempts: %w", err)
+	}
+
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()

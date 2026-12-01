@@ -53,8 +53,8 @@ private agent state and the shared daemon remain available.
 `running` describes attached process startup. Outcomes are `succeeded`, `failed`,
 `startupFailed`, or `interrupted`. Cleanup and final bookkeeping have bounded
 contexts independent of cancellation. A hard crash leaves resources and possibly
-unfinished execution records for manual intervention. There are no writer locks,
-resource journal, automatic recovery, or automatic prompt replay.
+unfinished execution records for manual intervention. Pact does not journal
+session resources, recover live sessions, or replay prompts automatically.
 
 ## Daemon attachment
 
@@ -73,11 +73,16 @@ Docker allocates the container PTY; `internal/docker` uses HTTP attach/resize re
 requiring a host PTY or a Docker SDK.
 
 Daemon cancellation ends its executions and waits for cleanup. There is no
-restart recovery or terminal screen model. Reattachment replays at most 1 MiB
-of raw output, so restoration across different terminal sizes is experimental.
+terminal screen model. Reattachment replays at most 1 MiB of raw output, so
+restoration across different terminal sizes is experimental.
 The daemon prevents a resume request from creating a second execution of an
-already live session. It adds no cross-daemon writer exclusion, durable input
-queue, or catalogue schema. See the README for commands.
+already live session.
+
+Only one daemon may own a catalogue, even across different runtime directories.
+Ordinary CLI commands can still read and write the catalogue. On restart, the
+daemon marks pre-dispatch inbox attempts interrupted and releases their slots.
+Attempts that may have reached a worker stay uncertain and keep their slots
+until a terminal outcome is confirmed. See the README for inbox commands.
 
 ## Detached idle shutdown
 

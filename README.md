@@ -58,8 +58,8 @@ The daemon keeps live sessions in memory and replays up to 1 MiB of raw
 terminal output on attachment. Screen restoration, especially after a resize,
 is experimental. One terminal can attach to each session. Build and startup
 diagnostics appear in the daemon terminal. Stopping the daemon stops its agent
-containers; workspace files and saved conversations remain. There is no crash
-recovery. All session execution runs through the daemon.
+containers; workspace files and saved conversations remain. A daemon restart
+does not recover live sessions. All session execution runs through the daemon.
 
 ## Manual inbox
 
@@ -77,6 +77,16 @@ assignment returns the original ID. Use no key or a different key for a
 separate task with the same text. Each installation has one inbox in its
 configured catalogue. All inbox commands accept `--config PATH`; `list` and
 `show` also accept `--json`. Listing and inspection do not start any work.
+
+Inbox admission is paused by default, with a limit of one automated attempt.
+Use `pact inbox enable` (optionally `--limit N`) and `pact inbox pause` to change
+admission without stopping existing work. `pact inbox status` shows the active
+count and limit; `list` identifies slot holders and items waiting for capacity.
+`pact inbox retry ID` queues a new attempt only if the previous attempt did not
+reach worker dispatch. An uncertain dispatch is not replayed.
+
+These commands configure admission; work will remain queued until Pact has a
+secretary to process it. Interactive sessions do not count against the limit.
 
 ## Sessions
 

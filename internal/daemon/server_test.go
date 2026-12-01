@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,41 +57,13 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket, err := socketPath(true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	socket, stop := serveTestDaemon(t, cfg)
+
+	// A contender using this runtime directory must leave the listener usable.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, cfg) }()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	var conn net.Conn
-	for conn == nil {
-		conn, _ = net.Dial("unix", socket)
-		if conn != nil {
-			break
-		}
-		select {
-		case err := <-done:
-			t.Fatalf("daemon exited before listening: %v", err)
-		case <-ctx.Done():
-			t.Fatal("daemon did not start listening")
-		case <-ticker.C:
-		}
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(time.Second))
-	if err := json.NewEncoder(conn).Encode(request{SessionID: 999}); err != nil {
-		t.Fatal(err)
-	}
-	var reply response
-	if err := json.NewDecoder(conn).Decode(&reply); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(reply.Error, "unknown session 999") {
-		t.Fatalf("unknown session response: %+v", reply)
+	if err := Serve(ctx, cfg); err == nil {
+		t.Fatal("second daemon took over a live socket")
 	}
 	for _, id := range []int64{0, 999} {
 		resume, err := net.Dial("unix", socket)
@@ -157,18 +130,157 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pending.Close()
-	cancel()
-	select {
-	case err := <-done:
+	stop()
+}
+
+func TestDaemonRecoversInbox(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	cfg := config.HostConfig{DatabasePath: filepath.Join(t.TempDir(), "catalogue.db")}
+
+	// Leave both sides of the dispatch boundary in a previous daemon's catalogue.
+	store, err := session.OpenStore(t.Context(), cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.ConfigureInbox(t.Context(), true, 2); err != nil {
+		t.Fatal(err)
+	}
+	var items []int64
+	for range 3 {
+		id, err := store.AddInboxItem(t.Context(), "Investigate a build", "")
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("daemon did not release its clients")
+		items = append(items, id)
 	}
-	if _, err := os.Stat(socket); !os.IsNotExist(err) {
-		t.Fatalf("daemon socket remains after shutdown: %v", err)
+	first, ok, err := store.ClaimInbox(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("reserve for dispatch: %+v, %v, %v", first, ok, err)
 	}
+	if err := store.BeginInboxDispatch(t.Context(), first.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	second, ok, err := store.ClaimInbox(t.Context())
+	if err != nil || !ok || second.ItemID != items[1] {
+		t.Fatalf("reserve for triage: %+v, %v, %v", second, ok, err)
+	}
+
+	// A killed daemon leaves its socket on disk without a listener.
+	socket, err := socketPath(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.SetUnlinkOnClose(false)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	serveTestDaemon(t, cfg)
+
+	for i, want := range []string{"uncertain", "interrupted", "queued"} {
+		item, err := store.InboxItem(t.Context(), items[i])
+		if err != nil || item.Status != want || item.HoldsSlot != (i == 0) {
+			t.Fatalf("after restart want %s: %+v, %v", want, item, err)
+		}
+	}
+	if err := store.RetryInbox(t.Context(), items[0]); err == nil {
+		t.Fatal("ambiguous dispatch unexpectedly retryable")
+	}
+	third, ok, err := store.ClaimInbox(t.Context())
+	if err != nil || !ok || third.ItemID != items[2] {
+		t.Fatalf("only the safe slot was released: %+v, %v, %v", third, ok, err)
+	}
+	if err := store.RetryInbox(t.Context(), items[1]); err != nil {
+		t.Fatal(err)
+	}
+	if claim, ok, err := store.ClaimInbox(t.Context()); err != nil || ok {
+		t.Fatalf("ambiguous dispatch must count toward capacity: %+v, %v, %v", claim, ok, err)
+	}
+
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := Serve(ctx, cfg); err == nil || !strings.Contains(err.Error(), cfg.DatabasePath) {
+		t.Fatalf("a second daemon must not reconcile this catalogue: %v", err)
+	}
+	item, err := store.InboxItem(t.Context(), third.ItemID)
+	if err != nil || item.Status != "triaging" || !item.HoldsSlot {
+		t.Fatalf("second daemon changed an active claim: %+v, %v", item, err)
+	}
+
+	if err := store.FinishInboxDispatch(t.Context(), first.AttemptID, false, "worker exited with an error"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RetryInbox(t.Context(), first.ItemID); err == nil {
+		t.Fatal("a failed worker may have acted; it must not be replayed")
+	}
+	retry, ok, err := store.ClaimInbox(t.Context())
+	if err != nil || !ok || retry.ItemID != second.ItemID {
+		t.Fatalf("confirmed worker exit should admit the queued retry: %+v, %v, %v", retry, ok, err)
+	}
+}
+
+func serveTestDaemon(t *testing.T, cfg config.HostConfig) (string, func()) {
+	t.Helper()
+	socket, err := socketPath(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, cfg)
+		close(done)
+	}()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("daemon did not release its clients")
+		}
+		if _, err := os.Stat(socket); !os.IsNotExist(err) {
+			t.Fatalf("daemon socket remains after shutdown: %v", err)
+		}
+	})
+	t.Cleanup(stop)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	var conn net.Conn
+	for conn == nil {
+		conn, _ = net.Dial("unix", socket)
+		if conn != nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("daemon exited before listening: %v", err)
+		case <-ctx.Done():
+			t.Fatal("daemon did not start listening")
+		case <-ticker.C:
+		}
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	if err := json.NewEncoder(conn).Encode(request{SessionID: 999}); err != nil {
+		t.Fatal(err)
+	}
+	var reply response
+	if err := json.NewDecoder(conn).Decode(&reply); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(reply.Error, "unknown session 999") {
+		t.Fatalf("unknown session response: %+v", reply)
+	}
+
+	return socket, stop
 }
 
 // Exercise the actual attachment transport with a real process: disconnecting
