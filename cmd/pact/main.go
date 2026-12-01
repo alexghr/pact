@@ -37,6 +37,8 @@ func run(ctx context.Context, args []string) error {
 			return serveApprovals(ctx, args[1:])
 		case "sessions":
 			return manageSessions(ctx, args[1:])
+		case "inbox":
+			return manageInbox(ctx, args[1:])
 		case "resume":
 			return resumeSession(ctx, args[1:])
 		case "daemon":
@@ -53,6 +55,9 @@ func run(ctx context.Context, args []string) error {
 				resumeUsage,
 				listSessionsUsage,
 				showSessionsUsage,
+				addInboxUsage,
+				listInboxUsage,
+				showInboxUsage,
 				approvalUsage,
 			)
 			return nil

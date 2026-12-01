@@ -61,6 +61,23 @@ diagnostics appear in the daemon terminal. Stopping the daemon stops its agent
 containers; workspace files and saved conversations remain. There is no crash
 recovery. All session execution runs through the daemon.
 
+## Manual inbox
+
+Submit and inspect tasks from any directory, even without a running daemon:
+
+```sh
+pact inbox add "Investigate the slow build"
+pact inbox list
+pact inbox show 1
+```
+
+`add` prints the saved item ID. For a submission you may need to retry, pass
+`--request-key KEY` before the assignment; reusing the same key and exact
+assignment returns the original ID. Use no key or a different key for a
+separate task with the same text. Each installation has one inbox in its
+configured catalogue. All inbox commands accept `--config PATH`; `list` and
+`show` also accept `--json`. Listing and inspection do not start any work.
+
 ## Sessions
 
 Run `pact` for an interactive session in a fresh managed workspace. Use

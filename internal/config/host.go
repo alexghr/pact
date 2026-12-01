@@ -64,25 +64,28 @@ func DefaultHostPath() string {
 }
 
 func InitEmptyConfig(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
-
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := os.CreateTemp(dir, ".pact-config-*")
 	if err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return nil
-		}
+		return fmt.Errorf("create initial config: %w", err)
+	}
+	defer os.Remove(file.Name())
+	err = json.NewEncoder(file).Encode(HostConfig{})
+	if err := errors.Join(err, file.Close()); err != nil {
+		return fmt.Errorf("write initial config: %w", err)
+	}
 
+	// Publish the complete file without overwriting a config created meanwhile.
+	if err := os.Link(file.Name(), path); err != nil && !errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("init config at %s: %w", path, err)
 	}
-	defer file.Close()
-
-	encoder := json.NewEncoder(file)
-	if err := encoder.Encode(HostConfig{}); err != nil {
-		return fmt.Errorf("write empty config at %s: %w", path, err)
-	}
-
 	return nil
 }
 

@@ -7,8 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
 
 type Store struct {
@@ -36,12 +37,37 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, fmt.Errorf("open catalogue: %w", err)
 	}
 	db.SetMaxOpenConns(1)
+	if err := connectCatalogue(ctx, db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("connect catalogue: %w", err)
+	}
 	store := &Store{db: db, path: path}
 	if err := store.migrate(ctx, migrations); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate catalogue: %w", err)
 	}
 	return store, nil
+}
+
+// Concurrent first connections can return SQLITE_BUSY while switching a fresh
+// database to WAL, without waiting for SQLite's busy timeout.
+func connectCatalogue(ctx context.Context, db *sql.DB) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		err := db.PingContext(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if sqliteErr, ok := errors.AsType[sqlite3.Error](err); !ok || sqliteErr.Code != sqlite3.ErrBusy {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 func (s *Store) Close() error {
