@@ -12,8 +12,8 @@ import (
 
 type InboxItem struct {
 	ID                 int64  `json:"id"`
-	Assignment         string `json:"assignment"`
-	Origin             string `json:"origin"`
+	Text               string `json:"text"`
+	Source             string `json:"source"`
 	CreatedAt          int64  `json:"createdAt"`
 	Status             string `json:"status"`
 	AttemptID          int64  `json:"attemptId,omitempty"`
@@ -23,7 +23,7 @@ type InboxItem struct {
 }
 
 const inboxQuery = `
-	SELECT i.id, i.assignment, i.origin, i.created_at,
+	SELECT i.id, i.text, i.source, i.created_at,
 	       CASE WHEN i.queued THEN 'queued' ELSE a.phase END,
 	       COALESCE(a.id, 0), COALESCE(a.detail, ''),
 	       NOT i.queued AND COALESCE(a.` + holdingSlot + `, 0),
@@ -32,33 +32,33 @@ const inboxQuery = `
 	CROSS JOIN inbox_scheduler p
 	LEFT JOIN inbox_attempts a ON a.id = (SELECT MAX(id) FROM inbox_attempts WHERE item_id = i.id)`
 
-// AddInboxItem commits the assignment before returning its identity. An empty
-// request key means a new submission even if the assignment already exists.
-func (s *Store) AddInboxItem(ctx context.Context, assignment, requestKey string) (int64, error) {
-	if strings.TrimSpace(assignment) == "" || !utf8.ValidString(assignment) {
-		return 0, errors.New("assignment must be nonempty UTF-8 text")
+// AddManualSignal commits the text before returning its identity. An empty
+// request key means a new submission even if the text already exists.
+func (s *Store) AddManualSignal(ctx context.Context, text, requestKey string) (int64, error) {
+	if strings.TrimSpace(text) == "" || !utf8.ValidString(text) {
+		return 0, errors.New("signal text must be nonempty and valid UTF-8")
 	}
 
 	var id int64
 	err := s.db.QueryRowContext(ctx, `
-		INSERT INTO inbox_items(assignment, request_key, created_at) VALUES (?, NULLIF(?, ''), ?)
+		INSERT INTO inbox_items(text, source, request_key, created_at) VALUES (?, 'manual', NULLIF(?, ''), ?)
 		ON CONFLICT(request_key) DO NOTHING RETURNING id
-	`, assignment, requestKey, time.Now().UnixMilli()).Scan(&id)
+	`, text, requestKey, time.Now().UnixMilli()).Scan(&id)
 	if err == nil {
 		return id, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("submit inbox item: %w", err)
+		return 0, fmt.Errorf("submit inbox signal: %w", err)
 	}
 
 	// These fields never change after insertion.
 	var original string
-	err = s.db.QueryRowContext(ctx, "SELECT id, assignment FROM inbox_items WHERE request_key = ?", requestKey).Scan(&id, &original)
+	err = s.db.QueryRowContext(ctx, "SELECT id, text FROM inbox_items WHERE request_key = ?", requestKey).Scan(&id, &original)
 	if err != nil {
 		return 0, fmt.Errorf("read inbox submission: %w", err)
 	}
-	if original != assignment {
-		return 0, errors.New("request key already used for a different assignment")
+	if original != text {
+		return 0, errors.New("request key already used for different text")
 	}
 	return id, nil
 }
@@ -86,7 +86,7 @@ func (s *Store) InboxItem(ctx context.Context, id int64) (InboxItem, error) {
 
 func scanInboxItem(row interface{ Scan(...any) error }) (InboxItem, error) {
 	var item InboxItem
-	err := row.Scan(&item.ID, &item.Assignment, &item.Origin, &item.CreatedAt, &item.Status,
+	err := row.Scan(&item.ID, &item.Text, &item.Source, &item.CreatedAt, &item.Status,
 		&item.AttemptID, &item.Detail, &item.HoldsSlot, &item.WaitingForCapacity)
 	if err != nil {
 		return InboxItem{}, fmt.Errorf("read inbox item: %w", err)

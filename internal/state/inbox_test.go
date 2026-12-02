@@ -21,7 +21,7 @@ func TestConcurrentFirstSubmissions(t *testing.T) {
 				return
 			}
 			defer store.Close()
-			if _, err := store.AddInboxItem(ctx, fmt.Sprintf("task %d", i), ""); err != nil {
+			if _, err := store.AddManualSignal(ctx, fmt.Sprintf("observation %d", i), ""); err != nil {
 				t.Error(err)
 			}
 		})
@@ -53,12 +53,12 @@ func TestManualInboxPersistsAndRetriesByKey(t *testing.T) {
 		return store
 	}
 	store := open()
-	assignment := "  Inspect the slow build.\n\tKeep the original notes.  "
-	first, err := store.AddInboxItem(ctx, assignment, "build-request")
+	content := "  The build took 40 minutes.\n\tKeep the original notes.  "
+	first, err := store.AddManualSignal(ctx, content, "build-request")
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := store.AddInboxItem(ctx, assignment, "")
+	second, err := store.AddManualSignal(ctx, content, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,11 +70,11 @@ func TestManualInboxPersistsAndRetriesByKey(t *testing.T) {
 	}
 
 	store = open()
-	retry, err := store.AddInboxItem(ctx, assignment, "build-request")
+	retry, err := store.AddManualSignal(ctx, content, "build-request")
 	if err != nil || retry != first {
 		t.Fatalf("retry after reopen = (%d, %v), want (%d, nil)", retry, err, first)
 	}
-	if _, err := store.AddInboxItem(ctx, "A different assignment", "build-request"); err == nil {
+	if _, err := store.AddManualSignal(ctx, "A different content", "build-request"); err == nil {
 		t.Fatal("reused key accepted different input")
 	}
 	items, err := store.InboxItems(ctx)
@@ -85,7 +85,7 @@ func TestManualInboxPersistsAndRetriesByKey(t *testing.T) {
 		t.Fatalf("inbox order after reopen: %+v", items)
 	}
 	for _, item := range items {
-		if item.Assignment != assignment || item.Origin != "manual" || item.Status != "queued" || item.CreatedAt <= 0 {
+		if item.Text != content || item.Source != "manual" || item.Status != "queued" || item.CreatedAt <= 0 {
 			t.Fatalf("invalid saved item: %+v", item)
 		}
 	}

@@ -17,7 +17,7 @@ func TestInboxAdmissionUnderCompetingClaims(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = store.Close() })
 		stores[i] = store
-		ids[i], err = store.AddInboxItem(ctx, "Investigate a build", "")
+		ids[i], err = store.AddManualSignal(ctx, "Investigate a build", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -56,10 +56,10 @@ func TestInboxAdmissionUnderCompetingClaims(t *testing.T) {
 			t.Fatal(r.err)
 		}
 		if r.ok {
-			if _, found := claimed[r.claim.ItemID]; found {
+			if _, found := claimed[r.claim.SignalID]; found {
 				t.Fatalf("inbox item claimed twice: %+v", r.claim)
 			}
-			claimed[r.claim.ItemID] = r.claim.AttemptID
+			claimed[r.claim.SignalID] = r.claim.AttemptID
 		}
 	}
 	if len(claimed) != 2 || claimed[ids[0]] == 0 || claimed[ids[1]] == 0 {
@@ -74,6 +74,19 @@ func TestInboxAdmissionUnderCompetingClaims(t *testing.T) {
 		t.Fatalf("unexpected inbox under load: %+v", items)
 	}
 
+	// Untouched reservations keep their attempt IDs across recovery. Only one
+	// reasoning turn may take each reservation.
+	if err := store.RecoverInbox(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range claimed {
+		if err := store.BeginInboxTriage(ctx, attempt); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.BeginInboxTriage(ctx, attempt); err == nil {
+			t.Fatal("two triage turns took the same slot")
+		}
+	}
 	if err := store.ConfigureInbox(ctx, false, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +98,7 @@ func TestInboxAdmissionUnderCompetingClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	next, ok, err := store.ClaimInbox(ctx)
-	if err != nil || !ok || next.ItemID != ids[2] {
+	if err != nil || !ok || next.SignalID != ids[2] {
 		t.Fatalf("resume should admit the third item: %+v, %v, %v", next, ok, err)
 	}
 
@@ -111,7 +124,7 @@ func TestInboxAdmissionUnderCompetingClaims(t *testing.T) {
 		t.Fatalf("completed work: %+v, %v", item, err)
 	}
 	retry, ok, err := store.ClaimInbox(ctx)
-	if err != nil || !ok || retry.ItemID != ids[0] || retry.AttemptID <= next.AttemptID {
+	if err != nil || !ok || retry.SignalID != ids[0] || retry.AttemptID <= next.AttemptID {
 		t.Fatalf("retry should be a new attempt for the original item: %+v, %v, %v", retry, ok, err)
 	}
 }

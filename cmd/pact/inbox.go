@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	addInboxUsage      = "inbox add [--config PATH] [--request-key KEY] ASSIGNMENT"
+	addInboxUsage      = "inbox add [--config PATH] [--request-key KEY] TEXT"
 	listInboxUsage     = "inbox list [--config PATH] [--json]"
 	showInboxUsage     = "inbox show [--config PATH] [--json] ID"
 	inboxCapacityUsage = "inbox status [--config PATH] [--json]"
@@ -42,7 +42,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	switch command {
 	case "add":
 		usage = addInboxUsage
-		flags.Func("request-key", "Retry a submission without adding another item", func(key string) error {
+		flags.Func("request-key", "Retry a submission without adding another signal", func(key string) error {
 			if key == "" {
 				return errors.New("request key must not be empty")
 			}
@@ -87,7 +87,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	switch command {
 	case "add":
 		if flags.NArg() != 1 {
-			return errors.New("one quoted assignment is required")
+			return errors.New("one signal text argument is required")
 		}
 	case "list", "status", "enable", "pause":
 		if flags.NArg() != 0 {
@@ -96,7 +96,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	case "show", "retry":
 		parsed, err := strconv.ParseInt(flags.Arg(0), 10, 64)
 		if flags.NArg() != 1 || err != nil || parsed <= 0 {
-			return errors.New("one positive inbox item ID is required")
+			return errors.New("one positive signal ID is required")
 		}
 		id = parsed
 	}
@@ -113,7 +113,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 
 	switch command {
 	case "add":
-		id, err := store.AddInboxItem(ctx, flags.Arg(0), requestKey)
+		id, err := store.AddManualSignal(ctx, flags.Arg(0), requestKey)
 		if err != nil {
 			return err
 		}
@@ -128,7 +128,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			return json.NewEncoder(os.Stdout).Encode(items)
 		}
 		writer := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(writer, "ITEM\tSTATUS\tATTEMPT\tSLOT\tASSIGNMENT")
+		fmt.Fprintln(writer, "SIGNAL\tSOURCE\tSTATUS\tATTEMPT\tSLOT\tTEXT")
 		for _, item := range items {
 			status, attempt, slot := item.Status, "-", "-"
 			if item.WaitingForCapacity {
@@ -140,13 +140,13 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			if item.HoldsSlot {
 				slot = "held"
 			}
-			fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%q\n", item.ID, status, attempt, slot, item.Assignment)
+			fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%s\t%q\n", item.ID, item.Source, status, attempt, slot, item.Text)
 		}
 		return writer.Flush()
 	case "show":
 		item, err := store.InboxItem(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("unknown inbox item %d", id)
+			return fmt.Errorf("unknown signal %d", id)
 		}
 		if err != nil {
 			return err
@@ -159,8 +159,8 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			status = "queued (waiting for capacity)"
 		}
 		writer := bufio.NewWriter(os.Stdout)
-		fmt.Fprintf(writer, "Item: %d\nOrigin: %s\nCreated: %s\nStatus: %s\nAssignment: %q\n",
-			item.ID, item.Origin, time.UnixMilli(item.CreatedAt).UTC().Format(time.RFC3339), status, item.Assignment)
+		fmt.Fprintf(writer, "Signal: %d\nSource: %s\nReceived: %s\nStatus: %s\nText: %q\n",
+			item.ID, item.Source, time.UnixMilli(item.CreatedAt).UTC().Format(time.RFC3339), status, item.Text)
 		if item.AttemptID != 0 {
 			fmt.Fprintf(writer, "Last attempt: %d\nHolds slot: %t\n", item.AttemptID, item.HoldsSlot)
 		}
@@ -180,7 +180,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if capacity.Enabled {
 			status = "enabled"
 		}
-		_, err = fmt.Fprintf(os.Stdout, "Admission: %s\nActive attempts: %d/%d\n", status, capacity.Active, capacity.Limit)
+		_, err = fmt.Fprintf(os.Stdout, "Admission: %s\nSlots held: %d/%d\n", status, capacity.Active, capacity.Limit)
 		return err
 	case "enable":
 		return store.ConfigureInbox(ctx, true, limit)

@@ -70,6 +70,7 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()
+	workers.Go(func() { admitInbox(ctx, store) })
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	var mu sync.Mutex

@@ -80,8 +80,9 @@ already live session.
 
 Only one daemon may own a catalogue, even across different runtime directories.
 Ordinary CLI commands can still read and write the catalogue. On restart, the
-daemon marks pre-dispatch inbox attempts interrupted and releases their slots.
-Attempts that may have reached a worker stay uncertain and keep their slots
+daemon keeps untouched inbox reservations for the secretary. If triage had
+started but dispatch had not, it marks the attempt interrupted and releases its
+slot. Attempts that may have reached a worker stay uncertain and keep their slots
 until a terminal outcome is confirmed. See the README for inbox commands.
 
 ## Detached idle shutdown

@@ -61,32 +61,36 @@ diagnostics appear in the daemon terminal. Stopping the daemon stops its agent
 containers; workspace files and saved conversations remain. A daemon restart
 does not recover live sessions. All session execution runs through the daemon.
 
-## Manual inbox
+## Inbox
 
-Submit and inspect tasks from any directory, even without a running daemon:
+A signal can be an observation or an instruction. Submit either from any
+directory, even without a running daemon. No workspace or worker brief is needed.
 
 ```sh
-pact inbox add "Investigate the slow build"
+pact inbox add "The build took 40 minutes."
+pact inbox add "Investigate the slow build."
 pact inbox list
 pact inbox show 1
 ```
 
-`add` prints the saved item ID. For a submission you may need to retry, pass
-`--request-key KEY` before the assignment; reusing the same key and exact
-assignment returns the original ID. Use no key or a different key for a
-separate task with the same text. Each installation has one inbox in its
-configured catalogue. All inbox commands accept `--config PATH`; `list` and
-`show` also accept `--json`. Listing and inspection do not start any work.
+`add` prints the saved signal ID. Manual submissions appear in the installation's
+inbox in receipt order, with source `manual` and the original text. To retry a
+delivery, pass `--request-key KEY` before the text. The same key and text return
+the original ID; changing the text for that key is an error. Without a key, even
+identical submissions are separate signals. All inbox commands accept
+`--config PATH`; `list` and `show` also accept `--json`. Both views are passive.
 
-Inbox admission is paused by default, with a limit of one automated attempt.
-Use `pact inbox enable` (optionally `--limit N`) and `pact inbox pause` to change
-admission without stopping existing work. `pact inbox status` shows the active
-count and limit; `list` identifies slot holders and items waiting for capacity.
-`pact inbox retry ID` queues a new attempt only if the previous attempt did not
-reach worker dispatch. An uncertain dispatch is not replayed.
+Admission starts paused, with one slot. Run `pact inbox enable` (optionally
+`--limit N`) to let the daemon reserve the oldest queued signals as slots become
+available. No per-signal start or terminal is needed. `pact inbox pause` stops
+new reservations, not intake or existing attempts. `pact inbox status` shows
+the count and limit; `list` identifies slot holders and signals waiting for room.
+Interactive sessions do not count against the limit.
 
-These commands configure admission; work will remain queued until Pact has a
-secretary to process it. Interactive sessions do not count against the limit.
+`reserved` means the signal has a slot, not that a model or worker is running.
+Secretary triage and worker launch are not implemented yet. A reservation that
+has not begun triage survives restart. Use `pact inbox retry ID` for a failed or
+interrupted triage; a dispatch that might have started is not replayed.
 
 ## Sessions
 
