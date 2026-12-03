@@ -9,7 +9,7 @@ import (
 
 // The handler is bound to the host-selected session; native navigation cannot
 // redirect that session or choose a different catalogue entry.
-func sessionBinding(store *state.Store, id int64) http.Handler {
+func sessionBinding(store *state.Store, executionID int64) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
@@ -24,7 +24,7 @@ func sessionBinding(store *state.Store, id int64) http.Handler {
 			http.Error(w, "invalid binding", http.StatusBadRequest)
 			return
 		}
-		if err := store.BindBackendRef(r.Context(), id, binding.BackendRef); err != nil {
+		if err := store.BindBackendRef(r.Context(), executionID, binding.BackendRef, binding.InitialPrompt); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}

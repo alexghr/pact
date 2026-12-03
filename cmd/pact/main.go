@@ -62,6 +62,7 @@ func run(ctx context.Context, args []string) error {
 				enableInboxUsage,
 				pauseInboxUsage,
 				retryInboxUsage,
+				dispatchInboxUsage,
 				approvalUsage,
 			)
 			return nil

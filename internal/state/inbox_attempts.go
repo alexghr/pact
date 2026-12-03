@@ -96,13 +96,24 @@ func (s *Store) BeginInboxTriage(ctx context.Context, attemptID int64) error {
 	return recordUpdate(result, err)
 }
 
-// BeginInboxDispatch records the boundary after which a worker might start.
-// The same attempt retains its slot; a second dispatch for it is rejected.
-func (s *Store) BeginInboxDispatch(ctx context.Context, attemptID int64) error {
-	result, err := s.db.ExecContext(ctx, `
-		UPDATE inbox_attempts SET phase = 'dispatching' WHERE id = ? AND phase = 'triaging'
-	`, attemptID)
-	return recordUpdate(result, err)
+// WorkerBrief is the accepted assignment, not the original signal text.
+type WorkerBrief struct {
+	AttemptID int64  `json:"attemptId"`
+	Text      string `json:"text"`
+}
+
+// WorkerSession recovers a previous acceptance without provisioning or resuming.
+func (s *Store) WorkerSession(ctx context.Context, worker WorkerBrief) (int64, error) {
+	var id int64
+	var brief string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT x.session_id, a.brief FROM inbox_attempts a
+		JOIN executions x ON x.id = a.worker_execution WHERE a.id = ?
+	`, worker.AttemptID).Scan(&id, &brief)
+	if err == nil && brief != worker.Text {
+		return 0, fmt.Errorf("attempt %d already accepted a different brief for session %d", worker.AttemptID, id)
+	}
+	return id, err
 }
 
 // FailInboxTriage releases the reservation only before the dispatch boundary.

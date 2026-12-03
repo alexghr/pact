@@ -172,6 +172,18 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  let promptedRef: string | undefined;
+  function receivedInitialPrompt(ctx: ExtensionContext, ref: string) {
+    if (ref !== promptedRef) return false;
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type !== "message" || entry.message.role !== "user") continue;
+      const content = entry.message.content;
+      if (typeof content === "string") return content === options.prompt;
+      return content.length === 1 && content[0].type === "text" && content[0].text === options.prompt;
+    }
+    return false;
+  }
+
   async function bind(ctx: ExtensionContext) {
     const ref = ctx.sessionManager.getSessionFile();
     if (existsSync(bound) || !ref || !existsSync(ref)) return;
@@ -179,7 +191,7 @@ export default function (pi: ExtensionAPI) {
       const response = await fetch(options.bindingURL, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ backendRef: ref }),
+        body: JSON.stringify({ backendRef: ref, initialPrompt: receivedInitialPrompt(ctx, ref) }),
         signal: AbortSignal.timeout(10000),
         redirect: "error",
       });
@@ -202,6 +214,7 @@ export default function (pi: ExtensionAPI) {
     // Native navigation and /reload also start sessions, but are not launches.
     // sendUserMessage treats the assignment as task input, not CLI files or commands.
     if (event.reason === "startup" && options.prompt) {
+      promptedRef = ctx.sessionManager.getSessionFile();
       pi.sendUserMessage(options.prompt);
     }
   });

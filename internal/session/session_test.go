@@ -19,8 +19,7 @@ func TestManagedLaunchFailureCanResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	nix := Nix{Container: "pact-test-nix", Volume: "pact-test-nix-volume"}
-	if _, err := New(t.Context(), store, nix, t.TempDir(), Options{Title: "Investigate deployment errors", Model: "saved", Capabilities: state.Capabilities{DIND: true, HostNetwork: true}}); err == nil {
+	if _, err := New(t.Context(), store, t.TempDir(), Options{Title: "Investigate deployment errors", Model: "saved", Capabilities: state.Capabilities{DIND: true, HostNetwork: true}}); err == nil {
 		t.Fatal("launch succeeded without Docker")
 	}
 	sessions, err := store.Sessions(t.Context(), "")
@@ -32,7 +31,7 @@ func TestManagedLaunchFailureCanResume(t *testing.T) {
 	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Restore(t.Context(), store, nix, session.ID, ""); err == nil {
+	if _, err := Restore(t.Context(), store, session.ID, ""); err == nil {
 		t.Fatal("resume succeeded without Docker")
 	}
 	after, err := store.Session(t.Context(), session.ID)

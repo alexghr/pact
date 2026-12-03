@@ -109,7 +109,20 @@ func TestInboxAdmissionUnderCompetingClaims(t *testing.T) {
 	if err := store.FinishInboxDispatch(ctx, worker, true, "too early"); err == nil {
 		t.Fatal("worker outcome accepted before dispatch")
 	}
-	if err := store.BeginInboxDispatch(ctx, worker); err != nil {
+	brief := &WorkerBrief{AttemptID: worker, Text: "Investigate the build time."}
+	workspace := Workspace{Path: t.TempDir(), Status: "ready"}
+	saved, err := store.CreateSession(ctx, workspace, Session{Backend: "pi"}, brief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "pi"}, brief); err == nil {
+		t.Fatal("duplicate acceptance created another worker")
+	}
+	sessions, err := store.Sessions(ctx, "")
+	if err != nil || len(sessions) != 1 || sessions[0].ID != saved.ID {
+		t.Fatalf("duplicate left extra sessions: %+v, %v", sessions, err)
+	}
+	if err := store.StartExecution(ctx, saved.ExecutionID); err != nil {
 		t.Fatal(err)
 	}
 	noClaim() // Handoff retains the same slot.
@@ -120,7 +133,7 @@ func TestInboxAdmissionUnderCompetingClaims(t *testing.T) {
 		t.Fatal("late worker outcome replaced a terminal result")
 	}
 	item, err := store.InboxItem(ctx, ids[1])
-	if err != nil || item.Status != "succeeded" || item.Detail != "build ready" || item.HoldsSlot {
+	if err != nil || item.Status != "succeeded" || item.Detail != "build ready" || item.HoldsSlot || item.SessionID != saved.ID || item.Brief != brief.Text || item.LaunchedAt == 0 || item.DeliveredAt != 0 {
 		t.Fatalf("completed work: %+v, %v", item, err)
 	}
 	retry, ok, err := store.ClaimInbox(ctx)

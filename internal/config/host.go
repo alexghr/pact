@@ -195,7 +195,7 @@ func defaultStateDir() (string, error) {
 // Only the configured managed root is constrained. Operators choose what an
 // explicit -w workspace exposes, including any host files inside it.
 func (cfg HostConfig) validatePaths(configPath string) error {
-	root, err := canonicalPath(cfg.WorkspaceRoot)
+	root, err := CanonicalPath(cfg.WorkspaceRoot)
 	if err != nil {
 		return fmt.Errorf("resolve workspaceRoot: %w", err)
 	}
@@ -204,7 +204,7 @@ func (cfg HostConfig) validatePaths(configPath string) error {
 		{"config directory", filepath.Dir(configPath)},
 		{"config file", configPath},
 	} {
-		path, err := canonicalPath(target.path)
+		path, err := CanonicalPath(target.path)
 		if err != nil {
 			return fmt.Errorf("resolve %s: %w", target.name, err)
 		}
@@ -219,9 +219,9 @@ func (cfg HostConfig) validatePaths(configPath string) error {
 	return nil
 }
 
-// Resolve existing ancestors so a first launch can validate paths before the
-// database or workspace root exists. A dangling symlink still returns an error.
-func canonicalPath(path string) (string, error) {
+// CanonicalPath resolves existing ancestors, including before the database or
+// workspace root exists. A dangling symlink still returns an error.
+func CanonicalPath(path string) (string, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
@@ -231,7 +231,7 @@ func canonicalPath(path string) (string, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	parent, err := canonicalPath(filepath.Dir(path))
+	parent, err := CanonicalPath(filepath.Dir(path))
 	if err != nil {
 		return "", err
 	}

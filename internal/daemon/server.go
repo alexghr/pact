@@ -20,6 +20,7 @@ import (
 )
 
 type request struct {
+	Worker     *state.WorkerBrief  `json:"worker,omitempty"`
 	Options    *session.Options    `json:"options,omitempty"`
 	SessionID  int64               `json:"sessionId,omitempty"`
 	ResumeID   *int64              `json:"resumeId,omitempty"`
@@ -97,11 +98,15 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 				_ = encoder.Encode(response{Error: "cannot start and resume a session together"})
 				return
 			}
+			if req.Worker != nil && (req.Options != nil || req.ResumeID != nil || req.SessionID != 0 || !req.Detach) {
+				_ = encoder.Encode(response{Error: "worker dispatch must be a detached new session"})
+				return
+			}
 			configPath := req.ConfigPath
 			if req.Options != nil {
 				configPath = req.Options.ConfigPath
 			}
-			if req.Options != nil || req.ResumeID != nil {
+			if req.Options != nil || req.ResumeID != nil || req.Worker != nil {
 				if err := validateSessionConfig(cfg, configPath); err != nil {
 					_ = encoder.Encode(response{Error: err.Error()})
 					return
@@ -109,32 +114,14 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 			}
 			// Serialize provisioning; the actual executions run independently.
 			mu.Lock()
-			var err error
-			current := sessions[req.SessionID]
-			if req.ResumeID != nil {
-				req.SessionID, current, err = resumeTarget(ctx, store, sessions, *req.ResumeID)
-			}
-			restore := req.ResumeID != nil && current == nil
-			if err == nil && (req.Options != nil || restore) {
-				var nix session.Nix
-				nix, err = session.PrepareNix(ctx)
-				if err == nil {
-					var run *session.Session
-					if restore {
-						run, err = session.Restore(ctx, store, nix, req.SessionID, req.ConfigPath)
-					} else {
-						run, err = session.New(ctx, store, nix, cfg.WorkspaceRoot, *req.Options)
-					}
-					if err == nil {
-						current = newLiveSession()
-						current.id = run.Record.ID
-						req.SessionID = run.Record.ID
-						sessions[req.SessionID] = current
-						workers.Go(func() { current.run(ctx, run, req.Size) })
-					}
-				}
-			}
+			id, current, err := provision(ctx, store, cfg.WorkspaceRoot, sessions, &workers, req)
 			mu.Unlock()
+			req.SessionID = id
+			if err == nil && req.Worker != nil {
+				// Acceptance (including a duplicate request), not a delivery receipt.
+				_ = encoder.Encode(response{SessionID: id})
+				return
+			}
 			if err == nil && current == nil {
 				saved, lookupErr := store.Session(ctx, req.SessionID)
 				switch {
@@ -165,6 +152,40 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 			}
 		})
 	}
+}
+
+// Called under the registry lock: a retry observes the committed identity even
+// if the first connection disappeared during allocation or after launch.
+func provision(ctx context.Context, store *state.Store, root string, sessions map[int64]*liveSession, workers *sync.WaitGroup, req request) (int64, *liveSession, error) {
+	var run *session.Session
+	var err error
+	switch {
+	case req.Worker != nil:
+		id, lookupErr := store.WorkerSession(ctx, *req.Worker)
+		if !errors.Is(lookupErr, sql.ErrNoRows) {
+			return id, nil, lookupErr
+		}
+		run, err = session.New(ctx, store, root, session.Options{Worker: req.Worker, ConfigPath: req.ConfigPath,
+			Title: fmt.Sprintf("Inbox attempt %d", req.Worker.AttemptID)})
+	case req.Options != nil:
+		run, err = session.New(ctx, store, root, *req.Options)
+	case req.ResumeID != nil:
+		id, current, lookupErr := resumeTarget(ctx, store, sessions, *req.ResumeID)
+		if lookupErr != nil || current != nil {
+			return id, current, lookupErr
+		}
+		run, err = session.Restore(ctx, store, id, req.ConfigPath)
+	default:
+		return req.SessionID, sessions[req.SessionID], nil
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	current := newLiveSession()
+	current.id = run.Record.ID
+	sessions[current.id] = current
+	workers.Go(func() { current.run(ctx, run, req.Size) })
+	return current.id, current, nil
 }
 
 func validateSessionConfig(daemon config.HostConfig, path string) error {

@@ -165,7 +165,7 @@ func TestUpgradeRetainsSessionBindingAndStorage(t *testing.T) {
 		saved.Storage.StateVolume != "pact-state-legacyroot" || !saved.Storage.Provisioned {
 		t.Fatalf("upgrade changed session identity or storage: %+v", saved)
 	}
-	if err := store.BindBackendRef(t.Context(), 9, "another"); err != nil {
+	if err := store.BindBackendRef(t.Context(), saved.ExecutionID, "another", false); err != nil {
 		t.Fatal(err)
 	}
 	_, err = store.CreateExecution(t.Context(), 9, saved.Settings)

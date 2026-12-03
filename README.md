@@ -88,9 +88,25 @@ the count and limit; `list` identifies slot holders and signals waiting for room
 Interactive sessions do not count against the limit.
 
 `reserved` means the signal has a slot, not that a model or worker is running.
-Secretary triage and worker launch are not implemented yet. A reservation that
-has not begun triage survives restart. Use `pact inbox retry ID` for a failed or
-interrupted triage; a dispatch that might have started is not replayed.
+Automatic secretary triage is not implemented yet. To exercise a reservation
+with an accepted brief, use the **attempt ID** from `pact inbox list`:
+
+```sh
+pact inbox dispatch 3 "Investigate the slow build and report the cause."
+pact inbox show 1     # signal ID: shows the brief, worker session ID and delivery evidence
+pact resume 42        # worker session ID: reattach or reopen with the saved workspace
+```
+
+Dispatch starts an ordinary detached Pi session in a fresh managed workspace.
+Repeating the same attempt and brief returns its saved session ID, even if the
+launch failed. It never starts a replacement. The ID confirms acceptance, not
+that Pi received the brief or completed the task. Check `inbox show` for launch,
+confirmed input delivery, or failure. Send follow-ups in the native terminal.
+
+A reservation that has not begun triage survives restart. Use `pact inbox retry ID`
+for a failed or interrupted triage; an ambiguous worker dispatch is not
+replayed. After a hard daemon crash, check for a leftover running container
+before reopening the worker.
 
 ## Sessions
 

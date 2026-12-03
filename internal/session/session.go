@@ -26,14 +26,15 @@ import (
 type Capabilities = state.Capabilities
 
 type Options struct {
-	Workspace    string       `json:"workspace,omitempty"`
-	Title        string       `json:"title"`
-	Backend      string       `json:"backend,omitempty"`
-	Model        string       `json:"model"`
-	Effort       string       `json:"effort,omitempty"`
-	Prompt       string       `json:"prompt,omitempty"`
-	ConfigPath   string       `json:"configPath,omitempty"`
-	Capabilities Capabilities `json:"capabilities"`
+	Worker       *state.WorkerBrief `json:"-"`
+	Workspace    string             `json:"workspace,omitempty"`
+	Title        string             `json:"title"`
+	Backend      string             `json:"backend,omitempty"`
+	Model        string             `json:"model"`
+	Effort       string             `json:"effort,omitempty"`
+	Prompt       string             `json:"prompt,omitempty"`
+	ConfigPath   string             `json:"configPath,omitempty"`
+	Capabilities Capabilities       `json:"capabilities"`
 }
 
 type Terminal struct {
@@ -63,30 +64,38 @@ type Session struct {
 	cleanupErr                   error
 }
 
-func New(ctx context.Context, store *state.Store, nix Nix, workspaceRoot string, options Options) (*Session, error) {
+func New(ctx context.Context, store *state.Store, workspaceRoot string, options Options) (*Session, error) {
 	record, err := createRecord(ctx, store, workspaceRoot, options)
 	if err != nil {
 		return nil, err
 	}
-	s, err := prepare(ctx, store, nix, record, options.ConfigPath)
+	s, err := prepare(ctx, store, record, options.ConfigPath)
 	if err != nil {
 		return nil, err
 	}
 	s.prompt = options.Prompt
+	if options.Worker != nil {
+		s.prompt = options.Worker.Text
+	}
 	return s, nil
 }
 
-func Restore(ctx context.Context, store *state.Store, nix Nix, id int64, configPath string) (*Session, error) {
+func Restore(ctx context.Context, store *state.Store, id int64, configPath string) (*Session, error) {
 	record, err := restoreRecord(ctx, store, id)
 	if err != nil {
 		return nil, err
 	}
-	return prepare(ctx, store, nix, record, configPath)
+	return prepare(ctx, store, record, configPath)
 }
 
-func prepare(ctx context.Context, store *state.Store, nix Nix, record state.Session, configPath string) (*Session, error) {
-	s := &Session{store: store, Record: record, nix: nix, configPath: configPath}
-	if err := prepareStorage(ctx, store, record.Storage); err != nil {
+func prepare(ctx context.Context, store *state.Store, record state.Session, configPath string) (*Session, error) {
+	s := &Session{store: store, Record: record, configPath: configPath}
+	var err error
+	s.nix, err = PrepareNix(ctx)
+	if err == nil {
+		err = prepareStorage(ctx, store, record.Storage)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("prepare session %d: %w", record.ID, errors.Join(err, s.Cleanup(err, "")))
 	}
 	s.Record.Storage.Provisioned = true
@@ -139,7 +148,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	servers = append(servers, hostbridge.Server{Path: gitbroker.HandlerPath, Handler: s.broker},
 		hostbridge.Server{Path: pi.AuthPath, Handler: s.auth},
-		hostbridge.Server{Path: "/harness/binding", Handler: sessionBinding(s.store, s.Record.ID)})
+		hostbridge.Server{Path: "/harness/binding", Handler: sessionBinding(s.store, s.Record.ExecutionID)})
 	s.bridge, err = hostbridge.Start(servers)
 	if err != nil {
 		return err
@@ -230,8 +239,10 @@ func (s *Session) Cleanup(runErr error, stopReason string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	var removeErr error
 	if s.containerID != "" {
-		s.cleanupErr = docker.RemoveContainer(ctx, s.containerID, true, true)
+		removeErr = docker.RemoveContainer(ctx, s.containerID, true, true)
+		s.cleanupErr = removeErr
 	}
 	if s.dindCleanup != nil {
 		s.cleanupErr = errors.Join(s.cleanupErr, s.dindCleanup())
@@ -256,7 +267,9 @@ func (s *Session) Cleanup(runErr error, stopReason string) error {
 			status = state.Failed
 		}
 	}
-	if s.interrupted {
+	if removeErr != nil {
+		status = state.StopUnconfirmed
+	} else if s.interrupted {
 		status = state.Interrupted
 	}
 	message := ""

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -29,15 +30,19 @@ type Storage struct {
 type ExecutionStatus string
 
 const (
-	Succeeded     ExecutionStatus = "succeeded"
-	Failed        ExecutionStatus = "failed"
-	StartupFailed ExecutionStatus = "startupFailed"
-	Interrupted   ExecutionStatus = "interrupted"
+	Succeeded       ExecutionStatus = "succeeded"
+	Failed          ExecutionStatus = "failed"
+	StartupFailed   ExecutionStatus = "startupFailed"
+	Interrupted     ExecutionStatus = "interrupted"
+	StopUnconfirmed ExecutionStatus = "stopUnconfirmed"
 )
 
 // CreateSession records a workspace, session, and initial execution atomically.
 // The caller supplies canonical paths and resource identities.
-func (s *Store) CreateSession(ctx context.Context, workspace Workspace, session Session) (Session, error) {
+func (s *Store) CreateSession(ctx context.Context, workspace Workspace, session Session, worker *WorkerBrief) (Session, error) {
+	if worker != nil && strings.TrimSpace(worker.Text) == "" {
+		return Session{}, fmt.Errorf("worker brief is empty")
+	}
 	settings, err := json.Marshal(session.Settings)
 	if err != nil {
 		return Session{}, fmt.Errorf("encode settings: %w", err)
@@ -77,6 +82,15 @@ func (s *Store) CreateSession(ctx context.Context, workspace Workspace, session 
 	if err != nil {
 		return Session{}, err
 	}
+	if worker != nil {
+		result, err := tx.ExecContext(ctx, `
+			UPDATE inbox_attempts SET phase = 'dispatching', worker_execution = ?, brief = ?
+			WHERE id = ? AND phase IN ('reserved', 'triaging') AND worker_execution IS NULL
+		`, session.ExecutionID, worker.Text, worker.AttemptID)
+		if err := recordUpdate(result, err); err != nil {
+			return Session{}, fmt.Errorf("attempt %d cannot dispatch: %w", worker.AttemptID, err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return Session{}, fmt.Errorf("commit session: %w", err)
 	}
@@ -107,11 +121,34 @@ func (s *Store) StartExecution(ctx context.Context, id int64) error {
 }
 
 func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionStatus, exitCode int, message, stopReason string) error {
-	result, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx,
 		"UPDATE executions SET status = ?, finished_at = ?, exit_code = ?, error = ?, stop_reason = ? WHERE id = ?",
 		status, time.Now().UnixMilli(), exitCode, message, stopReason, id,
 	)
-	return recordUpdate(result, err)
+	if err := recordUpdate(result, err); err != nil {
+		return err
+	}
+	// Process exit isn't a handoff or proof of delivery. A resume has a
+	// different execution ID and cannot rewrite the original attempt.
+	phase := "workerFailed"
+	switch status {
+	case Succeeded:
+		phase = "stopped"
+	case Interrupted:
+		phase = "workerInterrupted"
+	case StopUnconfirmed:
+		phase = "uncertain"
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE inbox_attempts SET phase = ?, detail = ?
+		WHERE worker_execution = ? AND phase = 'dispatching'`, phase, message, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func recordUpdate(result sql.Result, err error) error {

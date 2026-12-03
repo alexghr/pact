@@ -79,7 +79,20 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	saved, err := store.CreateSession(ctx, state.Workspace{Path: workspace, Status: "ready"}, state.Session{Backend: "pi"})
+	signal, err := store.AddManualSignal(ctx, "Investigate a codename", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfigureInbox(ctx, true, 1); err != nil {
+		t.Fatal(err)
+	}
+	claim, ok, err := store.ClaimInbox(ctx)
+	if err != nil || !ok {
+		t.Fatalf("claim: %v, %v", ok, err)
+	}
+	const original = "Remember the codename cobalt-otter."
+	worker := state.WorkerBrief{AttemptID: claim.AttemptID, Text: original}
+	saved, err := store.CreateSession(ctx, state.Workspace{Path: workspace, Status: "ready"}, state.Session{Backend: "pi"}, &worker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +103,7 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 			return
 		}
 		var value harness.Binding
-		if json.NewDecoder(r.Body).Decode(&value) != nil || store.BindBackendRef(r.Context(), saved.ID, value.BackendRef) != nil {
+		if json.NewDecoder(r.Body).Decode(&value) != nil || store.BindBackendRef(r.Context(), saved.ExecutionID, value.BackendRef, value.InitialPrompt) != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -164,7 +177,7 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		go func() { defer close(inputDone); current.copyInput(inputCtx, writer) }()
 		runCtx, stopRun := context.WithCancelCause(ctx)
 		command := exec.CommandContext(runCtx, "socat", "-", "EXEC:"+strings.Join(args, " ")+",pty,setsid,ctty,rawer,echo=0")
-		command.Dir = workspace
+		command.Dir = saved.Workspace
 		command.Stdin, command.Stdout = input, current
 		var logs bytes.Buffer
 		command.Stderr = &logs
@@ -240,7 +253,6 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		}
 	}
 	current.id, current.idleTimeout = saved.ID, 250*time.Millisecond
-	const original = "Remember the codename cobalt-otter."
 	observed, done := start(current, harness.Options{Prompt: original}, continuations)
 	first := nextRequest()
 	first.reply <- http.StatusServiceUnavailable
@@ -317,7 +329,11 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 	if !stopped {
 		t.Fatal("Pi exited without acknowledging native idle shutdown")
 	}
-	saved, err = store.Session(ctx, saved.ID)
+	item, err := store.InboxItem(ctx, signal)
+	if err != nil || item.SessionID != saved.ID || item.DeliveredAt == 0 {
+		t.Fatalf("worker did not confirm the brief: %+v, %v", item, err)
+	}
+	saved, err = store.Session(ctx, item.SessionID)
 	if err != nil || saved.BackendRef == "" {
 		t.Fatalf("lost saved conversation: %+v, %v", saved, err)
 	}

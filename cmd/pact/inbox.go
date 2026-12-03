@@ -9,10 +9,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"text/tabwriter"
 	"time"
 
+	"github.com/alexghr/pact/internal/daemon"
 	"github.com/alexghr/pact/internal/session"
 )
 
@@ -23,13 +25,14 @@ const (
 	inboxCapacityUsage = "inbox status [--config PATH] [--json]"
 	enableInboxUsage   = "inbox enable [--config PATH] [--limit N]"
 	pauseInboxUsage    = "inbox pause [--config PATH]"
+	dispatchInboxUsage = "inbox dispatch [--config PATH] ATTEMPT_ID BRIEF"
 	retryInboxUsage    = "inbox retry [--config PATH] ID"
 )
 
 func manageInbox(ctx context.Context, args []string) (runErr error) {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		printUsage(os.Stderr, addInboxUsage, listInboxUsage, showInboxUsage,
-			inboxCapacityUsage, enableInboxUsage, pauseInboxUsage, retryInboxUsage)
+			inboxCapacityUsage, enableInboxUsage, pauseInboxUsage, retryInboxUsage, dispatchInboxUsage)
 		return flag.ErrHelp
 	}
 
@@ -70,6 +73,8 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		})
 	case "pause":
 		usage = pauseInboxUsage
+	case "dispatch":
+		usage = dispatchInboxUsage
 	case "retry":
 		usage = retryInboxUsage
 	default:
@@ -93,6 +98,16 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if flags.NArg() != 0 {
 			return fmt.Errorf("unexpected argument: %q", flags.Arg(0))
 		}
+	case "dispatch":
+		attempt, err := strconv.ParseInt(flags.Arg(0), 10, 64)
+		if flags.NArg() != 2 || err != nil || attempt <= 0 {
+			return errors.New("a positive attempt ID and worker brief are required")
+		}
+		path, err := filepath.Abs(configPath)
+		if err != nil {
+			return err
+		}
+		return daemon.Dispatch(ctx, attempt, flags.Arg(1), path)
 	case "show", "retry":
 		parsed, err := strconv.ParseInt(flags.Arg(0), 10, 64)
 		if flags.NArg() != 1 || err != nil || parsed <= 0 {
@@ -163,6 +178,10 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			item.ID, item.Source, time.UnixMilli(item.CreatedAt).UTC().Format(time.RFC3339), status, item.Text)
 		if item.AttemptID != 0 {
 			fmt.Fprintf(writer, "Last attempt: %d\nHolds slot: %t\n", item.AttemptID, item.HoldsSlot)
+		}
+		if item.SessionID != 0 {
+			fmt.Fprintf(writer, "Worker session: %d\nBrief: %q\nLaunch confirmed: %t\nDelivery confirmed: %t\n",
+				item.SessionID, item.Brief, item.LaunchedAt != 0, item.DeliveredAt != 0)
 		}
 		if item.Detail != "" {
 			fmt.Fprintf(writer, "Detail: %q\n", item.Detail)

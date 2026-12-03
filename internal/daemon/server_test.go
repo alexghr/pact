@@ -25,7 +25,7 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	saved, err := store.CreateSession(t.Context(), state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"})
+	saved, err := store.CreateSession(t.Context(), state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,9 @@ func TestDaemonAdmitsAndRecoversInbox(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := store.BeginInboxDispatch(ctx, first.AttemptID); err != nil {
+	brief := state.WorkerBrief{AttemptID: first.AttemptID, Text: "Investigate the build time."}
+	saved, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, &brief)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := store.ConfigureInbox(ctx, false, 0); err != nil {
@@ -208,6 +210,9 @@ func TestDaemonAdmitsAndRecoversInbox(t *testing.T) {
 		if err != nil || item.Status != want || item.HoldsSlot != (id == first.ID) {
 			t.Fatalf("after restart want %s: %+v, %v", want, item, err)
 		}
+	}
+	if id, err := store.WorkerSession(ctx, brief); err != nil || id != saved.ID {
+		t.Fatalf("lost worker identity after restart: %d, %v", id, err)
 	}
 	if err := store.RetryInbox(ctx, first.ID); err == nil {
 		t.Fatal("ambiguous dispatch unexpectedly retryable")
@@ -247,6 +252,96 @@ func TestDaemonAdmitsAndRecoversInbox(t *testing.T) {
 	retry := reservation(second.ID)
 	if retry.AttemptID == second.AttemptID || retry.Source != second.Source || retry.Text != second.Text {
 		t.Fatalf("expected a new attempt on the original signal: %+v", retry)
+	}
+}
+
+func TestDispatchRecoversWorkerAfterDisconnect(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	if err := config.InitEmptyConfig(configPath); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := session.OpenStore(ctx, cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	id, err := store.AddManualSignal(ctx, "The build took 40 minutes.", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfigureInbox(ctx, true, 1); err != nil {
+		t.Fatal(err)
+	}
+	claim, ok, err := store.ClaimInbox(ctx)
+	if err != nil || !ok {
+		t.Fatalf("claim: %v, %v", ok, err)
+	}
+	socket, stop := serveTestDaemon(t, cfg)
+	submit := func(brief string) net.Conn {
+		t.Helper()
+		conn, err := net.Dial("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		req := request{Worker: &state.WorkerBrief{AttemptID: claim.AttemptID, Text: brief}, ConfigPath: configPath, Detach: true}
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	const brief = "Find the slow build step."
+	_ = submit(brief).Close() // Lose the reply; daemon owns the launch.
+	timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var item state.InboxItem
+	for {
+		item, err = store.InboxItem(timeout, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Status == "workerFailed" {
+			break
+		}
+		select {
+		case <-timeout.Done():
+			t.Fatalf("lost launch failure: %+v", item)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if item.SessionID == 0 || item.Brief != brief || item.Detail == "" || item.DeliveredAt != 0 || item.LaunchedAt != 0 || item.HoldsSlot {
+		t.Fatalf("launch failure lost acceptance or reported delivery: %+v", item)
+	}
+	stop()
+	serveTestDaemon(t, cfg)
+	for _, text := range []string{brief, "Replace the brief"} {
+		conn := submit(text)
+		var reply response
+		err := json.NewDecoder(conn).Decode(&reply)
+		_ = conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text == brief && (reply.SessionID != item.SessionID || reply.Error != "") || text != brief && reply.Error == "" {
+			t.Fatalf("unexpected retry response: %+v", reply)
+		}
+	}
+	sessions, err := store.Sessions(ctx, "")
+	if err != nil || len(sessions) != 1 || sessions[0].ID != item.SessionID {
+		t.Fatalf("retry replaced the worker: %+v, %v", sessions, err)
+	}
+	dirs, err := os.ReadDir(cfg.WorkspaceRoot)
+	if err != nil || len(dirs) != 1 || dirs[0].Name() != filepath.Base(sessions[0].Workspace) {
+		t.Fatalf("retry replaced the workspace: %v, %v", dirs, err)
 	}
 }
 

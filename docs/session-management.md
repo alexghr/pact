@@ -9,8 +9,8 @@ conversation format and interprets the opaque `BackendRef`.
 
 `cmd/pact` parses flags before setup and sends start, resume, or attach requests
 to the daemon. `pact daemon` opens the host catalogue and calls
-`session.PrepareNix(ctx)` to start or reuse the fixed shared Nix service. It passes
-this runtime handle to `session.New` or `session.Restore` and runs
+`session.New` or `session.Restore`. These record the execution before preparing
+the shared Nix service and private storage. The daemon runs
 `StartTerminal`, followed by `Cleanup`. Constructors allocate or restore
 persistent resources. `StartTerminal` owns transient service startup and terminal
 execution. Config loading resolves `databasePath` and `workspaceRoot` and
@@ -33,7 +33,7 @@ keeps the config it started with.
 
 A new session allocates a managed directory when no workspace is supplied,
 records its private agent-state volume and root key, and prepares persistent
-roots in the supplied Nix store. The shared container and volume names are not
+roots in the shared Nix store. The shared container and volume names are not
 session data or catalogue entries. Restore reuses the private state and root key,
 and validates the recorded workspace. It does not search native history or choose another conversation.
 
@@ -51,7 +51,7 @@ It tolerates partial startup and repeated calls. Persistent workspace files,
 private agent state and the shared daemon remain available.
 
 `running` describes attached process startup. Outcomes are `succeeded`, `failed`,
-`startupFailed`, or `interrupted`. Cleanup and final bookkeeping have bounded
+`startupFailed`, `interrupted`, or `stopUnconfirmed` if container removal failed. Cleanup and final bookkeeping have bounded
 contexts independent of cancellation. A hard crash leaves resources and possibly
 unfinished execution records for manual intervention. Pact does not journal
 session resources, recover live sessions, or replay prompts automatically.
@@ -84,6 +84,23 @@ daemon keeps untouched inbox reservations for the secretary. If triage had
 started but dispatch had not, it marks the attempt interrupted and releases its
 slot. Attempts that may have reached a worker stay uncertain and keep their slots
 until a terminal outcome is confirmed. See the README for inbox commands.
+
+### Inbox dispatch
+
+A detached dispatch supplies an attempt ID and the exact accepted brief. The
+session creation transaction changes the held reservation to `dispatching` and
+saves the brief and initial execution ID alongside the new workspace and session
+records. Only the winning create allocates the workspace or provisions Pi.
+Retries look up the original session, not a live execution: a matching brief
+returns the ID without starting or resuming; a different brief is rejected.
+
+`pact inbox show --json ID` exposes the accepted `brief`, `acceptedAt`, and `sessionId`.
+`launchedAt` is process startup for that **first execution**. `deliveredAt` is
+the native binding report for a durable conversation whose first user message
+matches the startup brief. Missing evidence means unconfirmed, not safe to send
+again. Neither report establishes task completion. A known exit without handoff
+is `stopped`, `workerFailed`, or `workerInterrupted`; an unconfirmed stop is `uncertain` and
+keeps its slot. Resume creates no new dispatch evidence.
 
 ## Detached idle shutdown
 
@@ -189,7 +206,7 @@ See [workspaces](workspaces.md) and [Nix storage](nix-storage.md).
 
 Migrations retain session IDs, workspace paths, private state volumes, and root
 keys. Shared Nix identities are removed from the catalogue; sessions use the
-runtime service supplied by the daemon. Existing sessions receive their earliest
+shared runtime service. Existing sessions receive their earliest
 recorded native reference, falling back to the earliest non-internal cached thread when necessary. The old
 thread catalogue and environment table are removed. Stored Docker/network flags
 become `settings.capabilities.dind` and `settings.capabilities.hostNetwork`.

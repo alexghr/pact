@@ -8,7 +8,7 @@ import (
 func createSession(t *testing.T, store *Store, path string) Session {
 	t.Helper()
 	record, err := store.CreateSession(t.Context(), Workspace{Path: path, Owner: "operator", Status: "ready"},
-		Session{Backend: "pi", Storage: Storage{Key: rand.Text(), StateVolume: "private"}})
+		Session{Backend: "pi", Storage: Storage{Key: rand.Text(), StateVolume: "private"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,7 @@ func TestSessionAllocation(t *testing.T) {
 		go func() {
 			<-start
 			record, err := store.CreateSession(t.Context(), Workspace{Path: workspace, Owner: "operator", Status: "ready"},
-				Session{Backend: "pi", Storage: Storage{Key: rand.Text()}})
+				Session{Backend: "pi", Storage: Storage{Key: rand.Text()}}, nil)
 			results <- result{record, err}
 		}()
 	}
@@ -64,7 +64,7 @@ func TestSessionAllocationRollsBack(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	store := openStore(t)
 	// An invalid backend fails the session insert after workspace insertion.
-	_, err := store.CreateSession(t.Context(), Workspace{Path: "/workspace", Owner: "operator", Status: "ready"}, Session{})
+	_, err := store.CreateSession(t.Context(), Workspace{Path: "/workspace", Owner: "operator", Status: "ready"}, Session{}, nil)
 	if err == nil {
 		t.Fatal("session with an empty backend succeeded")
 	}

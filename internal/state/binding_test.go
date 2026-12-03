@@ -7,7 +7,7 @@ func TestBackendBindingSurvivesNativeNavigation(t *testing.T) {
 	store := openStore(t)
 	launch := createSession(t, store, t.TempDir())
 	for _, ref := range []string{"original", "original", "native-new"} {
-		if err := store.BindBackendRef(t.Context(), launch.ID, ref); err != nil {
+		if err := store.BindBackendRef(t.Context(), launch.ExecutionID, ref, false); err != nil {
 			t.Fatal(err)
 		}
 	}

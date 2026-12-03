@@ -9,14 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/state"
 )
 
 func newWorkspacePath(root string) (string, error) {
-	if err := os.MkdirAll(root, 0700); err != nil {
-		return "", fmt.Errorf("create workspace storage: %w", err)
-	}
-	root, err := filepath.EvalSymlinks(root)
+	root, err := config.CanonicalPath(root)
 	if err != nil {
 		return "", err
 	}
@@ -25,6 +23,9 @@ func newWorkspacePath(root string) (string, error) {
 
 // The catalogue records allocation intent before touching this directory.
 func allocateWorkspace(ctx context.Context, store *state.Store, w state.Workspace) error {
+	if err := os.MkdirAll(filepath.Dir(w.Path), 0700); err != nil {
+		return fmt.Errorf("create workspace storage: %w", err)
+	}
 	if err := os.Mkdir(w.Path, 0700); err != nil {
 		return err
 	}

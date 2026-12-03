@@ -17,6 +17,11 @@ type InboxItem struct {
 	CreatedAt          int64  `json:"createdAt"`
 	Status             string `json:"status"`
 	AttemptID          int64  `json:"attemptId,omitempty"`
+	SessionID          int64  `json:"sessionId,omitempty"`
+	Brief              string `json:"brief,omitempty"`
+	AcceptedAt         int64  `json:"acceptedAt,omitempty"`
+	LaunchedAt         int64  `json:"launchedAt,omitempty"`
+	DeliveredAt        int64  `json:"deliveredAt,omitempty"`
 	Detail             string `json:"detail,omitempty"`
 	HoldsSlot          bool   `json:"holdsSlot,omitempty"`
 	WaitingForCapacity bool   `json:"waitingForCapacity,omitempty"`
@@ -25,12 +30,14 @@ type InboxItem struct {
 const inboxQuery = `
 	SELECT i.id, i.text, i.source, i.created_at,
 	       CASE WHEN i.queued THEN 'queued' ELSE a.phase END,
-	       COALESCE(a.id, 0), COALESCE(a.detail, ''),
+	       COALESCE(a.id, 0), COALESCE(a.detail, ''), COALESCE(x.session_id, 0),
+	       COALESCE(a.brief, ''), COALESCE(x.created_at, 0), COALESCE(x.started_at, 0), COALESCE(a.delivered_at, 0),
 	       NOT i.queued AND COALESCE(a.` + holdingSlot + `, 0),
 	       i.queued AND p.enabled AND p.active_limit <= (SELECT COUNT(*) FROM inbox_attempts WHERE ` + holdingSlot + `)
 	FROM inbox_items i
 	CROSS JOIN inbox_scheduler p
-	LEFT JOIN inbox_attempts a ON a.id = (SELECT MAX(id) FROM inbox_attempts WHERE item_id = i.id)`
+	LEFT JOIN inbox_attempts a ON a.id = (SELECT MAX(id) FROM inbox_attempts WHERE item_id = i.id)
+	LEFT JOIN executions x ON x.id = a.worker_execution`
 
 // AddManualSignal commits the text before returning its identity. An empty
 // request key means a new submission even if the text already exists.
@@ -87,7 +94,7 @@ func (s *Store) InboxItem(ctx context.Context, id int64) (InboxItem, error) {
 func scanInboxItem(row interface{ Scan(...any) error }) (InboxItem, error) {
 	var item InboxItem
 	err := row.Scan(&item.ID, &item.Text, &item.Source, &item.CreatedAt, &item.Status,
-		&item.AttemptID, &item.Detail, &item.HoldsSlot, &item.WaitingForCapacity)
+		&item.AttemptID, &item.Detail, &item.SessionID, &item.Brief, &item.AcceptedAt, &item.LaunchedAt, &item.DeliveredAt, &item.HoldsSlot, &item.WaitingForCapacity)
 	if err != nil {
 		return InboxItem{}, fmt.Errorf("read inbox item: %w", err)
 	}
