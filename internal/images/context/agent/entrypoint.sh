@@ -17,16 +17,13 @@ if [[ "$(id -u)" == "0" ]]; then
   chown pact:"$pact_group" /home/pact /etc/pi
   if [[ -n "${PACT_AGENT_STATE_DIR:-}" ]]; then
     mkdir -p "$PACT_AGENT_STATE_DIR"
-    if [[ ! -e "$PACT_AGENT_STATE_DIR/settings.json" ]]; then
+    if [[ -n "${PI_CODING_AGENT_DIR:-}" && ! -e "$PACT_AGENT_STATE_DIR/settings.json" ]]; then
       cp /opt/pact/pi-settings.json "$PACT_AGENT_STATE_DIR/settings.json"
     fi
-    chown pact:"$pact_group" "$PACT_AGENT_STATE_DIR"
-    shopt -s dotglob nullglob
-    for entry in "$PACT_AGENT_STATE_DIR"/*; do
-      if [[ "$entry" != "${PACT_AGENT_AUTH_FILE:-}" && "$entry" != "${PACT_AGENT_MODELS_FILE:-}" ]]; then
-        chown -R pact:"$pact_group" "$entry"
-      fi
-    done
+    # Native auth and models may be read-only mounts nested in the state volume.
+    find "$PACT_AGENT_STATE_DIR" \
+      \( -path "${PACT_AGENT_AUTH_FILE:-}" -o -path "${PACT_AGENT_MODELS_FILE:-}" \) -prune -o \
+      -exec chown -h pact:"$pact_group" {} +
   fi
 
   exec gosu pact "$0" "$@"

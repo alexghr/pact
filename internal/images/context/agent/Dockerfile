@@ -22,6 +22,9 @@ COPY entrypoint.sh /opt/pact/entrypoint.sh
 COPY env/ /opt/pact/toolset/
 COPY agent-instructions.md /opt/pact/agent-instructions.md
 COPY pi-settings.json /opt/pact/pi-settings.json
+COPY agy-hooks.json /opt/pact/agy-hooks.json
+# Seed agy's private volume; keep the shipped binding hook current on resume.
+RUN mkdir -p /home/pact/.gemini/config && ln -s /opt/pact/agy-hooks.json /home/pact/.gemini/config/hooks.json
 RUN chmod 0755 /opt/pact/entrypoint.sh
 
 ENV NIX_REMOTE=daemon

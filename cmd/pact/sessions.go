@@ -75,9 +75,9 @@ func listSessions(ctx context.Context, args []string) (runErr error) {
 	}
 
 	writer := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(writer, "SESSION\tSTATUS\tUPDATED\tTITLE")
+	fmt.Fprintln(writer, "SESSION\tHARNESS\tSTATUS\tUPDATED\tTITLE")
 	for _, session := range sessions {
-		fmt.Fprintf(writer, "%d\t%s\t%s\t%s\n", session.ID, session.Status,
+		fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%s\n", session.ID, session.Backend, session.Status,
 			time.UnixMilli(session.UpdatedAt).UTC().Format(time.RFC3339), strings.Join(strings.Fields(session.Title), " "))
 	}
 
@@ -111,7 +111,7 @@ func showSession(ctx context.Context, args []string) (runErr error) {
 		return json.NewEncoder(os.Stdout).Encode(session)
 	}
 
-	fmt.Fprintf(os.Stdout, "Session: %d\nTitle: %s\nUpdated: %s\nWorkspace: %s\nBackend: %s\nBackend ref: %s\nStatus: %s\n",
+	fmt.Fprintf(os.Stdout, "Session: %d\nTitle: %s\nUpdated: %s\nWorkspace: %s\nHarness: %s\nBackend ref: %s\nStatus: %s\n",
 		session.ID, session.Title, time.UnixMilli(session.UpdatedAt).UTC().Format(time.RFC3339), session.Workspace, session.Backend, session.BackendRef, session.Status)
 	fmt.Fprintf(os.Stdout, "Workspace managed: %t\nWorkspace status: %s\n", session.WorkspaceManaged, session.WorkspaceStatus)
 

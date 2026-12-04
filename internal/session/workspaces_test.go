@@ -159,7 +159,7 @@ func TestResumeRetainsSettingsAndRejectsMovedWorkspace(t *testing.T) {
 	if err := os.Mkdir(workspace, 0700); err != nil {
 		t.Fatal(err)
 	}
-	original, err := createRecord(t.Context(), store, "", Options{Workspace: workspace, Model: "original", Effort: "high", Capabilities: Capabilities{DIND: true, HostNetwork: true}})
+	original, err := createRecord(t.Context(), store, "", Options{Workspace: workspace, Backend: "agy", Model: "original", Effort: "high", Capabilities: Capabilities{DIND: true, HostNetwork: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,8 +170,8 @@ func TestResumeRetainsSettingsAndRejectsMovedWorkspace(t *testing.T) {
 	if resumed.ID != original.ID || resumed.Storage != original.Storage || resumed.Workspace != original.Workspace || resumed.ExecutionID <= original.ExecutionID {
 		t.Fatalf("resume allocated new state or reused execution: %+v", resumed)
 	}
-	if resumed.Settings.Model != "original" || resumed.Settings.Effort != "high" || !resumed.Settings.Capabilities.DIND || !resumed.Settings.Capabilities.HostNetwork {
-		t.Fatalf("resume did not retain interactive settings: %+v", resumed.Settings)
+	if resumed.Backend != "agy" || resumed.Settings.Model != "original" || resumed.Settings.Effort != "high" || !resumed.Settings.Capabilities.DIND || !resumed.Settings.Capabilities.HostNetwork {
+		t.Fatalf("resume did not retain harness and settings: %s, %+v", resumed.Backend, resumed.Settings)
 	}
 	next, err := restoreRecord(t.Context(), store, original.ID)
 	if err != nil || next.ID != original.ID || next.Storage != original.Storage {

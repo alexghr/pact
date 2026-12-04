@@ -3,6 +3,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/alexghr/pact/internal/agy"
 	"github.com/alexghr/pact/internal/approval"
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/docker"
@@ -135,19 +137,21 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	for i := range servers {
 		servers[i].Handler = terminal.Service(ctx, servers[i].Handler)
 	}
-	if terminal.Report != nil {
+	if terminal.Report != nil && s.Record.Backend == "pi" {
 		servers = append(servers, hostbridge.Server{Path: "/harness/activity", Handler: http.HandlerFunc(terminal.ServeActivity)})
 	}
 	s.broker, err = gitbroker.New(s.configPath)
 	if err != nil {
 		return err
 	}
-	s.auth, err = pi.NewHostAuth()
-	if err != nil {
-		return err
+	if s.Record.Backend == "pi" {
+		s.auth, err = pi.NewHostAuth()
+		if err != nil {
+			return err
+		}
+		servers = append(servers, hostbridge.Server{Path: pi.AuthPath, Handler: s.auth})
 	}
 	servers = append(servers, hostbridge.Server{Path: gitbroker.HandlerPath, Handler: s.broker},
-		hostbridge.Server{Path: pi.AuthPath, Handler: s.auth},
 		hostbridge.Server{Path: "/harness/binding", Handler: sessionBinding(s.store, s.Record.ExecutionID)})
 	s.bridge, err = hostbridge.Start(servers)
 	if err != nil {
@@ -172,8 +176,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		Env: []string{"HOST_UID=" + uid, "HOST_GID=" + gid, "PACT_VERSION=" + version.Version,
 			"PACT_GIT_NAME=" + settings.Git.Name, "PACT_GIT_EMAIL=" + settings.Git.Email,
 			"PACT_GIT_URL=" + s.bridge.AgentURL() + gitbroker.HandlerPath,
-			"PACT_BINDING_URL=" + s.bridge.AgentURL() + "/harness/binding",
-			"PACT_AUTH_URL=" + s.bridge.AgentURL() + pi.AuthPath},
+			"PACT_BINDING_URL=" + s.bridge.AgentURL() + "/harness/binding"},
 	}
 	configureStorage(s.nix, &agent)
 	bridgeConfig := s.bridge.ContainerConfig()
@@ -195,18 +198,32 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		agent.Mounts = append(agent.Mounts, docker.Mount{Type: "volume", Source: volume, Target: dindSocketDir})
 		agent.Env = append(agent.Env, "DOCKER_HOST="+dindSocket)
 	}
-	mcp := make(map[string]string, len(settings.MCP))
-	for name := range settings.MCP {
-		mcp[name] = s.bridge.AgentURL() + "/mcp/" + name
-	}
-	s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume, harness.Options{
+	options := harness.Options{
 		Model: s.Record.Settings.Model, Effort: s.Record.Settings.Effort, Prompt: s.prompt,
-		BackendRef: s.Record.BackendRef, ActivityURL: s.bridge.AgentURL() + "/harness/activity",
-		MCP: mcp, MCPApprovalTimeoutSeconds: approvalTimeout,
-	})
+		BackendRef: s.Record.BackendRef,
+	}
+	switch s.Record.Backend {
+	case "pi":
+		options.MCP = make(map[string]string, len(settings.MCP))
+		for name := range settings.MCP {
+			options.MCP[name] = s.bridge.AgentURL() + "/mcp/" + name
+		}
+		options.MCPApprovalTimeoutSeconds = approvalTimeout
+		options.ActivityURL = s.bridge.AgentURL() + "/harness/activity"
+		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+pi.AuthPath)
+		s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume)
+	case "agy":
+		s.backendCleanup, err = agy.PrepareContainer(&agent, s.Record.Storage.StateVolume)
+	}
 	if err != nil {
 		return err
 	}
+	request, err := json.Marshal(options)
+	if err != nil {
+		return err
+	}
+	agent.TTY, agent.Interactive = true, true
+	agent.Command = []string{"pact-agent", s.Record.Backend, string(request)}
 	return s.runContainer(ctx, agent, terminal)
 }
 

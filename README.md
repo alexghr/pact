@@ -1,7 +1,6 @@
 # Pact
 
-Pact runs the [Pi coding agent](https://pi.dev) in isolated containers, using
-your host Pi credentials and custom models.
+Pact runs [Pi](https://pi.dev) (the default) or [Antigravity CLI](https://antigravity.google/product/antigravity-cli) in isolated containers.
 
 ## Running sessions
 
@@ -12,27 +11,40 @@ Build with `./shell p-build`, then run `./pact daemon` in a separate terminal
 ./pact                      # Create and attach to an interactive session
 # Enter a prompt, then press Ctrl-] to detach while it works.
 ./pact attach 42            # Reattach using the printed Pact session ID
+./pact start --harness agy --model flash --effort low  # Start Antigravity instead of Pi
 ./pact -d                   # Create a session without attaching yet (--detach)
 ./pact start -d -p "Review PR <link>" # Start work before attaching
 ```
 
-`pact start` is an alias for starting a new session. Both accept workspace, model,
-effort, config, DinD and host-network flags. Add `--prompt TEXT` (or `-p TEXT`)
-to submit an initial task in the native Pi TUI, with or without `--detach`.
+`pact start` is an alias for starting a new session. Both accept `--harness agy|pi`, workspace, model,
+effort, config, DinD and host-network flags. `--model` and `--effort` use the
+selected harness’s native values; omit them to use its defaults. Add `--prompt TEXT` (or `-p TEXT`)
+to submit an initial task in the native TUI, with or without `--detach`.
 Detached starts return the Pact ID without waiting for the model. Attach to the
 same session to inspect startup errors or continue the conversation. The initial
 task is not replayed on resume or native navigation. Prompt text is task input,
-not a Pi slash command or `@file` argument.
-Ctrl-C reaches Pi. Ctrl-] only disconnects the terminal.
+not a shell command. Ctrl-C reaches the harness. Ctrl-] only disconnects the terminal.
 
-Detached sessions shut down gracefully after 30 continuous minutes of genuine
+Detached Pi sessions shut down gracefully after 30 continuous minutes of genuine
 idleness. Attached sessions, active work, and live approvals/dialogs are exempt;
 terminal silence alone is not idle. Workspace files and the saved conversation
 remain. Reopen a stopped session with `pact resume 42`; `pact attach 42` is live-only
 and gives the resume command if it has stopped. Opening never replays a prompt.
 `pact sessions show 42` exposes the stop reason and time.
 
-Configure providers on the host in `~/.pi/agent/auth.json` and
+For Antigravity, Pact uses the **daemon host’s file-based agy login**. If you
+already use file storage, just run `pact start --harness agy`. If your login
+is only in the OS keyring, run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` and
+sign in once **on the host**. Use that mode when renewing the host login, too.
+Pact reads `~/.gemini/antigravity-cli/antigravity-oauth-token` on each start
+or cold resume. It passes the access token with its original expiry, never the
+refresh token or keyring. If the token expires, renew on the host, exit the old
+execution, and run `pact resume ID` for a fresh snapshot.
+
+Each agy session has its own conversation state. It does not use Pi’s
+extensions, automatic MCP registration, or detached idle shutdown.
+
+For Pi, configure providers on the host in `~/.pi/agent/auth.json` and
 `~/.pi/agent/models.json`. Pact snapshots these files for every new execution;
 host Pi settings, extensions, and packages are not copied. API keys and ChatGPT
 OAuth access tokens are supported. OpenAI renewal requires Pi 1.5 or newer
@@ -118,7 +130,7 @@ their tasks. The Nix store is shared between all Pact sessions so that storage
 space is used efficiently.
 
 Each new session prints its Pact ID. Find sessions from any directory with
-`pact sessions list`, or inspect one with `pact sessions show 42`. Both accept
+`pact sessions list`, or inspect one with `pact sessions show 42`. Both show the session’s harness (`backend` in JSON) and accept
 `--config PATH` and `--json`; listing supports `--workspace PATH`.
 The catalogue defaults to `~/.local/state/pact/store.sqlite`; managed workspaces
 default to `~/.local/state/pact/workspaces/`. `XDG_STATE_HOME` overrides
@@ -149,14 +161,14 @@ workspace directory. Saved sessions retain their recorded workspace locations.
 A Pact session binds once to the agent's initial native conversation. Run
 `pact resume` to resume the Pact session with the most recently started execution
 from any directory, or `pact resume 42` to select a session. If it is still running, resume reattaches
-to its native TUI. Otherwise, it starts a new execution using its saved model,
+to its native TUI. Otherwise, it starts a new execution using its saved harness, model,
 reasoning effort, Docker-in-Docker and host-network capabilities, workspace, and
 private state. New executions use current host configuration for Pi, Git and MCP;
 `--config PATH` selects another config file with matching storage locations.
 Live reattachment keeps the execution's existing configuration. Use `pact resume 42 -d` to resume
 without attaching, then enter follow-up prompts after attaching.
 
-Pi is the supported backend. Native `/new` and `/resume` navigation
+Native `/new` and `/resume` navigation
 does not change the Pact session's saved backend reference. Pact does not list
 native threads or select the most recently used native conversation. A session
 with no backend reference starts its first conversation on its next run. An

@@ -41,8 +41,8 @@ and validates the recorded workspace. It does not search native history or choos
 private HTTP bridge, starts DinD when requested, and asks the backend to prepare native
 state/authentication mounts and a launch request. It creates the agent container
 and attaches its terminal streams. Sessions use the native terminal UI; command
-line `--prompt`/`-p` task input is submitted by the Pi extension during startup,
-including when detached. It is not a print-mode execution and is never replayed
+line `--prompt`/`-p` task input is submitted by the Pi extension or agy's
+`--prompt-interactive` at startup, including when detached. It is not a print-mode execution and is never replayed
 on resume. Startup and delivery errors are visible on attachment to that session.
 
 `Cleanup` removes the agent container, private DinD container/socket volume,
@@ -110,7 +110,8 @@ and unknown activity reset eligibility. A completed answer waiting for ordinary
 input is idle, whether or not the operator has read it. Terminal output and
 catalogue update times are not activity signals.
 
-Each execution has its own private `/harness/activity` handler. Ordered native
+Each Pi execution has its own private `/harness/activity` handler. Antigravity
+does not report semantic idle state and is not stopped for inactivity. Ordered native
 reports carry a work revision, so a missed busy report still resets the interval
 on the next idle report. A reporting gap longer than five seconds also resets it.
 The next idle report after the deadline reserves shutdown under the same lock
@@ -143,6 +144,11 @@ file. Empty conversations do not become resume targets. Later native `/new`,
 `/resume`, or `/reload` navigation leaves Pact's binding unchanged.
 See [Pi integration](pi.md).
 
+For `--harness agy`, Antigravity uses the session's private `~/.gemini` volume.
+Its native `SessionStart` hook reports the conversation ID to the same binding
+endpoint. A cold resume passes the saved ID to `agy --conversation`, not
+`--continue`, which could open a different conversation after native navigation.
+
 `pact resume [ID]` resumes the stored reference. Omitting the ID selects the Pact
 session with the most recently started execution across all workspaces, ordered
 by execution ID rather than finish time. Reattachment does not change that
@@ -153,8 +159,8 @@ An empty reference starts the session's first conversation. A missing or
 unavailable saved reference produces a backend error, rather than selecting
 another native conversation.
 
-`pact sessions list` shows Pact IDs, initial titles, execution outcomes, and
-catalogue update times. `show ID` also exposes the backend and saved reference.
+`pact sessions list` shows Pact IDs, harnesses, initial titles, execution outcomes, and
+catalogue update times. `show ID` also exposes the saved reference. The JSON field for the harness is `backend`.
 `--json` supports automation; `--workspace PATH` filters listings. Native thread
 listings, combined `ID:THREAD_ID` targeting, and native-title synchronization have
 been removed.
@@ -171,6 +177,8 @@ been removed.
   It does not inspect paths or manage directories.
 - `internal/harness`: Pact-owned launch intent, binding and activity/control payloads.
   Native protocol shapes stay inside the backend adapter.
+- `internal/agy`: Antigravity CLI invocation, translating model, effort, initial
+  prompt and saved conversation ID to native flags.
 - `internal/pi`: native state/configuration mounts, login projection, CLI
   invocation, MCP registration, and binding publication through a Pi extension.
   It does not import the catalogue.
@@ -186,6 +194,13 @@ root paths; it has no independent lifecycle. Old physical root paths retain the
 `environments` directory component for compatibility.
 
 ## Authentication and boundaries
+
+For agy, the daemon projects the host's file-based personal or Google Cloud
+OAuth login at the native path inside the session volume. The read-only mount
+overrides any prior container login. Only the access token, expiry, token type
+and login routing fields are copied. Missing, unsupported or expired host
+logins fail startup; no refresh token or OS keyring is shared. Cleanup removes
+the private host snapshot. A cold resume takes a new snapshot.
 
 Host Pi authentication and model snapshots are mounted read-only over the
 private native state volume. API keys and OAuth access tokens are projected;

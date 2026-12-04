@@ -67,7 +67,9 @@ func run(ctx context.Context, args []string) error {
 			)
 			return nil
 		default:
-			return fmt.Errorf("unknown commands: %s", args[0])
+			if !strings.HasPrefix(args[0], "-") {
+				return fmt.Errorf("unknown commands: %s", args[0])
+			}
 		}
 	}
 

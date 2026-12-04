@@ -16,10 +16,11 @@ type startOptions struct {
 	configPath            string
 	detach, dind, hostNet bool
 	model, effort, prompt string
+	harness               string
 	workspace             string
 }
 
-var startUsage = "start [--config PATH]  [--detach] [--prompt TEXT] [--workspace PATH] [--model MODEL] [--effort EFFORT]"
+var startUsage = "start [--config PATH] [--harness agy|pi] [--detach] [--prompt TEXT] [--workspace PATH] [--model MODEL] [--effort EFFORT]"
 
 func startSession(ctx context.Context, args []string) error {
 	opts, err := parseStartOptions(args, os.Stderr)
@@ -35,6 +36,7 @@ func startSession(ctx context.Context, args []string) error {
 	return daemon.Start(ctx, session.Options{
 		Workspace:    workspace,
 		Title:        "Interactive session",
+		Backend:      opts.harness,
 		Model:        opts.model,
 		Effort:       opts.effort,
 		Prompt:       opts.prompt,
@@ -61,7 +63,8 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 	flags.BoolVar(&opts.dind, "dind", false, "Give the agent a dedicated Docker-in-Docker daemon")
 	flags.BoolVar(&opts.hostNet, "hostnet", false, "Run the container on the host's network")
 
-	flags.StringVar(&opts.model, "model", "", "Pi model ID or provider/model (default: Pi's model selection)")
+	flags.StringVar(&opts.harness, "harness", "pi", "Agent harness (agy or pi)")
+	flags.StringVar(&opts.model, "model", "", "Model ID (omit to use the harness default)")
 	flags.StringVar(&opts.model, "m", opts.model, "Alias for --model")
 
 	flags.StringVar(&opts.effort, "effort", "", "Reasoning effort (omit to use the model default)")
@@ -81,6 +84,9 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 		return opts, fmt.Errorf("unexpected argument: %s", flags.Arg(0))
 	}
 
+	if err := session.ValidateBackend(opts.harness); err != nil {
+		return opts, err
+	}
 	return opts, nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/alexghr/pact/internal/agy"
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/pi"
@@ -29,7 +30,7 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	if len(args) != 2 || args[0] != "pi" {
+	if len(args) != 2 {
 		return fmt.Errorf("expected backend and JSON launch options")
 	}
 
@@ -43,10 +44,16 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("decode launch options: %w", err)
 	}
 
-	instructions, err := os.ReadFile("/opt/pact/agent-instructions.md")
-	if err != nil {
-		return fmt.Errorf("read agent instructions: %w", err)
+	switch args[0] {
+	case "pi":
+		instructions, err := os.ReadFile("/opt/pact/agent-instructions.md")
+		if err != nil {
+			return fmt.Errorf("read agent instructions: %w", err)
+		}
+		return pi.Run(ctx, options, string(instructions), cfg.BindingURL, cfg.AuthURL)
+	case "agy":
+		return agy.Run(ctx, options)
+	default:
+		return fmt.Errorf("unsupported harness %q", args[0])
 	}
-
-	return pi.Run(ctx, options, string(instructions), cfg.BindingURL, cfg.AuthURL)
 }

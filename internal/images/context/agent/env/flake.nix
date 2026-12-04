@@ -24,8 +24,11 @@
       packages = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (
         system:
         let
-          pkgs = import nixpkgs { inherit system; };
-          agentPackages = agents.packages.${system};
+          pkgs = import nixpkgs {
+            inherit system;
+            config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "antigravity-cli";
+          };
+          agentPackages = import agents { inherit pkgs; };
           graphenePackage = pkgs.callPackage "${graphene}/package.nix" { };
 
           # Add or remove bundled skills here, then rebuild Pact and its image.
@@ -69,6 +72,7 @@
               nix
               devenv
               agentPackages.pi
+              agentPackages.antigravity
               graphenePackage
               skills
               bashInteractive
