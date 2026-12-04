@@ -9,14 +9,30 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/alexghr/pact/internal/harness"
 )
 
 const (
-	instructionsPath = "/opt/pact/agent-instructions.md"
-	bundledSkillsDir = "/etc/pact/skills"
+	instructionsPath  = "/opt/pact/agent-instructions.md"
+	bundledSkillsDir  = "/etc/pact/skills"
+	heartbeatInterval = time.Second
 )
+
+type runPaths struct {
+	stateDir          string
+	instructionsPath  string
+	skillsPath        string
+	settingsPath      string
+	onboardingPath    string
+	command           string
+	commandArgs       []string
+	hookBinary        string
+	heartbeatInterval time.Duration
+	onStateChange     func(string)
+}
 
 type mcpConfig struct {
 	MCPServers map[string]mcpServer `json:"mcpServers"`
@@ -26,14 +42,84 @@ type mcpServer struct {
 	URL string `json:"url"`
 }
 
-func Run(ctx context.Context, options harness.Options) error {
-	if err := stageOnboarding(stateDir, onboardingMountPath); err != nil {
+type hookHandler struct {
+	Type    string `json:"type"`
+	Command string `json:"command"`
+	Timeout int    `json:"timeout"`
+}
+
+type toolHookGroup struct {
+	Matcher string        `json:"matcher"`
+	Hooks   []hookHandler `json:"hooks"`
+}
+
+type hookSpec struct {
+	SessionStart  []hookHandler   `json:"SessionStart"`
+	PreInvocation []hookHandler   `json:"PreInvocation"`
+	PreToolUse    []toolHookGroup `json:"PreToolUse"`
+	PostToolUse   []toolHookGroup `json:"PostToolUse"`
+	Stop          []hookHandler   `json:"Stop"`
+}
+
+// Run supervises Antigravity on the container PTY, staging per-execution config
+// and forwarding lifecycle hooks to Pact's binding and activity endpoints.
+func Run(ctx context.Context, options harness.Options, bindingURL string) error {
+	return runWithPaths(ctx, options, bindingURL, runPaths{
+		stateDir:          stateDir,
+		instructionsPath:  instructionsPath,
+		skillsPath:        bundledSkillsDir,
+		settingsPath:      settingsMountPath,
+		onboardingPath:    onboardingMountPath,
+		command:           "agy",
+		hookBinary:        executablePath(),
+		heartbeatInterval: heartbeatInterval,
+	})
+}
+
+func runWithPaths(ctx context.Context, options harness.Options, bindingURL string, paths runPaths) error {
+	if err := validateSavedConversation(paths.stateDir, options.BackendRef); err != nil {
 		return err
 	}
-	if err := stageConfig(filepath.Join(stateDir, "config"), instructionsPath, bundledSkillsDir, options.MCP); err != nil {
+	if err := stageOnboarding(paths.stateDir, paths.onboardingPath); err != nil {
 		return err
 	}
 
+	childCtx, childCancel := context.WithCancel(ctx)
+	defer childCancel()
+
+	sup, err := newSupervisor(options, bindingURL, paths.heartbeatInterval, childCancel)
+	if err != nil {
+		return err
+	}
+	sup.onStateChange = paths.onStateChange
+
+	configDir := filepath.Join(paths.stateDir, "config")
+	if err := stageConfig(configDir, paths.instructionsPath, paths.skillsPath, options.MCP); err != nil {
+		sup.close()
+		return err
+	}
+	if err := writeHooksConfig(filepath.Join(configDir, "hooks.json"), paths.hookBinary, sup.socketPath); err != nil {
+		sup.close()
+		return err
+	}
+
+	sup.start(ctx)
+
+	args := paths.commandArgs
+	if len(args) == 0 {
+		args = buildAgyArgs(options, paths.settingsPath)
+	}
+	runErr := harness.RunTerminal(childCtx, paths.command, args)
+	sup.close()
+
+	// CommandContext returns context.Canceled even when agy exits 0 after SIGTERM.
+	if sup.stoppedForIdle() && errors.Is(runErr, context.Canceled) {
+		return nil
+	}
+	return runErr
+}
+
+func buildAgyArgs(options harness.Options, settingsPath string) []string {
 	// Container isolation enforces host filesystem and credential boundaries,
 	// so agy runs unattended without pausing on interactive tool approvals.
 	args := []string{"--dangerously-skip-permissions"}
@@ -43,15 +129,35 @@ func Run(ctx context.Context, options harness.Options) error {
 	if options.Effort != "" {
 		args = append(args, "--effort", options.Effort)
 	}
-	if _, err := os.Stat(settingsMountPath); err == nil {
-		args = append(args, "--settings", settingsMountPath)
+	if settingsPath != "" {
+		if _, err := os.Stat(settingsPath); err == nil {
+			args = append(args, "--settings", settingsPath)
+		}
 	}
 	if options.BackendRef != "" {
 		args = append(args, "--conversation", options.BackendRef)
 	} else if options.Prompt != "" {
 		args = append(args, "--prompt-interactive", options.Prompt)
 	}
-	return harness.RunTerminal(ctx, "agy", args)
+	return args
+}
+
+func validateSavedConversation(baseStateDir, ref string) error {
+	if ref == "" {
+		return nil
+	}
+	if ref == "." || ref == ".." || filepath.Base(ref) != ref {
+		return fmt.Errorf("saved Antigravity conversation %q is invalid", ref)
+	}
+	path := filepath.Join(baseStateDir, "antigravity-cli", "conversations", ref+".db")
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("open saved Antigravity conversation: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("saved Antigravity conversation %q is not a nonempty file", ref)
+	}
+	return nil
 }
 
 // stageOnboarding copies the host-mirrored onboarding marker into the session
@@ -101,16 +207,37 @@ func writeMCPConfig(path string, servers map[string]string) error {
 	for name, url := range servers {
 		cfg.MCPServers[name] = mcpServer{URL: url}
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	return writeJSONFile(path, "Antigravity MCP config", cfg)
+}
+
+func writeHooksConfig(path, hookBinary, socketPath string) error {
+	handler := func(event string) hookHandler {
+		cmd := shellQuote(hookBinary) + " 'agy-hook' " + shellQuote(event) + " " + shellQuote(socketPath)
+		return hookHandler{Type: "command", Command: cmd, Timeout: 10}
+	}
+	hooks := map[string]hookSpec{
+		"pact": {
+			SessionStart:  []hookHandler{handler("SessionStart")},
+			PreInvocation: []hookHandler{handler("PreInvocation")},
+			PreToolUse:    []toolHookGroup{{Matcher: "", Hooks: []hookHandler{handler("PreToolUse")}}},
+			PostToolUse:   []toolHookGroup{{Matcher: "", Hooks: []hookHandler{handler("PostToolUse")}}},
+			Stop:          []hookHandler{handler("Stop")},
+		},
+	}
+	return writeJSONFile(path, "Antigravity hooks config", hooks)
+}
+
+func writeJSONFile(path, label string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode Antigravity MCP config: %w", err)
+		return fmt.Errorf("encode %s: %w", label, err)
 	}
 	data = append(data, '\n')
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("remove stale Antigravity MCP config: %w", err)
+		return fmt.Errorf("remove stale %s: %w", label, err)
 	}
 	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return fmt.Errorf("write Antigravity MCP config: %w", err)
+		return fmt.Errorf("write %s: %w", label, err)
 	}
 	return nil
 }
@@ -120,4 +247,16 @@ func replaceSymlink(target, link string) error {
 		return err
 	}
 	return os.Symlink(target, link)
+}
+
+func executablePath() string {
+	path, err := os.Executable()
+	if err != nil || path == "" {
+		return "pact-agent"
+	}
+	return path
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }

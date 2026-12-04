@@ -1,0 +1,449 @@
+package agy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/alexghr/pact/internal/harness"
+	"github.com/alexghr/pact/internal/unixhttp"
+)
+
+type hookPayload struct {
+	Event          string `json:"event"`
+	ConversationID string `json:"conversationId,omitempty"`
+	LastUserInput  string `json:"lastUserInput,omitempty"`
+	FullyIdle      bool   `json:"fullyIdle,omitempty"`
+}
+
+// RunHook forwards one Antigravity lifecycle hook event over the supervisor's
+// local Unix socket and writes the expected JSON hook reply to out.
+func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	if len(args) != 2 {
+		return errors.New("expected hook event and supervisor socket path")
+	}
+	event, socketPath := args[0], args[1]
+	switch event {
+	case "SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop":
+	default:
+		return fmt.Errorf("unsupported hook event %q", event)
+	}
+
+	var payload hookPayload
+	data, err := io.ReadAll(io.LimitReader(in, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read hook payload: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := json.Unmarshal(data, &payload); err != nil {
+			return fmt.Errorf("decode hook payload: %w", err)
+		}
+	}
+	payload.Event = event
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	hookCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	client := &http.Client{
+		Transport: &http.Transport{DialContext: unixhttp.Dialer(socketPath)},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("redirects are not allowed")
+		},
+	}
+	req, err := http.NewRequestWithContext(hookCtx, http.MethodPost, "http://pact/hook", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("send hook event %s: %w", event, err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("supervisor rejected hook event %s: %s", event, resp.Status)
+	}
+
+	reply := "{}\n"
+	if event == "PreToolUse" {
+		reply = "{\"decision\":\"allow\"}\n"
+	}
+	_, err = io.WriteString(out, reply)
+	return err
+}
+
+type supervisor struct {
+	bindingURL        string
+	activityURL       string
+	initialPrompt     string
+	heartbeatInterval time.Duration
+	stopChild         func()
+	client            *http.Client
+
+	socketDir  string
+	socketPath string
+	listener   net.Listener
+	server     *http.Server
+
+	// Lock ordering: reportMu -> mu. mu is never held across network I/O.
+	bindMu          sync.Mutex
+	boundRef        string
+	promptConfirmed bool
+
+	reportMu sync.Mutex
+
+	mu            sync.Mutex
+	state         string
+	revision      uint64
+	sequence      uint64
+	stopping      bool
+	closed        bool
+	onStateChange func(string)
+
+	cancelLoop context.CancelFunc
+	wg         sync.WaitGroup
+	closeOnce  sync.Once
+}
+
+func newSupervisor(options harness.Options, bindingURL string, interval time.Duration, stopChild func()) (*supervisor, error) {
+	if interval <= 0 {
+		interval = heartbeatInterval
+	}
+	socketDir, err := os.MkdirTemp("", "pact-agy-")
+	if err != nil {
+		return nil, fmt.Errorf("create hook socket directory: %w", err)
+	}
+	socketPath := filepath.Join(socketDir, "hook.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		_ = os.RemoveAll(socketDir)
+		return nil, fmt.Errorf("listen on hook socket: %w", err)
+	}
+	if err := os.Chmod(socketPath, 0o600); err != nil {
+		_ = listener.Close()
+		_ = os.RemoveAll(socketDir)
+		return nil, fmt.Errorf("chmod hook socket: %w", err)
+	}
+
+	initialPrompt := ""
+	if options.BackendRef == "" {
+		initialPrompt = options.Prompt
+	}
+	s := &supervisor{
+		bindingURL:        bindingURL,
+		activityURL:       options.ActivityURL,
+		initialPrompt:     initialPrompt,
+		heartbeatInterval: interval,
+		stopChild:         stopChild,
+		client: &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("redirects are not allowed")
+			},
+		},
+		socketDir:       socketDir,
+		socketPath:      socketPath,
+		listener:        listener,
+		boundRef:        options.BackendRef,
+		promptConfirmed: initialPrompt == "",
+		state:           "unknown",
+		revision:        1,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", s.handleHook)
+	s.server = &http.Server{Handler: mux}
+	return s, nil
+}
+
+func (s *supervisor) start(ctx context.Context) {
+	loopCtx, cancel := context.WithCancel(ctx)
+	s.cancelLoop = cancel
+
+	s.wg.Go(func() {
+		_ = s.server.Serve(s.listener)
+	})
+	if s.activityURL != "" {
+		s.wg.Go(func() {
+			s.heartbeatLoop(loopCtx)
+		})
+	}
+}
+
+func (s *supervisor) close() {
+	s.closeOnce.Do(func() {
+		if s.cancelLoop != nil {
+			s.cancelLoop()
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.server.Shutdown(shutdownCtx)
+		cancel()
+		_ = s.listener.Close()
+		s.wg.Wait()
+
+		s.reportMu.Lock()
+		s.mu.Lock()
+		s.closed = true
+		sendUnknown := s.cancelLoop != nil && !s.stopping && s.activityURL != ""
+		var seq, rev uint64
+		if sendUnknown {
+			s.sequence++
+			seq = s.sequence
+			s.revision++
+			rev = s.revision
+		}
+		s.mu.Unlock()
+		if sendUnknown {
+			finalCtx, finalCancel := context.WithTimeout(context.Background(), 4*time.Second)
+			_, _ = s.postActivity(finalCtx, harness.Activity{Sequence: seq, Revision: rev, State: "unknown"})
+			finalCancel()
+		}
+		s.reportMu.Unlock()
+
+		_ = os.RemoveAll(s.socketDir)
+	})
+}
+
+func (s *supervisor) stoppedForIdle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopping
+}
+
+func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
+	var ev hookPayload
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := decoder.Decode(&ev); err != nil {
+		http.Error(w, "invalid hook payload", http.StatusBadRequest)
+		return
+	}
+
+	switch ev.Event {
+	case "SessionStart":
+		if err := s.bindSessionStart(r.Context(), ev.ConversationID); err != nil {
+			fmt.Fprintf(os.Stderr, "Pact could not save the Antigravity session binding: %v\n", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	case "PreInvocation":
+		s.transition("working")
+		if err := s.confirmPreInvocation(r.Context(), ev.ConversationID); err != nil {
+			fmt.Fprintf(os.Stderr, "Pact could not confirm Antigravity prompt delivery: %v\n", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		s.reportActivity(r.Context())
+	case "PreToolUse", "PostToolUse":
+		s.transition("working")
+		s.reportActivity(r.Context())
+	case "Stop":
+		next := "working"
+		if ev.FullyIdle {
+			next = "idle"
+		}
+		s.transition(next)
+		s.reportActivity(r.Context())
+	default:
+		http.Error(w, "unsupported hook event", http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *supervisor) transition(next string) {
+	s.mu.Lock()
+	s.revision++
+	s.state = next
+	cb := s.onStateChange
+	s.mu.Unlock()
+	if cb != nil {
+		cb(next)
+	}
+}
+
+func (s *supervisor) bindSessionStart(ctx context.Context, conversationID string) error {
+	if s.bindingURL == "" || conversationID == "" {
+		return nil
+	}
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	if s.boundRef != "" {
+		return nil
+	}
+	if err := s.postBinding(ctx, harness.Binding{BackendRef: conversationID, InitialPrompt: false}); err != nil {
+		return err
+	}
+	s.boundRef = conversationID
+	return nil
+}
+
+func (s *supervisor) confirmPreInvocation(ctx context.Context, conversationID string) error {
+	if s.bindingURL == "" || conversationID == "" {
+		return nil
+	}
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	if s.boundRef == "" {
+		delivered := s.initialPrompt != ""
+		if err := s.postBinding(ctx, harness.Binding{BackendRef: conversationID, InitialPrompt: delivered}); err != nil {
+			return err
+		}
+		s.boundRef = conversationID
+		s.promptConfirmed = true
+		return nil
+	}
+	if s.initialPrompt == "" || s.promptConfirmed || conversationID != s.boundRef {
+		return nil
+	}
+	if err := s.postBinding(ctx, harness.Binding{BackendRef: s.boundRef, InitialPrompt: true}); err != nil {
+		return err
+	}
+	s.promptConfirmed = true
+	return nil
+}
+
+func (s *supervisor) postBinding(ctx context.Context, binding harness.Binding) error {
+	return s.postJSON(ctx, s.bindingURL, 10*time.Second, binding, nil)
+}
+
+func (s *supervisor) heartbeatLoop(ctx context.Context) {
+	ticker := time.NewTicker(s.heartbeatInterval)
+	defer ticker.Stop()
+
+	// Send an initial heartbeat promptly so the daemon sees the reporter is alive.
+	s.reportActivity(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if s.reportMu.TryLock() {
+				s.reportActivityLocked(ctx)
+				s.reportMu.Unlock()
+			}
+		}
+	}
+}
+
+func (s *supervisor) reportActivity(ctx context.Context) {
+	if s.activityURL == "" {
+		return
+	}
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	s.reportActivityLocked(ctx)
+}
+
+func (s *supervisor) reportActivityLocked(ctx context.Context) {
+	s.mu.Lock()
+	if s.closed || s.stopping {
+		s.mu.Unlock()
+		return
+	}
+	s.sequence++
+	activity := harness.Activity{
+		Sequence: s.sequence,
+		Revision: s.revision,
+		State:    s.state,
+	}
+	s.mu.Unlock()
+
+	control, err := s.postActivity(ctx, activity)
+	if err != nil {
+		if ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "Pact could not report Antigravity activity; idle shutdown is unconfirmed.")
+		}
+		return
+	}
+	if !control.Shutdown {
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed || s.stopping {
+		s.mu.Unlock()
+		return
+	}
+	// Decline stale offers if new work arrived while the HTTP reply was in flight.
+	if activity.State != "idle" || s.state != "idle" || s.revision != activity.Revision {
+		s.sequence++
+		followUp := harness.Activity{
+			Sequence: s.sequence,
+			Revision: s.revision,
+			State:    s.state,
+		}
+		s.mu.Unlock()
+		_, _ = s.postActivity(ctx, followUp)
+		return
+	}
+	s.stopping = true
+	s.sequence++
+	ack := harness.Activity{
+		Sequence: s.sequence,
+		Revision: s.revision,
+		State:    "stopping",
+	}
+	s.mu.Unlock()
+
+	ackCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	_, ackErr := s.postActivity(ackCtx, ack)
+	cancel()
+	if ackErr != nil {
+		s.mu.Lock()
+		s.stopping = false
+		s.mu.Unlock()
+		fmt.Fprintln(os.Stderr, "Pact could not acknowledge Antigravity idle shutdown.")
+		return
+	}
+	if s.stopChild != nil {
+		s.stopChild()
+	}
+}
+
+func (s *supervisor) postActivity(ctx context.Context, activity harness.Activity) (harness.Control, error) {
+	var control harness.Control
+	err := s.postJSON(ctx, s.activityURL, 4*time.Second, activity, &control)
+	return control, err
+}
+
+func (s *supervisor) postJSON(ctx context.Context, url string, timeout time.Duration, payload, reply any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return fmt.Errorf("request rejected with HTTP %d", resp.StatusCode)
+	}
+	if reply == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(reply)
+}

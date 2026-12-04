@@ -138,7 +138,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	for i := range servers {
 		servers[i].Handler = terminal.Service(ctx, servers[i].Handler)
 	}
-	if terminal.Report != nil && s.Record.Backend == "pi" {
+	if terminal.Report != nil {
 		servers = append(servers, hostbridge.Server{Path: "/harness/activity", Handler: http.HandlerFunc(terminal.ServeActivity)})
 	}
 	s.broker, err = gitbroker.New(s.configPath)
@@ -207,10 +207,12 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 			options.MCP[name] = s.bridge.AgentURL() + "/mcp/" + name
 		}
 	}
+	if terminal.Report != nil {
+		options.ActivityURL = s.bridge.AgentURL() + "/harness/activity"
+	}
 	switch s.Record.Backend {
 	case "pi":
 		options.MCPApprovalTimeoutSeconds = approvalTimeout
-		options.ActivityURL = s.bridge.AgentURL() + "/harness/activity"
 		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+pi.AuthPath)
 		s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume)
 	case "agy":
