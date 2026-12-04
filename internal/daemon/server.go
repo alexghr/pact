@@ -71,10 +71,43 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()
-	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
-	defer stop()
 	var mu sync.Mutex
 	sessions := make(map[int64]*liveSession)
+	wakeWorker := make(chan struct{}, 1)
+	launchInboxSession := func(runCtx context.Context, _ config.HostConfig, opts session.Options, idleTimeout time.Duration) (inboxSessionRun, error) {
+		if opts.Workspace != "" {
+			if err := os.MkdirAll(opts.Workspace, 0o700); err != nil {
+				return inboxSessionRun{}, fmt.Errorf("create inbox workspace: %w", err)
+			}
+		}
+		mu.Lock()
+		run, err := session.New(runCtx, store, cfg.WorkspaceRoot, opts)
+		if err != nil {
+			mu.Unlock()
+			return inboxSessionRun{}, err
+		}
+		current := newLiveSession()
+		current.id = run.Record.ID
+		if idleTimeout > 0 {
+			current.idleTimeout = idleTimeout
+		}
+		sessions[current.id] = current
+		mu.Unlock()
+
+		workers.Go(func() { current.run(runCtx, run, docker.TerminalSize{Rows: 24, Cols: 80}) })
+		return inboxSessionRun{
+			Done: current.done,
+			Err: func() error {
+				current.mu.Lock()
+				defer current.mu.Unlock()
+				return current.err
+			},
+		}, nil
+	}
+	workers.Go(func() { runChief(ctx, cfg, store, nil, wakeWorker, launchInboxSession) })
+	workers.Go(func() { runWorker(ctx, cfg, store, wakeWorker, launchInboxSession) })
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stop()
 	fmt.Fprintf(os.Stderr, "Pact daemon listening on %s\n", socket)
 	for {
 		conn, err := listener.Accept()

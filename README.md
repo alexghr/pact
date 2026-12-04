@@ -76,50 +76,70 @@ does not recover live sessions. All session and setup execution runs through the
 
 ## Inbox
 
-A signal can be an observation or an instruction. Submit either from any
-directory, even without a running daemon. No workspace or worker brief is needed.
+An inbox item can be an observation, an instruction, or a question for the
+operator. Submit items from any directory, even without a running daemon.
 
 ```sh
 pact inbox add "The build took 40 minutes."
-pact inbox add "Investigate the slow build."
+pact inbox add --target worker "Investigate the slow build."
 pact inbox list
+pact inbox list --target human
 pact inbox show 1
 ```
 
-`add` prints the saved signal ID. Manual submissions appear in the installation's
-inbox in receipt order, with source `manual` and the original text. To retry a
-delivery, pass `--request-key KEY` before the text. The same key and text return
-the original ID; changing the text for that key is an error. Without a key, even
-identical submissions are separate signals. All inbox commands accept
-`--config PATH`; `list` and `show` also accept `--json`. Both views are passive.
+`add` prints the saved item ID. Submissions default to `--target chief` and
+`source = "manual"` (optional `--target chief|worker|human`, `--harness`,
+`--model`, and `--effort` override the target and execution settings). To retry
+a submission idempotently, pass `--request-key KEY` before the text: the same
+key and text return the original ID; changing the text for that key is an error.
+All inbox commands accept `--config PATH`; `list`, `show`, and `status` also
+accept `--json`.
 
-Admission starts paused, with one slot. Run `pact inbox enable` (optionally
-`--limit N`) to let the daemon reserve the oldest queued signals as slots become
-available. No per-signal start or terminal is needed. `pact inbox pause` stops
-new reservations, not intake or existing attempts. `pact inbox status` shows
-the count and limit; `list` identifies slot holders and signals waiting for room.
-Interactive sessions do not count against the limit.
+The inbox scheduler starts paused. Run `pact inbox enable` to let the daemon run
+its two independent single-concurrency target schedulers (`chief` and `worker`,
+at most one running execution per target). `pact inbox pause` stops new claims
+without interrupting running sessions. `pact inbox status` reports whether the
+scheduler is enabled and how many items are running or queued. Interactive
+`pact` / `pact start` sessions bypass the inbox completely.
 
-`reserved` means the signal has a slot, not that a model or worker is running.
-Automatic secretary triage is not implemented yet. To exercise a reservation
-with an accepted brief, use the **attempt ID** from `pact inbox list`:
+To enable Chief of Staff triage for `target = "chief"` items, add a `chief`
+block to `config.json`:
 
-```sh
-pact inbox dispatch 3 "Investigate the slow build and report the cause."
-pact inbox show 1     # signal ID: shows the brief, worker session ID and delivery evidence
-pact resume 42        # worker session ID: reattach or reopen with the saved workspace
+```json
+{
+  "chief": {
+    "harness": "agy",
+    "model": "gemini-...",
+    "effort": "low",
+    "prompt": "Prefer drafting a design doc or draft PR for actionable tasks; dismiss noisy alerts."
+  }
+}
 ```
 
-Dispatch starts an ordinary detached Pi session in a fresh managed workspace.
-Repeating the same attempt and brief returns its saved session ID, even if the
-launch failed. It never starts a replacement. The ID confirms acceptance, not
-that Pi received the brief or completed the task. Check `inbox show` for launch,
-confirmed input delivery, or failure. Send follow-ups in the native terminal.
+When `chief` is configured, the `chief` scheduler claims the oldest queued
+`chief` item and runs a fresh Chief session in a persistent workspace
+(`<workspaceRoot>/chief` by default, or `chief.workspace`) with a private
+`pact_chief` MCP server (`mcp.pact_chief` is reserved) exposing three tools:
 
-A reservation that has not begun triage survives restart. Use `pact inbox retry ID`
-for a failed or interrupted triage; an ambiguous worker dispatch is not
-replayed. After a hard daemon crash, check for a leftover running container
-before reopening the worker.
+- `dispatch`: completes the `chief` item and inserts a queued child item for
+  `target = "worker"` (`parent_id` set to the `chief` item, `source = "chief"`,
+  with the brief and optional `harness`, `model`, and `effort`).
+- `needs_human_input`: completes the `chief` item and inserts a queued child
+  item for `target = "human"` (`source = "chief"`) waiting in the operator's
+  human inbox (`pact inbox list --target human`).
+- `dismiss`: marks the `chief` item `dismissed` with the reason in `detail`.
+
+The `worker` scheduler independently claims the oldest queued `worker` item,
+resolves defaults from `defaultHarness` and any item overrides, and starts a
+detached worker session in a fresh managed workspace. Use `pact inbox show ID`
+to inspect lineage (`Parent`), target, source, status, linked session ID, launch
+and delivery confirmation, and `Detail`, and `pact resume SESSION_ID` to attach
+or reopen a worker session.
+
+Items interrupted by a daemon stop or crash become `interrupted` on restart. Use
+`pact inbox retry ID` on any `failed`, `interrupted`, or `dismissed` item to
+enqueue a new child item (`parent_id = ID`, `source = "retry"`) for the same
+target; `retry` prints the new item ID.
 
 ## Sessions
 

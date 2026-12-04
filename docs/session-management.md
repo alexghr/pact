@@ -82,27 +82,62 @@ already live session.
 
 Only one daemon may own a catalogue, even across different runtime directories.
 Ordinary CLI commands can still read and write the catalogue. On restart, the
-daemon keeps untouched inbox reservations for the secretary. If triage had
-started but dispatch had not, it marks the attempt interrupted and releases its
-slot. Attempts that may have reached a worker stay uncertain and keep their slots
-until a terminal outcome is confirmed. See the README for inbox commands.
+daemon marks any leftover `running` inbox items `interrupted` so schedulers can
+advance and the operator can retry them explicitly. See the README for inbox
+commands.
 
-### Inbox dispatch
+### Target-queued inbox and Chief of Staff triage
 
-A detached dispatch supplies an attempt ID and the exact accepted brief. The
-session creation transaction changes the held reservation to `dispatching` and
-saves the brief and initial execution ID alongside the new workspace and session
-records. Only the winning create allocates the workspace or provisions Pi.
-Retries look up the original session, not a live execution: a matching brief
-returns the ID without starting or resuming; a different brief is rejected.
+`inbox_items` stores a self-referencing DAG of work items (`parent_id` linking
+delegations and retries to their parent item). Each row has a `target`
+(`chief`, `worker`, or `human`), a `source` (`manual`, `chief`, `retry`, etc.),
+optional `harness`/`model`/`effort` overrides, a `status` (`queued`, `running`,
+`completed`, `dismissed`, `failed`, or `interrupted`), at most one linked
+`execution_id`, and `delivered_at`. Ad-hoc `pact` / `pact start` sessions do not
+touch `inbox_items`.
 
-`pact inbox show --json ID` exposes the accepted `brief`, `acceptedAt`, and `sessionId`.
-`launchedAt` is process startup for that **first execution**. `deliveredAt` is
-the native binding report for a durable conversation whose first user message
-matches the startup brief. Missing evidence means unconfirmed, not safe to send
-again. Neither report establishes task completion. A known exit without handoff
-is `stopped`, `workerFailed`, or `workerInterrupted`; an unconfirmed stop is `uncertain` and
-keeps its slot. Resume creates no new dispatch evidence.
+When `inbox_scheduler.enabled` is set (`pact inbox enable`), the daemon runs two
+independent single-concurrency target schedulers (at most one `running` item per
+target, with no slot table or `active_limit`):
+
+1. **Chief scheduler (`target = "chief"`)**: When `chief` is configured in
+   `config.json` (reloaded per claim), claims the oldest `queued` `chief` item,
+   resolves `chief` defaults (`cfg.Chief` with `defaultHarness` fallback) and
+   item overrides, and launches a fresh Chief session on the persistent Chief
+   workspace (`<workspaceRoot>/chief` by default, or `chief.workspace`). Each
+   run receives the appended Chief system prompt (`--append-system-prompt` for
+   Pi or combined `GEMINI.md` for Antigravity), the item text plus recent inbox
+   context, a short detached idle shutdown window, and a private `pact_chief`
+   MCP server on `/harness/pact_chief`. The Chief calls at most one tool:
+   - `dispatch`: validates and resolves worker settings (`defaultHarness` plus
+     optional `harness`, `model`, `effort`), atomically marks the `chief` item
+     `completed` and inserts a `queued` child item with `target = "worker"`,
+     `parent_id = chiefItem.ID`, `source = "chief"`, and `text = brief`, then
+     wakes the worker scheduler.
+   - `needs_human_input`: atomically marks the `chief` item `completed` and
+     inserts a `queued` child item with `target = "human"`,
+     `parent_id = chiefItem.ID`, `source = "chief"`, and `text = reason`. No
+     scheduler claims `human` items.
+   - `dismiss`: marks the `chief` item `dismissed` and stores the reason in
+     `detail`.
+   - Exiting or timing out without recording a decision marks the `chief` item
+     `failed` (or `interrupted` on daemon shutdown).
+2. **Worker scheduler (`target = "worker"`)**: Independently claims the oldest
+   `queued` `worker` item, resolves defaults (`defaultHarness` plus any item
+   overrides), and launches a detached worker session in a fresh managed
+   workspace. `CreateSession` links `inbox_items.execution_id` atomically before
+   the container starts. `BindBackendRef` records `delivered_at` once when the
+   harness confirms initial prompt delivery; `FinishExecution` transitions the
+   running `worker` item to `completed`, `interrupted`, or `failed`. Resuming a
+   worker session creates a new execution and never rewrites the original item's
+   `execution_id` or `delivered_at`.
+
+`pact inbox retry ID` creates a new `queued` child item (`parent_id = ID`,
+`source = "retry"`, same `target`, `text`, and overrides) for any `failed`,
+`interrupted`, or `dismissed` item. `pact inbox show --json ID` exposes `id`,
+`parentId`, `target`, `source`, `harness`, `model`, `effort`, `status`,
+`detail`, `sessionId`, `createdAt`, `acceptedAt`, `launchedAt`, and
+`deliveredAt`.
 
 ## Detached idle shutdown
 
