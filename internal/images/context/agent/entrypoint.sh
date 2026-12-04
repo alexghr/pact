@@ -14,7 +14,7 @@ if [[ "$(id -u)" == "0" ]]; then
   fi
 
   pact_group="$(id --group --name pact)"
-  chown pact:"$pact_group" /home/pact /etc/pi
+  chown pact:"$pact_group" /home/pact /etc/pact /etc/pi
   if [[ -n "${PACT_AGENT_STATE_DIR:-}" ]]; then
     mkdir -p "$PACT_AGENT_STATE_DIR"
     if [[ -n "${PI_CODING_AGENT_DIR:-}" && ! -e "$PACT_AGENT_STATE_DIR/settings.json" ]]; then

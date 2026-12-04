@@ -20,8 +20,8 @@ correctness, check execution, assignments, validation, deduplication, and
 publication. It starts in empty workspaces as well as existing clones.
 `review-design`, `review-tests`, and
 `review-docs` supply reusable investigation methods. These bundled skills live
-under `internal/images/context/agent/env/skills/` and are exposed through the
-existing `/etc/pi/skills` mechanism.
+under `internal/images/context/agent/env/skills/` and are exposed through
+`/etc/pact/skills` (with `/etc/pi/skills` symlinked for Pi).
 
 Repository conventions and learned patterns focus investigations. Point to a
 review skill from the repository's `AGENTS.md`, and keep its references under

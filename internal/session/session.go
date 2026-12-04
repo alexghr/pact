@@ -201,12 +201,14 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		Model: s.Record.Settings.Model, Effort: s.Record.Settings.Effort, Prompt: s.prompt,
 		BackendRef: s.Record.BackendRef,
 	}
-	switch s.Record.Backend {
-	case "pi":
+	if len(settings.MCP) > 0 {
 		options.MCP = make(map[string]string, len(settings.MCP))
 		for name := range settings.MCP {
 			options.MCP[name] = s.bridge.AgentURL() + "/mcp/" + name
 		}
+	}
+	switch s.Record.Backend {
+	case "pi":
 		options.MCPApprovalTimeoutSeconds = approvalTimeout
 		options.ActivityURL = s.bridge.AgentURL() + "/harness/activity"
 		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+pi.AuthPath)

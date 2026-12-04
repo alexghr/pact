@@ -20,7 +20,7 @@ var (
 )
 
 const (
-	agentImage = "pact-pi"
+	agentImage = "pact-agent"
 	nixImage   = "pact-nix"
 )
 
