@@ -28,21 +28,29 @@ func TestWorkspaceRootLayout(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		name, workspaceRoot, databasePath, configFile, wantError string
+		name, workspaceRoot, databasePath, harnessStateRoot, defaultHarness, configFile, wantError string
 	}{
-		{"first launch", "../new/workspaces", "../state/store.sqlite", "config.json", ""},
-		{"relative paths", "managed", "state/store.sqlite", "config.json", ""},
-		{"sibling with shared prefix", "../workspaces", "../workspaces-state/store.sqlite", "config.json", ""},
-		{"nested database", "../workspaces", "../workspaces/new/store.sqlite", "config.json", "must not contain databasePath"},
-		{"database equals root", "../workspaces", "../workspaces", "config.json", "must not contain databasePath"},
-		{"config directory", ".", "../state/store.sqlite", "config.json", "must not contain config directory"},
-		{"root symlink", "../config-link", "../state/store.sqlite", "config.json", "must not contain config directory"},
-		{"database parent symlink", "../workspaces", "../database-link/store.sqlite", "config.json", "must not contain databasePath"},
-		{"config file symlink", "../workspaces", "../state/store.sqlite", "linked.json", "must not contain config file"},
-		{"dangling root symlink", "../dangling", "../state/store.sqlite", "config.json", "resolve workspaceRoot"},
+		{"first launch", "../new/workspaces", "../state/store.sqlite", "../state/harness", "", "config.json", ""},
+		{"relative paths", "managed", "state/store.sqlite", "state/harness", "agy", "config.json", ""},
+		{"sibling with shared prefix", "../workspaces", "../workspaces-state/store.sqlite", "../workspaces-harness", "pi", "config.json", ""},
+		{"nested database", "../workspaces", "../workspaces/new/store.sqlite", "../state/harness", "", "config.json", "must not contain databasePath"},
+		{"database equals root", "../workspaces", "../workspaces", "../state/harness", "", "config.json", "must not contain databasePath"},
+		{"nested harness state", "../workspaces", "../state/store.sqlite", "../workspaces/harness", "", "config.json", "must not contain harnessStateRoot"},
+		{"harness state symlink", "../workspaces", "../state/store.sqlite", "../database-link/harness", "", "config.json", "must not contain harnessStateRoot"},
+		{"invalid default harness", "../new/workspaces", "../state/store.sqlite", "../state/harness", "codex", "config.json", "invalid defaultHarness"},
+		{"config directory", ".", "../state/store.sqlite", "../state/harness", "", "config.json", "must not contain config directory"},
+		{"root symlink", "../config-link", "../state/store.sqlite", "../state/harness", "", "config.json", "must not contain config directory"},
+		{"database parent symlink", "../workspaces", "../database-link/store.sqlite", "../state/harness", "", "config.json", "must not contain databasePath"},
+		{"config file symlink", "../workspaces", "../state/store.sqlite", "../state/harness", "", "linked.json", "must not contain config file"},
+		{"dangling root symlink", "../dangling", "../state/store.sqlite", "../state/harness", "", "config.json", "resolve workspaceRoot"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := HostConfig{DatabasePath: tt.databasePath, WorkspaceRoot: tt.workspaceRoot}
+			cfg := HostConfig{
+				DatabasePath:     tt.databasePath,
+				WorkspaceRoot:    tt.workspaceRoot,
+				HarnessStateRoot: tt.harnessStateRoot,
+				DefaultHarness:   tt.defaultHarness,
+			}
 			data, err := json.Marshal(cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -62,9 +70,29 @@ func TestWorkspaceRootLayout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if loaded.DatabasePath != filepath.Join(configDir, tt.databasePath) || loaded.WorkspaceRoot != filepath.Join(configDir, tt.workspaceRoot) {
+			if loaded.DatabasePath != filepath.Join(configDir, tt.databasePath) ||
+				loaded.WorkspaceRoot != filepath.Join(configDir, tt.workspaceRoot) ||
+				loaded.HarnessStateRoot != filepath.Join(configDir, tt.harnessStateRoot) ||
+				loaded.DefaultHarness != tt.defaultHarness {
 				t.Fatalf("paths did not resolve against config directory: %+v", loaded)
 			}
 		})
 	}
+
+	t.Run("default harnessStateRoot", func(t *testing.T) {
+		stateHome := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", stateHome)
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(stateHome, "pact", "harness")
+		if loaded.HarnessStateRoot != want {
+			t.Fatalf("HarnessStateRoot = %q, want %q", loaded.HarnessStateRoot, want)
+		}
+	})
 }

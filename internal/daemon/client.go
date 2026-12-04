@@ -35,6 +35,11 @@ func Resume(ctx context.Context, id int64, configPath string, detach bool) error
 	return connect(ctx, request{ResumeID: &id, ConfigPath: configPath, Detach: detach})
 }
 
+// Setup runs interactive harness authentication through the daemon.
+func Setup(ctx context.Context, backend, configPath string) error {
+	return connect(ctx, request{Setup: backend, ConfigPath: configPath})
+}
+
 func connect(ctx context.Context, req request) error {
 	socket, err := socketPath(false)
 	if err != nil {
@@ -68,11 +73,15 @@ func connect(ctx context.Context, req request) error {
 	if initial.Error != "" {
 		return errors.New(initial.Error)
 	}
-	fmt.Fprintf(os.Stderr, "Pact session %d\n", initial.SessionID)
+	if initial.SessionID != 0 {
+		fmt.Fprintf(os.Stderr, "Pact session %d\n", initial.SessionID)
+	}
 	if req.Detach {
 		return nil
 	}
-	fmt.Fprintln(os.Stderr, "Detach with Ctrl-].")
+	if req.Setup == "" {
+		fmt.Fprintln(os.Stderr, "Detach with Ctrl-].")
+	}
 	saved, err := stty(terminal, "-g")
 	if err != nil {
 		return err
@@ -127,7 +136,7 @@ func connect(ctx context.Context, req request) error {
 			}
 			data := buffer[:n]
 			// Ctrl-] belongs to Pact; Ctrl-C and all other input reach the TUI.
-			if strings.ContainsRune(string(data), '\x1d') {
+			if req.Setup == "" && strings.ContainsRune(string(data), '\x1d') {
 				finished <- nil
 				return
 			}

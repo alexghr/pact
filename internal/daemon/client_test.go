@@ -20,9 +20,11 @@ func TestMissingDaemonHint(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		err := Start(t.Context(), session.Options{}, false)
-		if err == nil || !strings.Contains(err.Error(), "start it with pact daemon") {
-			t.Fatalf("missing daemon error (directory=%t): %v", createDirectory, err)
+		if err := Start(t.Context(), session.Options{}, false); err == nil || !strings.Contains(err.Error(), "start it with pact daemon") {
+			t.Fatalf("missing daemon start error (directory=%t): %v", createDirectory, err)
+		}
+		if err := Setup(t.Context(), "agy", ""); err == nil || !strings.Contains(err.Error(), "start it with pact daemon") {
+			t.Fatalf("missing daemon setup error (directory=%t): %v", createDirectory, err)
 		}
 	}
 }

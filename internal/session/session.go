@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -168,17 +169,15 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	if err != nil {
 		return err
 	}
-	uid, gid := strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getgid())
-	agent := docker.ContainerConfig{Image: image,
-		Mounts: []docker.Mount{
-			{Type: "bind", Source: s.Record.Workspace, Target: "/home/pact/workspace"},
-		},
-		Env: []string{"HOST_UID=" + uid, "HOST_GID=" + gid, "PACT_VERSION=" + version.Version,
-			"PACT_GIT_NAME=" + settings.Git.Name, "PACT_GIT_EMAIL=" + settings.Git.Email,
-			"PACT_GIT_URL=" + s.bridge.AgentURL() + gitbroker.HandlerPath,
-			"PACT_BINDING_URL=" + s.bridge.AgentURL() + "/harness/binding"},
-	}
-	configureStorage(s.nix, &agent)
+	agent := baseAgentContainer(image, s.nix)
+	agent.Mounts = append(agent.Mounts,
+		docker.Mount{Type: "bind", Source: s.Record.Workspace, Target: "/home/pact/workspace"},
+	)
+	agent.Env = append(agent.Env,
+		"PACT_GIT_NAME="+settings.Git.Name, "PACT_GIT_EMAIL="+settings.Git.Email,
+		"PACT_GIT_URL="+s.bridge.AgentURL()+gitbroker.HandlerPath,
+		"PACT_BINDING_URL="+s.bridge.AgentURL()+"/harness/binding",
+	)
 	bridgeConfig := s.bridge.ContainerConfig()
 	for _, mount := range bridgeConfig.ReadOnlyMounts {
 		agent.Mounts = append(agent.Mounts, docker.Mount{Type: "bind", Source: mount.Source, Target: mount.Target, ReadOnly: true})
@@ -213,7 +212,10 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+pi.AuthPath)
 		s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume)
 	case "agy":
-		s.backendCleanup, err = agy.PrepareContainer(&agent, s.Record.Storage.StateVolume)
+		s.backendCleanup, err = agy.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume,
+			filepath.Join(settings.HarnessStateRoot, "agy"), func(refreshCtx context.Context, configure func(*docker.ContainerConfig)) error {
+				return runAgentCommand(refreshCtx, image, s.nix, configure)
+			})
 	}
 	if err != nil {
 		return err
@@ -225,6 +227,41 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	agent.TTY, agent.Interactive = true, true
 	agent.Command = []string{"pact-agent", s.Record.Backend, string(request)}
 	return s.runContainer(ctx, agent, terminal)
+}
+
+func baseAgentContainer(image string, nix Nix) docker.ContainerConfig {
+	uid, gid := strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getgid())
+	agent := docker.ContainerConfig{
+		Image: image,
+		Env:   []string{"HOST_UID=" + uid, "HOST_GID=" + gid, "PACT_VERSION=" + version.Version},
+	}
+	configureStorage(nix, &agent)
+	return agent
+}
+
+func runAgentCommand(ctx context.Context, image string, nix Nix, configure func(*docker.ContainerConfig)) (runErr error) {
+	agent := baseAgentContainer(image, nix)
+	configure(&agent)
+	id, err := docker.CreateContainer(ctx, agent)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		runErr = errors.Join(runErr, docker.RemoveContainer(cleanupCtx, id, true, true))
+	}()
+	if err := docker.StartContainer(ctx, id); err != nil {
+		return err
+	}
+	code, err := docker.WaitContainer(ctx, id)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("container exited with status %d", code)
+	}
+	return nil
 }
 
 func (s *Session) runContainer(ctx context.Context, config docker.ContainerConfig, terminal Terminal) error {

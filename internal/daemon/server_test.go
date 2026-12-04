@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -402,6 +403,171 @@ func serveTestDaemon(t *testing.T, cfg config.HostConfig) (string, func()) {
 	}
 
 	return socket, stop
+}
+
+func TestDaemonSetupValidationAndIsolation(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
+
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	if err := config.InitEmptyConfig(configPath); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := session.OpenStore(ctx, cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	otherPath := filepath.Join(t.TempDir(), "other.json")
+	other := cfg
+	other.DatabasePath = filepath.Join(t.TempDir(), "other.db")
+	other.WorkspaceRoot = filepath.Join(t.TempDir(), "other-workspaces")
+	otherBytes, err := json.Marshal(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherPath, otherBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	socket, _ := serveTestDaemon(t, cfg)
+	send := func(req request) response {
+		t.Helper()
+		conn, err := net.Dial("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var reply response
+		if err := json.NewDecoder(conn).Decode(&reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+
+	cases := []struct {
+		name string
+		req  request
+		want string
+	}{
+		{
+			name: "detached setup rejected",
+			req:  request{Setup: "agy", ConfigPath: configPath, Detach: true},
+			want: "standalone",
+		},
+		{
+			name: "combined with start options rejected",
+			req:  request{Setup: "agy", ConfigPath: configPath, Options: &session.Options{ConfigPath: configPath}},
+			want: "standalone",
+		},
+		{
+			name: "pi setup rejected",
+			req:  request{Setup: "pi", ConfigPath: configPath},
+			want: "only supported for agy",
+		},
+		{
+			name: "unknown harness rejected",
+			req:  request{Setup: "codex", ConfigPath: configPath},
+			want: "unsupported harness",
+		},
+		{
+			name: "mismatched storage config rejected",
+			req:  request{Setup: "agy", ConfigPath: otherPath},
+			want: "restart it with pact --config",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := send(tc.req)
+			if !strings.Contains(reply.Error, tc.want) {
+				t.Fatalf("reply = %+v, want error containing %q", reply, tc.want)
+			}
+		})
+	}
+	for _, path := range []string{other.DatabasePath, other.WorkspaceRoot} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("rejected setup request created storage at %s: %v", path, err)
+		}
+	}
+
+	// Valid agy setup reaches daemon-side Docker/Nix preparation without creating a session or workspace.
+	reply := send(request{Setup: "agy", ConfigPath: configPath})
+	if reply.Error == "" || reply.SessionID != 0 {
+		t.Fatalf("expected Docker preparation error without session ID, got %+v", reply)
+	}
+	sessions, err := store.Sessions(ctx, "")
+	if err != nil || len(sessions) != 0 {
+		t.Fatalf("setup created persisted sessions: %+v, %v", sessions, err)
+	}
+	if _, err := os.Stat(cfg.WorkspaceRoot); !os.IsNotExist(err) {
+		t.Fatalf("setup created managed workspaces directory: %v", err)
+	}
+}
+
+func TestEphemeralAttachDeliversCompletedOutcome(t *testing.T) {
+	current := newLiveSession()
+	current.ephemeral = true
+	_, _ = current.Write([]byte("login failed\n"))
+	current.err = errors.New("incomplete login")
+	close(current.done)
+
+	socket := filepath.Join(t.TempDir(), "s")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		done <- current.attach(t.Context(), json.NewDecoder(conn), json.NewEncoder(conn), docker.TerminalSize{Rows: 24, Cols: 80})
+	}()
+
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	decoder := json.NewDecoder(conn)
+	var output strings.Builder
+	var final response
+	for {
+		var msg response
+		if err := decoder.Decode(&msg); err != nil {
+			t.Fatal(err)
+		}
+		output.Write(msg.Data)
+		if msg.Done {
+			final = msg
+			break
+		}
+	}
+	if output.String() != "login failed\n" || final.Error != "incomplete login" {
+		t.Fatalf("output=%q final=%+v", output.String(), final)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Exercise the actual attachment transport with a real process: disconnecting

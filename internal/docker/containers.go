@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/csv"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -36,6 +37,14 @@ func RunContainer(ctx context.Context, config ContainerConfig, streams Streams) 
 func StartContainer(ctx context.Context, id string) error {
 	_, err := output(ctx, "start", id)
 	return err
+}
+
+func WaitContainer(ctx context.Context, id string) (int, error) {
+	code, err := output(ctx, "wait", id)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(code)
 }
 
 func RemoveContainer(ctx context.Context, id string, force, volumes bool) error {
@@ -103,7 +112,11 @@ func (c ContainerConfig) args() []string {
 	}
 	args = append(args, labelsArgs(c.Labels)...)
 	for _, mount := range c.Mounts {
-		fields := []string{"type=" + mount.Type, "source=" + mount.Source, "target=" + mount.Target}
+		fields := []string{"type=" + mount.Type}
+		if mount.Source != "" {
+			fields = append(fields, "source="+mount.Source)
+		}
+		fields = append(fields, "target="+mount.Target)
 		if mount.ReadOnly {
 			fields = append(fields, "readonly")
 		}

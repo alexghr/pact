@@ -22,6 +22,7 @@ import (
 type request struct {
 	Worker     *state.WorkerBrief  `json:"worker,omitempty"`
 	Options    *session.Options    `json:"options,omitempty"`
+	Setup      string              `json:"setup,omitempty"`
 	SessionID  int64               `json:"sessionId,omitempty"`
 	ResumeID   *int64              `json:"resumeId,omitempty"`
 	ConfigPath string              `json:"configPath,omitempty"`
@@ -94,6 +95,10 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 			if err := decoder.Decode(&req); err != nil {
 				return
 			}
+			if req.Setup != "" {
+				serveSetup(ctx, cfg, &workers, decoder, encoder, req)
+				return
+			}
 			if req.ResumeID != nil && req.Options != nil {
 				_ = encoder.Encode(response{Error: "cannot start and resume a session together"})
 				return
@@ -106,15 +111,18 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 			if req.Options != nil {
 				configPath = req.Options.ConfigPath
 			}
+			var requested config.HostConfig
 			if req.Options != nil || req.ResumeID != nil || req.Worker != nil {
-				if err := validateSessionConfig(cfg, configPath); err != nil {
+				var err error
+				requested, err = validateSessionConfig(cfg, configPath)
+				if err != nil {
 					_ = encoder.Encode(response{Error: err.Error()})
 					return
 				}
 			}
 			// Serialize provisioning; the actual executions run independently.
 			mu.Lock()
-			id, current, err := provision(ctx, store, cfg.WorkspaceRoot, sessions, &workers, req)
+			id, current, err := provision(ctx, store, cfg.WorkspaceRoot, requested.DefaultHarness, sessions, &workers, req)
 			mu.Unlock()
 			req.SessionID = id
 			if err == nil && req.Worker != nil {
@@ -156,7 +164,7 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 
 // Called under the registry lock: a retry observes the committed identity even
 // if the first connection disappeared during allocation or after launch.
-func provision(ctx context.Context, store *state.Store, root string, sessions map[int64]*liveSession, workers *sync.WaitGroup, req request) (int64, *liveSession, error) {
+func provision(ctx context.Context, store *state.Store, root, defaultBackend string, sessions map[int64]*liveSession, workers *sync.WaitGroup, req request) (int64, *liveSession, error) {
 	var run *session.Session
 	var err error
 	switch {
@@ -165,10 +173,14 @@ func provision(ctx context.Context, store *state.Store, root string, sessions ma
 		if !errors.Is(lookupErr, sql.ErrNoRows) {
 			return id, nil, lookupErr
 		}
-		run, err = session.New(ctx, store, root, session.Options{Worker: req.Worker, ConfigPath: req.ConfigPath,
+		run, err = session.New(ctx, store, root, session.Options{Worker: req.Worker, Backend: defaultBackend, ConfigPath: req.ConfigPath,
 			Title: fmt.Sprintf("Inbox attempt %d", req.Worker.AttemptID)})
 	case req.Options != nil:
-		run, err = session.New(ctx, store, root, *req.Options)
+		options := *req.Options
+		if options.Backend == "" {
+			options.Backend = defaultBackend
+		}
+		run, err = session.New(ctx, store, root, options)
 	case req.ResumeID != nil:
 		id, current, lookupErr := resumeTarget(ctx, store, sessions, *req.ResumeID)
 		if lookupErr != nil || current != nil {
@@ -188,15 +200,50 @@ func provision(ctx context.Context, store *state.Store, root string, sessions ma
 	return current.id, current, nil
 }
 
-func validateSessionConfig(daemon config.HostConfig, path string) error {
+func serveSetup(ctx context.Context, cfg config.HostConfig, workers *sync.WaitGroup, decoder *json.Decoder, encoder *json.Encoder, req request) {
+	if req.Options != nil || req.ResumeID != nil || req.Worker != nil || req.SessionID != 0 || req.Detach {
+		_ = encoder.Encode(response{Error: "setup must be an interactive standalone request"})
+		return
+	}
+	if err := session.ValidateSetupBackend(req.Setup); err != nil {
+		_ = encoder.Encode(response{Error: err.Error()})
+		return
+	}
+	requested, err := validateSessionConfig(cfg, req.ConfigPath)
+	if err != nil {
+		_ = encoder.Encode(response{Error: err.Error()})
+		return
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	setupRun, err := session.NewSetup(runCtx, requested.HarnessStateRoot, req.Setup)
+	if err != nil {
+		_ = encoder.Encode(response{Error: err.Error()})
+		return
+	}
+
+	current := newLiveSession()
+	current.ephemeral = true
+	workers.Go(func() { current.runSetup(runCtx, setupRun, req.Size) })
+	if err := encoder.Encode(response{}); err != nil {
+		return
+	}
+	if err := current.attach(runCtx, decoder, encoder, req.Size); err != nil {
+		_ = encoder.Encode(response{Error: err.Error()})
+	}
+}
+
+func validateSessionConfig(daemon config.HostConfig, path string) (config.HostConfig, error) {
 	requested, err := config.Load(path)
 	if err != nil {
-		return err
+		return config.HostConfig{}, err
 	}
 	if requested.DatabasePath != daemon.DatabasePath || requested.WorkspaceRoot != daemon.WorkspaceRoot {
-		return fmt.Errorf("daemon storage differs from %s; restart it with pact --config %q daemon", path, path)
+		return config.HostConfig{}, fmt.Errorf("daemon storage differs from %s; restart it with pact --config %q daemon", path, path)
 	}
-	return nil
+	return requested, nil
 }
 
 // The caller serializes target selection with provisioning so concurrent resume
@@ -232,6 +279,7 @@ func resumeTarget(ctx context.Context, store *state.Store, sessions map[int64]*l
 type liveSession struct {
 	mu        sync.Mutex
 	id        int64
+	ephemeral bool
 	input     chan []byte
 	output    []byte
 	client    chan []byte
@@ -270,33 +318,9 @@ func (s *liveSession) run(ctx context.Context, run *session.Session, size docker
 		defer close(shutdownDone)
 		s.awaitShutdown(exited, cancel)
 	}()
-	input, writer := io.Pipe()
-	inputCtx, stopInput := context.WithCancel(ctx)
-	inputDone := make(chan struct{})
-	go func() {
-		defer close(inputDone)
-		s.copyInput(inputCtx, writer)
-	}()
-	s.mu.Lock()
-	s.size = size
-	s.mu.Unlock()
-	err := run.StartTerminal(ctx, session.Terminal{
-		Stdin: input, Stdout: s, Stderr: s, Size: size,
-		Report: s.report, Pending: s.pending,
-		Ready: func(id string) {
-			s.mu.Lock()
-			s.container = id
-			size := s.size
-			s.mu.Unlock()
-			_ = docker.ResizeTerminal(ctx, id, size)
-		},
-	})
+	err := s.runTerminal(ctx, size, true, run.StartTerminal)
 	close(exited)
 	<-shutdownDone
-	_ = input.Close()
-	stopInput()
-	<-inputDone
-	_ = writer.Close()
 	s.mu.Lock()
 	stopReason := ""
 	if s.checking {
@@ -317,6 +341,50 @@ func (s *liveSession) run(ctx context.Context, run *session.Session, size docker
 	}
 	close(s.done)
 	s.mu.Unlock()
+}
+
+func (s *liveSession) runSetup(ctx context.Context, setup *session.Setup, size docker.TerminalSize) {
+	err := s.runTerminal(ctx, size, false, setup.StartTerminal)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Pact %s setup ended with error: %v\n", setup.Backend, err)
+	}
+	s.mu.Lock()
+	s.container = ""
+	s.err = err
+	close(s.done)
+	s.mu.Unlock()
+}
+
+func (s *liveSession) runTerminal(ctx context.Context, size docker.TerminalSize, trackActivity bool, start func(context.Context, session.Terminal) error) error {
+	input, writer := io.Pipe()
+	inputCtx, stopInput := context.WithCancel(ctx)
+	inputDone := make(chan struct{})
+	go func() {
+		defer close(inputDone)
+		s.copyInput(inputCtx, writer)
+	}()
+	s.mu.Lock()
+	s.size = size
+	s.mu.Unlock()
+	terminal := session.Terminal{
+		Stdin: input, Stdout: s, Stderr: s, Size: size,
+		Ready: func(id string) {
+			s.mu.Lock()
+			s.container = id
+			size := s.size
+			s.mu.Unlock()
+			_ = docker.ResizeTerminal(ctx, id, size)
+		},
+	}
+	if trackActivity {
+		terminal.Report, terminal.Pending = s.report, s.pending
+	}
+	err := start(ctx, terminal)
+	_ = input.Close()
+	stopInput()
+	<-inputDone
+	_ = writer.Close()
+	return err
 }
 
 // Input delivery belongs to the session, not the connection reader. A stalled
@@ -358,7 +426,25 @@ func (s *liveSession) Write(data []byte) (int, error) {
 
 func (s *liveSession) attach(ctx context.Context, decoder *json.Decoder, encoder *json.Encoder, size docker.TerminalSize) error {
 	s.mu.Lock()
-	if err := s.openError(); err != nil {
+	if s.ephemeral {
+		select {
+		case <-s.done:
+			history := append([]byte(nil), s.output...)
+			err := s.err
+			s.mu.Unlock()
+			if len(history) > 0 {
+				if err := encoder.Encode(response{Data: history}); err != nil {
+					return err
+				}
+			}
+			result := response{Done: true}
+			if err != nil {
+				result.Error = err.Error()
+			}
+			return encoder.Encode(result)
+		default:
+		}
+	} else if err := s.openError(); err != nil {
 		s.mu.Unlock()
 		return err
 	}

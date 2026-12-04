@@ -47,9 +47,12 @@ func run(ctx context.Context, args []string) error {
 			return startSession(ctx, args[1:])
 		case "attach":
 			return attachSession(ctx, args[1:])
+		case "setup":
+			return setupHarness(ctx, args[1:])
 		case "help", "-help", "--help", "-h":
 			printUsage(os.Stderr,
 				daemonUsage,
+				setupUsage,
 				startUsage,
 				attachUsage,
 				resumeUsage,

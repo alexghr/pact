@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"strconv"
 )
 
 type TerminalSize struct {
@@ -38,7 +37,7 @@ func AttachTerminal(ctx context.Context, id string, streams Streams, size Termin
 	if _, err := io.Copy(streams.Stdout, output); err != nil {
 		return true, err
 	}
-	code, err := outputExitCode(ctx, id)
+	code, err := WaitContainer(ctx, id)
 	if err == nil && code != 0 {
 		err = fmt.Errorf("container exited with status %d", code)
 	}
@@ -104,12 +103,4 @@ func engineRequest(ctx context.Context, path string, upgrade bool) (*http.Respon
 		return nil, nil, nil, nil, fmt.Errorf("docker terminal request: %s: %s", response.Status, message)
 	}
 	return response, reader, input, cleanup, nil
-}
-
-func outputExitCode(ctx context.Context, id string) (int, error) {
-	code, err := output(ctx, "wait", id)
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(code)
 }

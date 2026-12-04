@@ -12,11 +12,13 @@ import (
 )
 
 type HostConfig struct {
-	Git           Git                  `json:"git,omitzero"`
-	MCP           map[string]MCPServer `json:"mcp,omitempty"`
-	Approvals     Approvals            `json:"approvals,omitzero"`
-	DatabasePath  string               `json:"databasePath"`
-	WorkspaceRoot string               `json:"workspaceRoot"`
+	Git              Git                  `json:"git,omitzero"`
+	MCP              map[string]MCPServer `json:"mcp,omitempty"`
+	Approvals        Approvals            `json:"approvals,omitzero"`
+	DatabasePath     string               `json:"databasePath"`
+	WorkspaceRoot    string               `json:"workspaceRoot"`
+	HarnessStateRoot string               `json:"harnessStateRoot,omitempty"`
+	DefaultHarness   string               `json:"defaultHarness,omitempty"`
 }
 
 type MCPServer struct {
@@ -131,7 +133,13 @@ func Load(path string) (HostConfig, error) {
 		cfg.MCP[name] = server
 	}
 
-	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" {
+	switch cfg.DefaultHarness {
+	case "", "pi", "agy":
+	default:
+		return HostConfig{}, fmt.Errorf("invalid defaultHarness %q (expected agy or pi)", cfg.DefaultHarness)
+	}
+
+	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" || cfg.HarnessStateRoot == "" {
 		dir, err := defaultStateDir()
 		if err != nil {
 			return HostConfig{}, err
@@ -142,6 +150,9 @@ func Load(path string) (HostConfig, error) {
 		if cfg.WorkspaceRoot == "" {
 			cfg.WorkspaceRoot = filepath.Join(dir, "workspaces")
 		}
+		if cfg.HarnessStateRoot == "" {
+			cfg.HarnessStateRoot = filepath.Join(dir, "harness")
+		}
 	}
 	for _, setting := range []struct {
 		name  string
@@ -149,6 +160,7 @@ func Load(path string) (HostConfig, error) {
 	}{
 		{"databasePath", &cfg.DatabasePath},
 		{"workspaceRoot", &cfg.WorkspaceRoot},
+		{"harnessStateRoot", &cfg.HarnessStateRoot},
 	} {
 		*setting.value, err = resolvePath(path, *setting.value)
 		if err != nil {
@@ -201,6 +213,7 @@ func (cfg HostConfig) validatePaths(configPath string) error {
 	}
 	for _, target := range []struct{ name, path string }{
 		{"databasePath", cfg.DatabasePath},
+		{"harnessStateRoot", cfg.HarnessStateRoot},
 		{"config directory", filepath.Dir(configPath)},
 		{"config file", configPath},
 	} {

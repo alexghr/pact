@@ -63,7 +63,7 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 	flags.BoolVar(&opts.dind, "dind", false, "Give the agent a dedicated Docker-in-Docker daemon")
 	flags.BoolVar(&opts.hostNet, "hostnet", false, "Run the container on the host's network")
 
-	flags.StringVar(&opts.harness, "harness", "pi", "Agent harness (agy or pi)")
+	flags.StringVar(&opts.harness, "harness", "", "Agent harness (agy or pi; default: config defaultHarness or pi)")
 	flags.StringVar(&opts.model, "model", "", "Model ID (omit to use the harness default)")
 	flags.StringVar(&opts.model, "m", opts.model, "Alias for --model")
 
@@ -84,8 +84,10 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 		return opts, fmt.Errorf("unexpected argument: %s", flags.Arg(0))
 	}
 
-	if err := session.ValidateBackend(opts.harness); err != nil {
-		return opts, err
+	if opts.harness != "" {
+		if err := session.ValidateBackend(opts.harness); err != nil {
+			return opts, err
+		}
 	}
 	return opts, nil
 }
