@@ -19,6 +19,7 @@ func main() {
 func run() (retErr error) {
 	checks := []srcCheck{
 		dockerPackageCmds{},
+		dockerDaemonOnly{},
 		configCamelCase{},
 		getenvOutsideConfig{},
 	}
