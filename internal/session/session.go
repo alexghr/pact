@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -29,15 +31,17 @@ import (
 type Capabilities = state.Capabilities
 
 type Options struct {
-	InboxItemID  int64        `json:"-"`
-	Workspace    string       `json:"workspace,omitempty"`
-	Title        string       `json:"title"`
-	Backend      string       `json:"backend,omitempty"`
-	Model        string       `json:"model"`
-	Effort       string       `json:"effort,omitempty"`
-	Prompt       string       `json:"prompt,omitempty"`
-	ConfigPath   string       `json:"configPath,omitempty"`
-	Capabilities Capabilities `json:"capabilities"`
+	InboxItemID  int64                   `json:"-"`
+	SystemPrompt string                  `json:"-"`
+	ExtraMCP     map[string]http.Handler `json:"-"`
+	Workspace    string                  `json:"workspace,omitempty"`
+	Title        string                  `json:"title"`
+	Backend      string                  `json:"backend,omitempty"`
+	Model        string                  `json:"model"`
+	Effort       string                  `json:"effort,omitempty"`
+	Prompt       string                  `json:"prompt,omitempty"`
+	ConfigPath   string                  `json:"configPath,omitempty"`
+	Capabilities Capabilities            `json:"capabilities"`
 }
 
 type Terminal struct {
@@ -56,6 +60,8 @@ type Session struct {
 	nix                          Nix
 	configPath                   string
 	prompt                       string
+	systemPrompt                 string
+	extraMCP                     map[string]http.Handler
 	bridge                       hostbridge.Bridge
 	broker                       *gitbroker.Broker
 	auth                         *pi.HostAuth
@@ -77,6 +83,10 @@ func New(ctx context.Context, store *state.Store, workspaceRoot string, options 
 		return nil, err
 	}
 	s.prompt = options.Prompt
+	s.systemPrompt = options.SystemPrompt
+	if len(options.ExtraMCP) > 0 {
+		s.extraMCP = maps.Clone(options.ExtraMCP)
+	}
 	return s, nil
 }
 
@@ -131,6 +141,10 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	servers, err := mcpServers(settings.MCP, approvals)
 	if err != nil {
 		return err
+	}
+	extraNames := slices.Sorted(maps.Keys(s.extraMCP))
+	for _, name := range extraNames {
+		servers = append(servers, hostbridge.Server{Path: "/harness/" + name, Handler: s.extraMCP[name]})
 	}
 	for i := range servers {
 		servers[i].Handler = terminal.Service(ctx, servers[i].Handler)
@@ -196,12 +210,15 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	options := harness.Options{
 		Model: s.Record.Settings.Model, Effort: s.Record.Settings.Effort, Prompt: s.prompt,
-		BackendRef: s.Record.BackendRef,
+		SystemPrompt: s.systemPrompt, BackendRef: s.Record.BackendRef,
 	}
-	if len(settings.MCP) > 0 {
-		options.MCP = make(map[string]string, len(settings.MCP))
+	if len(settings.MCP) > 0 || len(s.extraMCP) > 0 {
+		options.MCP = make(map[string]string, len(settings.MCP)+len(s.extraMCP))
 		for name := range settings.MCP {
 			options.MCP[name] = s.bridge.AgentURL() + "/mcp/" + name
+		}
+		for _, name := range extraNames {
+			options.MCP[name] = s.bridge.AgentURL() + "/harness/" + name
 		}
 	}
 	if terminal.Report != nil {

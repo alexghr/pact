@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/alexghr/pact/internal/harness"
 )
@@ -58,7 +59,11 @@ func Run(ctx context.Context, options harness.Options, instructions, bindingURL,
 		return fmt.Errorf("decode bundled Pi extensions: %w", err)
 	}
 
-	args := []string{"--extension", path, "--skill", "/etc/pi/skills", "--append-system-prompt", instructions}
+	systemPrompt := instructions
+	if options.SystemPrompt != "" {
+		systemPrompt = strings.TrimRight(instructions, "\n") + "\n\n" + options.SystemPrompt
+	}
+	args := []string{"--extension", path, "--skill", "/etc/pi/skills", "--append-system-prompt", systemPrompt}
 	for _, extension := range extensions {
 		args = append(args, "--extension", extension)
 	}

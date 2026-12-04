@@ -94,7 +94,7 @@ func runWithPaths(ctx context.Context, options harness.Options, bindingURL strin
 	sup.onStateChange = paths.onStateChange
 
 	configDir := filepath.Join(paths.stateDir, "config")
-	if err := stageConfig(configDir, paths.instructionsPath, paths.skillsPath, options.MCP); err != nil {
+	if err := stageConfig(configDir, paths.instructionsPath, paths.skillsPath, options.SystemPrompt, options.MCP); err != nil {
 		sup.close()
 		return err
 	}
@@ -180,7 +180,7 @@ func stageOnboarding(baseStateDir, source string) error {
 	return nil
 }
 
-func stageConfig(configDir, instructions, skills string, mcpServers map[string]string) error {
+func stageConfig(configDir, instructions, skills, extraSystemPrompt string, mcpServers map[string]string) error {
 	if err := os.MkdirAll(configDir, 0o700); err != nil {
 		return fmt.Errorf("create Antigravity config directory: %w", err)
 	}
@@ -193,8 +193,23 @@ func stageConfig(configDir, instructions, skills string, mcpServers map[string]s
 	if _, err := os.Stat(skills); err != nil {
 		return fmt.Errorf("stat bundled skills: %w", err)
 	}
-	if err := replaceSymlink(instructions, filepath.Join(configDir, "GEMINI.md")); err != nil {
-		return fmt.Errorf("link agent instructions: %w", err)
+	geminiPath := filepath.Join(configDir, "GEMINI.md")
+	if extraSystemPrompt == "" {
+		if err := replaceSymlink(instructions, geminiPath); err != nil {
+			return fmt.Errorf("link agent instructions: %w", err)
+		}
+	} else {
+		base, err := os.ReadFile(instructions)
+		if err != nil {
+			return fmt.Errorf("read agent instructions: %w", err)
+		}
+		combined := strings.TrimRight(string(base), "\n") + "\n\n" + strings.TrimSpace(extraSystemPrompt) + "\n"
+		if err := os.RemoveAll(geminiPath); err != nil {
+			return fmt.Errorf("remove stale agent instructions: %w", err)
+		}
+		if err := os.WriteFile(geminiPath, []byte(combined), 0o600); err != nil {
+			return fmt.Errorf("write agent instructions: %w", err)
+		}
 	}
 	if err := replaceSymlink(skills, filepath.Join(configDir, "skills")); err != nil {
 		return fmt.Errorf("link bundled skills: %w", err)

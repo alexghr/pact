@@ -137,6 +137,9 @@ func Load(path string) (HostConfig, error) {
 		}
 	}
 	for name, server := range cfg.MCP {
+		if name == "pact_chief" {
+			return HostConfig{}, errors.New("mcp.pact_chief is reserved")
+		}
 		if server.TokenFile == "" {
 			continue
 		}

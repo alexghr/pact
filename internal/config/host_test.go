@@ -167,6 +167,16 @@ func TestChiefConfigValidationAndPaths(t *testing.T) {
 			},
 			wantError: "invalid chief.harness",
 		},
+		{
+			name: "reserved pact_chief mcp server",
+			cfg: HostConfig{
+				DatabasePath:     "../state/store.sqlite",
+				WorkspaceRoot:    "../workspaces",
+				HarnessStateRoot: "../state/harness",
+				MCP:              map[string]MCPServer{"pact_chief": {URL: "http://127.0.0.1:8080/mcp", Token: "secret"}},
+			},
+			wantError: "mcp.pact_chief is reserved",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			data, err := json.Marshal(tt.cfg)

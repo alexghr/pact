@@ -44,7 +44,7 @@ func TestStageConfigRefreshesMCPInstructionsAndSkills(t *testing.T) {
 	}
 
 	mcp := map[string]string{"forge": "http://127.0.0.1:8765/mcp/forge"}
-	if err := stageConfig(configDir, instructions, skillsDir, mcp); err != nil {
+	if err := stageConfig(configDir, instructions, skillsDir, "", mcp); err != nil {
 		t.Fatal(err)
 	}
 
@@ -69,9 +69,26 @@ func TestStageConfigRefreshesMCPInstructionsAndSkills(t *testing.T) {
 		t.Fatalf("bundled skill unreadable through link: %q, %v", gotSkill, err)
 	}
 
-	// Clearing MCP servers on a later execution must not retain old entries.
-	if err := stageConfig(configDir, instructions, skillsDir, nil); err != nil {
+	// Extra system prompt writes a combined GEMINI.md file rather than a symlink.
+	if err := stageConfig(configDir, instructions, skillsDir, "You are the Chief of Staff.", nil); err != nil {
 		t.Fatal(err)
+	}
+	info, err := os.Lstat(filepath.Join(configDir, "GEMINI.md"))
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("GEMINI.md with extra system prompt should be a regular file: %v, mode=%v", err, info.Mode())
+	}
+	combinedRules, err := os.ReadFile(filepath.Join(configDir, "GEMINI.md"))
+	if err != nil || string(combinedRules) != "Follow Pact rules.\n\nYou are the Chief of Staff.\n" {
+		t.Fatalf("combined GEMINI.md = %q, %v", combinedRules, err)
+	}
+
+	// Clearing MCP servers and extra system prompt restores the symlink and clears MCP entries.
+	if err := stageConfig(configDir, instructions, skillsDir, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Lstat(filepath.Join(configDir, "GEMINI.md"))
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("GEMINI.md without extra system prompt should be a symlink: %v, mode=%v", err, info.Mode())
 	}
 	emptyData, err := os.ReadFile(filepath.Join(configDir, "mcp_config.json"))
 	if err != nil {
@@ -83,10 +100,10 @@ func TestStageConfigRefreshesMCPInstructionsAndSkills(t *testing.T) {
 	}
 
 	// Missing instructions or skills must fail closed.
-	if err := stageConfig(configDir, filepath.Join(base, "missing.md"), skillsDir, nil); err == nil {
+	if err := stageConfig(configDir, filepath.Join(base, "missing.md"), skillsDir, "", nil); err == nil {
 		t.Fatal("missing instructions accepted")
 	}
-	if err := stageConfig(configDir, instructions, filepath.Join(base, "missing-skills"), nil); err == nil {
+	if err := stageConfig(configDir, instructions, filepath.Join(base, "missing-skills"), "", nil); err == nil {
 		t.Fatal("missing skills accepted")
 	}
 }
