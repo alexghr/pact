@@ -75,14 +75,12 @@ On every new or resumed `agy` execution, `agy.PrepareContainer`:
    and verifies the refreshed token has a future expiry.
 4. Projects only allowlisted non-renewable fields into a private per-execution
    host directory (`pact-agy-*`, mode `0700`), excluding `refresh_token` and
-   unknown fields:
+   unknown fields (`project_id`, `user_tier`, and `region` are included when
+   non-empty, such as for `"gcp"` logins):
 
    ```json
    {
      "auth_method": "consumer",
-     "project_id": "",
-     "user_tier": "",
-     "region": "",
      "token": {
        "access_token": "...",
        "token_type": "Bearer",
@@ -105,7 +103,9 @@ On every new or resumed `agy` execution, `agy.PrepareContainer`:
 
 Because worker containers never receive refresh tokens, concurrent sessions
 never race on OAuth refreshes. If a long-running execution outlives its access
-token, `pact resume ID` refreshes on the host and reopens the saved conversation.
+token, exit the running execution first and then run `pact resume ID` to refresh
+on the host and reopen the saved conversation (`pact resume ID` on a live
+execution reattaches without refreshing).
 
 ## Per-execution container staging
 
@@ -165,14 +165,19 @@ POSTs the normalized event over HTTP-over-Unix (`internal/unixhttp.Dialer`) to
 Key supervisor invariants:
 
 - **Write-once binding**: `SessionStart` posts `{backendRef, initialPrompt: false}`
-  to `/harness/binding` for the first conversation ID and records it in memory.
-  Later `/new` or `/resume` navigation does not rebind the Pact session.
+  to `/harness/binding` once a non-empty `conversations/<conversationId>.db`
+  file exists; otherwise `PreInvocation` binds on the first turn so empty
+  sessions never become unresumable targets. Later `/new` or `/resume`
+  navigation does not rebind the Pact session.
 - **Prompt delivery confirmation**: When launched with an initial prompt, the
   first `PreInvocation` for the bound conversation ID posts
   `{backendRef, initialPrompt: true}` once, marking `inbox_items.delivered_at`.
 - **Semantic activity and idle shutdown**:
   - Starts in `"unknown"` and heartbeats `/harness/activity` every second with
     serialized monotonic `sequence` numbers.
+  - `SessionStart` transitions `"unknown"` to `"idle"` when no initial prompt
+    is pending (promptless starts and cold resumes) so detached idle shutdown
+    applies.
   - `PreInvocation`, `PreToolUse`, and `PostToolUse` bump `revision` and report
     `"working"`.
   - `Stop` bumps `revision` and transitions to `"idle"` only when
@@ -180,8 +185,10 @@ Key supervisor invariants:
   - On `Control{Shutdown: true}`, the supervisor rechecks under its mutex that
     `state == "idle"` and `revision` has not advanced. If work raced the reply,
     it declines the offer with a fresh report; otherwise it acknowledges
-    `state: "stopping"` and sends `SIGTERM` to `agy`, returning cleanly when
-    `agy` exits 0.
+    `state: "stopping"` and sends `SIGTERM` to `agy` (leaving the 20-second
+    forced escalation window to the daemon), returning cleanly when `agy` exits
+    0, exits 143, or terminates from `SIGTERM` while the parent context is
+    active.
   - On non-idle exit, the supervisor sends a final `"unknown"` report so a manual
     quit racing a daemon offer is not mistaken for an unacknowledged idle stop.
 

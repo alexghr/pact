@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/alexghr/pact/internal/harness"
@@ -84,10 +87,13 @@ func runWithPaths(ctx context.Context, options harness.Options, bindingURL strin
 		return err
 	}
 
-	childCtx, childCancel := context.WithCancel(ctx)
-	defer childCancel()
+	idleStop := make(chan struct{})
+	var stopOnce sync.Once
+	requestIdleStop := func() {
+		stopOnce.Do(func() { close(idleStop) })
+	}
 
-	sup, err := newSupervisor(options, bindingURL, paths.heartbeatInterval, childCancel)
+	sup, err := newSupervisor(options, bindingURL, paths.stateDir, paths.heartbeatInterval, requestIdleStop)
 	if err != nil {
 		return err
 	}
@@ -109,14 +115,30 @@ func runWithPaths(ctx context.Context, options harness.Options, bindingURL strin
 	if len(args) == 0 {
 		args = buildAgyArgs(options, paths.settingsPath)
 	}
-	runErr := harness.RunTerminal(childCtx, paths.command, args)
+	runErr := harness.RunTerminalWithStop(ctx, idleStop, paths.command, args)
 	sup.close()
 
-	// CommandContext returns context.Canceled even when agy exits 0 after SIGTERM.
-	if sup.stoppedForIdle() && errors.Is(runErr, context.Canceled) {
+	if ctx.Err() == nil && sup.stoppedForIdle() && isIdleStopExit(runErr) {
 		return nil
 	}
 	return runErr
+}
+
+func isIdleStopExit(err error) bool {
+	if err == nil {
+		return true
+	}
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
+		return false
+	}
+	if exitErr.ExitCode() == 128+int(syscall.SIGTERM) {
+		return true
+	}
+	if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
+		return status.Signaled() && status.Signal() == syscall.SIGTERM
+	}
+	return false
 }
 
 func buildAgyArgs(options harness.Options, settingsPath string) []string {
@@ -146,7 +168,7 @@ func validateSavedConversation(baseStateDir, ref string) error {
 	if ref == "" {
 		return nil
 	}
-	if ref == "." || ref == ".." || filepath.Base(ref) != ref {
+	if ref == "." || ref == ".." || strings.ContainsAny(ref, "/\\") || filepath.Base(ref) != ref {
 		return fmt.Errorf("saved Antigravity conversation %q is invalid", ref)
 	}
 	path := filepath.Join(baseStateDir, "antigravity-cli", "conversations", ref+".db")

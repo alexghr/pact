@@ -30,6 +30,22 @@ func writeOnboardingFile(t *testing.T, harnessDir, content string) string {
 	return path
 }
 
+func prepareSnapshots(ctx context.Context, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (string, func() error, error) {
+	var cfg docker.ContainerConfig
+	cleanup, err := PrepareContainer(ctx, &cfg, "pact-state-test", harnessDir, runRefresh)
+	if err != nil {
+		return "", nil, err
+	}
+	tokenTarget := stateDir + "/" + loginFile
+	for _, m := range cfg.Mounts {
+		if m.Target == tokenTarget {
+			return filepath.Dir(m.Source), cleanup, nil
+		}
+	}
+	_ = cleanup()
+	return "", nil, errors.New("PrepareContainer did not mount projected token")
+}
+
 func TestHostLoginSnapshotExcludesRenewableCredentials(t *testing.T) {
 	harnessDir := filepath.Join(t.TempDir(), "agy")
 	if err := os.MkdirAll(harnessDir, 0o700); err != nil {
@@ -49,14 +65,14 @@ func TestHostLoginSnapshotExcludesRenewableCredentials(t *testing.T) {
 	}
 
 	var refreshed atomic.Int32
-	dir, err := prepareAuth(t.Context(), harnessDir, func(context.Context) error {
+	dir, cleanup, err := prepareSnapshots(t.Context(), harnessDir, func(context.Context, func(*docker.ContainerConfig)) error {
 		refreshed.Add(1)
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = cleanup() }()
 	if refreshed.Load() != 0 {
 		t.Fatal("fresh token triggered unnecessary refresh")
 	}
@@ -161,10 +177,10 @@ func TestSettingsSnapshotTrustsContainerWorkspace(t *testing.T) {
 				}
 			}
 
-			dir, err := prepareAuth(t.Context(), harnessDir, func(context.Context) error { return nil })
+			dir, cleanup, err := prepareSnapshots(t.Context(), harnessDir, func(context.Context, func(*docker.ContainerConfig)) error { return nil })
 			if tc.wantErr {
 				if err == nil {
-					os.RemoveAll(dir)
+					_ = cleanup()
 					t.Fatal("invalid host settings unexpectedly succeeded")
 				}
 				return
@@ -172,7 +188,7 @@ func TestSettingsSnapshotTrustsContainerWorkspace(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer os.RemoveAll(dir)
+			defer func() { _ = cleanup() }()
 
 			data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
 			if err != nil {
@@ -204,7 +220,7 @@ func TestUnusableHostLoginFailsWithoutLeakingCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeOnboardingFile(t, harnessDir, `{"consumerOnboardingComplete":true}`)
-		if _, err := prepareAuth(t.Context(), harnessDir, func(context.Context) error { return nil }); err == nil || strings.Contains(err.Error(), "private-value") {
+		if _, _, err := prepareSnapshots(t.Context(), harnessDir, func(context.Context, func(*docker.ContainerConfig)) error { return nil }); err == nil || strings.Contains(err.Error(), "private-value") {
 			t.Fatal("bad host login accepted or credential included in error")
 		}
 		if _, err := validateSetupLogin(tokenPath); err == nil || strings.Contains(err.Error(), "private-value") {
@@ -251,11 +267,11 @@ func TestUnusableHostLoginFailsWithoutLeakingCredentials(t *testing.T) {
 				writeOnboardingFile(t, harnessDir, tc.onboard)
 			}
 			var refreshed atomic.Int32
-			if _, err := prepareAuth(t.Context(), harnessDir, func(context.Context) error {
+			if _, _, err := prepareSnapshots(t.Context(), harnessDir, func(context.Context, func(*docker.ContainerConfig)) error {
 				refreshed.Add(1)
 				return nil
 			}); err == nil {
-				t.Fatal("prepareAuth accepted incomplete onboarding")
+				t.Fatal("PrepareContainer accepted incomplete onboarding")
 			}
 			if refreshed.Load() != 0 {
 				t.Fatal("incomplete onboarding triggered token refresh")
@@ -422,7 +438,8 @@ func TestAuthLockSerializesRefreshAndHonorsFlock(t *testing.T) {
 	}
 	writeOnboardingFile(t, harnessDir, `{"consumerOnboardingComplete":true}`)
 
-	// Hold an external OS flock on auth.lock to verify prepareAuth waits for it.
+	// While an external OS flock holds auth.lock, PrepareContainer must wait
+	// and honor context cancellation without invoking runRefresh.
 	extLock, err := os.OpenFile(filepath.Join(harnessDir, "auth.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -431,16 +448,52 @@ func TestAuthLockSerializesRefreshAndHonorsFlock(t *testing.T) {
 		extLock.Close()
 		t.Fatal(err)
 	}
-
 	var refreshCalls, activeRefreshes atomic.Int32
+	blockedCtx, cancelBlocked := context.WithTimeout(t.Context(), 2*authLockRetry)
+	defer cancelBlocked()
+	var blockedCfg docker.ContainerConfig
+	if cleanup, err := PrepareContainer(blockedCtx, &blockedCfg, "state-blocked", harnessDir, func(context.Context, func(*docker.ContainerConfig)) error {
+		refreshCalls.Add(1)
+		return nil
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		if cleanup != nil {
+			_ = cleanup()
+		}
+		extLock.Close()
+		t.Fatalf("contended PrepareContainer err = %v, want context.DeadlineExceeded", err)
+	}
+	if refreshCalls.Load() != 0 {
+		extLock.Close()
+		t.Fatal("PrepareContainer invoked refresh while external OS flock was held")
+	}
+	if err := extLock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent callers must serialize under OS flock and perform only one refresh.
 	refreshEntered := make(chan struct{}, 2)
-	refresh := func(context.Context) error {
+	releaseRefresh := make(chan struct{})
+	runRefresh := func(_ context.Context, configure func(*docker.ContainerConfig)) error {
+		var cfg docker.ContainerConfig
+		configure(&cfg)
+		if !slices.Equal(cfg.Command, []string{"agy", "usage"}) {
+			return errors.New("unexpected refresh command")
+		}
 		if activeRefreshes.Add(1) != 1 {
-			t.Error("concurrent refreshes overlapped under auth.lock")
+			return errors.New("concurrent refreshes overlapped under auth.lock")
 		}
 		defer activeRefreshes.Add(-1)
 		refreshCalls.Add(1)
 		refreshEntered <- struct{}{}
+		<-releaseRefresh
+
+		// Transient artifacts created during refresh must be removed by cleanHarnessDir.
+		if err := os.MkdirAll(filepath.Join(harnessDir, "log"), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(harnessDir, "log", "refresh.log"), []byte("tmp"), 0o644); err != nil {
+			return err
+		}
 		freshExpiry := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 		fresh := `{"auth_method":"consumer","token":{"access_token":"fresh-token","refresh_token":"host-refresh","expiry":"` + freshExpiry + `"}}`
 		return os.WriteFile(tokenPath, []byte(fresh), 0o600)
@@ -449,29 +502,48 @@ func TestAuthLockSerializesRefreshAndHonorsFlock(t *testing.T) {
 	results := make(chan string, 2)
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
-	for range 2 {
-		wg.Go(func() {
-			dir, err := prepareAuth(t.Context(), harnessDir, refresh)
-			if err != nil {
-				errs <- err
-				return
-			}
-			results <- dir
-		})
-	}
+	wg.Go(func() {
+		dir, cleanup, err := prepareSnapshots(t.Context(), harnessDir, runRefresh)
+		if err != nil {
+			errs <- err
+			return
+		}
+		t.Cleanup(func() { _ = cleanup() })
+		results <- dir
+	})
 
-	// While external flock is held, refresh must not start.
 	select {
 	case <-refreshEntered:
-		extLock.Close()
-		t.Fatal("prepareAuth bypassed external OS flock")
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(5 * time.Second):
+		close(releaseRefresh)
+		t.Fatal("first caller did not enter refresh")
 	}
 
-	if err := extLock.Close(); err != nil {
+	// Probe auth.lock non-blockingly to prove PrepareContainer holds a real OS flock.
+	probe, err := os.OpenFile(filepath.Join(harnessDir, "auth.lock"), os.O_RDWR, 0o600)
+	if err != nil {
+		close(releaseRefresh)
 		t.Fatal(err)
 	}
+	probeErr := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	_ = probe.Close()
+	if !errors.Is(probeErr, syscall.EWOULDBLOCK) && !errors.Is(probeErr, syscall.EAGAIN) {
+		close(releaseRefresh)
+		t.Fatalf("auth.lock was not locked during refresh: %v", probeErr)
+	}
 
+	// Start a second concurrent caller while the first holds auth.lock.
+	wg.Go(func() {
+		dir, cleanup, err := prepareSnapshots(t.Context(), harnessDir, runRefresh)
+		if err != nil {
+			errs <- err
+			return
+		}
+		t.Cleanup(func() { _ = cleanup() })
+		results <- dir
+	})
+
+	close(releaseRefresh)
 	wg.Wait()
 	close(errs)
 	close(results)
@@ -482,8 +554,10 @@ func TestAuthLockSerializesRefreshAndHonorsFlock(t *testing.T) {
 	if refreshCalls.Load() != 1 {
 		t.Fatalf("refresh calls = %d, want 1", refreshCalls.Load())
 	}
+	if _, err := os.Stat(filepath.Join(harnessDir, "log")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("PrepareContainer left transient refresh artifacts behind: %v", err)
+	}
 	for dir := range results {
-		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		data, err := os.ReadFile(filepath.Join(dir, "antigravity-oauth-token"))
 		if err != nil {
 			t.Fatal(err)
@@ -491,6 +565,29 @@ func TestAuthLockSerializesRefreshAndHonorsFlock(t *testing.T) {
 		if !bytes.Contains(data, []byte("fresh-token")) || bytes.Contains(data, []byte("host-refresh")) {
 			t.Fatalf("unexpected projected token: %s", data)
 		}
+	}
+}
+
+func TestRefreshPreservesContextCancellation(t *testing.T) {
+	harnessDir := filepath.Join(t.TempDir(), "agy")
+	if err := os.MkdirAll(harnessDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	expiring := time.Now().Add(2 * time.Minute).UTC().Format(time.RFC3339)
+	initial := `{"auth_method":"consumer","token":{"access_token":"stale","refresh_token":"host-refresh","expiry":"` + expiring + `"}}`
+	if err := os.WriteFile(filepath.Join(harnessDir, "antigravity-oauth-token"), []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeOnboardingFile(t, harnessDir, `{"consumerOnboardingComplete":true}`)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var cfg docker.ContainerConfig
+	_, err := PrepareContainer(ctx, &cfg, "state-cancel", harnessDir, func(runCtx context.Context, _ func(*docker.ContainerConfig)) error {
+		cancel()
+		return runCtx.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled refresh err = %v, want context.Canceled", err)
 	}
 }
 

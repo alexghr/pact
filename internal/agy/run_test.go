@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,7 +124,7 @@ func TestValidateSavedConversationAndResumeArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, bad := range []string{"missing", "empty", "../escape", "sub/id", "."} {
+	for _, bad := range []string{"missing", "empty", "../escape", "sub/id", "sub\\id", "/", "\\", ".", ".."} {
 		if err := validateSavedConversation(stateRoot, bad); err == nil {
 			t.Fatalf("validateSavedConversation(%q) unexpectedly succeeded", bad)
 		}
@@ -165,76 +168,628 @@ func TestWriteHooksConfigSchema(t *testing.T) {
 
 func TestSupervisorHooksBindingActivityAndIdleShutdown(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+	bindings := newBindingRecorder(t)
+	activities := newActivityRecorder(t)
 
-	var (
-		bindMu   sync.Mutex
-		bindings []harness.Binding
+	transitions := make(chan string, 32)
+	child := startSupervisedChild(t, ctx, cancel, harness.Options{Prompt: "Investigate failure"}, bindings.server.URL, activities,
+		func(stateRoot string) { writeTestConversationDB(t, stateRoot, "conv-1", []byte("sqlite")) },
+		nil,
+		func(state string) { transitions <- state },
 	)
-	bindingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+	first := activities.await(t, ctx, "initial unknown heartbeat", func(a harness.Activity) bool { return a.State == "unknown" })
+	if first.Revision != 1 {
+		t.Fatalf("initial revision = %d, want 1", first.Revision)
+	}
+	socketPath := readHookSocketPath(t, child.stateRoot)
+	invokeHook := func(event, stdinJSON string) string {
+		t.Helper()
+		got, err := invokeHookErr(ctx, socketPath, event, stdinJSON)
+		if err != nil {
+			t.Fatalf("RunHook(%s): %v", event, err)
+		}
+		return got
+	}
+
+	// Write-once SessionStart binding when a nonempty .db exists.
+	if got := invokeHook("SessionStart", `{"conversationId":"conv-1"}`); got != "{}" {
+		t.Fatalf("SessionStart reply = %q, want {}", got)
+	}
+	if got := invokeHook("SessionStart", `{"conversationId":"conv-2"}`); got != "{}" {
+		t.Fatalf("second SessionStart reply = %q, want {}", got)
+	}
+
+	// PreInvocation for an unbound conversation does not confirm initialPrompt;
+	// bound PreInvocation confirms once even with >1 MiB stdin.
+	if got := invokeHook("PreInvocation", `{"conversationId":"conv-2"}`); got != "{}" {
+		t.Fatalf("PreInvocation reply = %q, want {}", got)
+	}
+	largeBlob := strings.Repeat("x", (1<<20)+4096)
+	if got := invokeHook("PreInvocation", `{"lastUserInput":"`+largeBlob+`","conversationId":"conv-1"}`); got != "{}" {
+		t.Fatalf("large PreInvocation reply = %q, want {}", got)
+	}
+	if got := invokeHook("PreInvocation", `{"conversationId":"conv-1"}`); got != "{}" {
+		t.Fatalf("repeat PreInvocation reply = %q, want {}", got)
+	}
+	wantBindings := []harness.Binding{
+		{BackendRef: "conv-1", InitialPrompt: false},
+		{BackendRef: "conv-1", InitialPrompt: true},
+	}
+	if got := bindings.snapshot(); !slices.Equal(got, wantBindings) {
+		t.Fatalf("bindings = %+v, want %+v", got, wantBindings)
+	}
+
+	// PreToolUse returns allow and PostToolUse returns {} even for payloads > 1 MiB.
+	if got := invokeHook("PreToolUse", `{"toolCall":{"args":{"Content":"`+largeBlob+`"}}}`); got != `{"decision":"allow"}` {
+		t.Fatalf("large PreToolUse reply = %q, want allow", got)
+	}
+	if got := invokeHook("PostToolUse", `{"toolCall":{"args":{"Content":"`+largeBlob+`"}}}`); got != "{}" {
+		t.Fatalf("large PostToolUse reply = %q, want {}", got)
+	}
+
+	// Stop with fullyIdle: false bumps revision and stays working.
+	revBeforeStop := activities.latestRevision()
+	if got := invokeHook("Stop", `{"conversationId":"conv-1","fullyIdle":false}`); got != "{}" {
+		t.Fatalf("Stop(fullyIdle=false) reply = %q, want {}", got)
+	}
+	afterPartialStop := activities.await(t, ctx, "post-Stop(fullyIdle=false)", func(a harness.Activity) bool {
+		return a.Revision > revBeforeStop
+	})
+	if afterPartialStop.State != "working" {
+		t.Fatalf("Stop(fullyIdle=false) state = %q, want working", afterPartialStop.State)
+	}
+
+	// Race guard: hold an idle reply, bump revision with PreToolUse, then send Shutdown: true.
+	activities.holdNextIdle()
+	stopErr := make(chan error, 1)
+	go func() {
+		_, err := invokeHookErr(ctx, socketPath, "Stop", `{"conversationId":"conv-1","fullyIdle":true}`)
+		stopErr <- err
+	}()
+	select {
+	case <-activities.idleHeld:
+	case <-ctx.Done():
+		t.Fatal("idle report did not reach handler")
+	}
+	revAtIdle := activities.latestRevision()
+	for len(transitions) > 0 {
+		<-transitions
+	}
+
+	toolErr := make(chan error, 1)
+	go func() {
+		_, err := invokeHookErr(ctx, socketPath, "PreToolUse", `{"conversationId":"conv-1"}`)
+		toolErr <- err
+	}()
+	select {
+	case got := <-transitions:
+		if got != "working" {
+			t.Fatalf("unexpected transition %q while racing idle offer", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("PreToolUse did not transition supervisor to working")
+	}
+	activities.unblockIdle()
+	if err := <-stopErr; err != nil {
+		t.Fatalf("racing Stop hook failed: %v", err)
+	}
+	if err := <-toolErr; err != nil {
+		t.Fatalf("racing PreToolUse hook failed: %v", err)
+	}
+
+	select {
+	case err := <-child.done:
+		child.joined = true
+		t.Fatalf("stale idle offer terminated running child: %v", err)
+	default:
+	}
+	activities.await(t, ctx, "post-race working state", func(a harness.Activity) bool {
+		return a.Revision > revAtIdle && a.State == "working"
+	})
+	for _, a := range activities.snapshot() {
+		if a.State == "stopping" {
+			t.Fatalf("unexpected stopping activity before idle approval: %+v", a)
+		}
+	}
+
+	waitForFile(t, ctx, child.readyFile)
+	activities.setApproveIdle(true)
+	invokeHook("Stop", `{"conversationId":"conv-1","fullyIdle":true}`)
+	activities.await(t, ctx, "stopping acknowledgement", func(a harness.Activity) bool { return a.State == "stopping" })
+	if err := child.wait(t, ctx); err != nil {
+		t.Fatalf("clean idle shutdown returned error: %v", err)
+	}
+}
+
+func TestSupervisorPromptlessIdleShutdownAndLazyBinding(t *testing.T) {
+	cases := []struct {
+		name         string
+		backendRef   string
+		createDB     bool
+		invokeBefore string
+		wantBindings []harness.Binding
+	}{
+		{name: "promptless start without nonempty db transitions to idle without binding"},
+		{name: "cold resume transitions to idle on SessionStart", backendRef: "saved-1", createDB: true},
+		{
+			name:         "lazy db binds on first PreInvocation and SessionStart does not clobber working",
+			invokeBefore: "conv-lazy",
+			wantBindings: []harness.Binding{{BackendRef: "conv-lazy", InitialPrompt: false}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			bindings := newBindingRecorder(t)
+			activities := newActivityRecorder(t)
+
+			child := startSupervisedChild(t, ctx, cancel, harness.Options{BackendRef: tc.backendRef}, bindings.server.URL, activities,
+				func(stateRoot string) {
+					if tc.createDB {
+						writeTestConversationDB(t, stateRoot, tc.backendRef, []byte("sqlite"))
+					} else {
+						writeTestConversationDB(t, stateRoot, "conv-empty", nil)
+					}
+				}, nil, nil)
+
+			activities.await(t, ctx, "initial unknown heartbeat", func(a harness.Activity) bool { return a.State == "unknown" })
+			waitForFile(t, ctx, child.readyFile)
+			socketPath := readHookSocketPath(t, child.stateRoot)
+
+			if tc.invokeBefore != "" {
+				if _, err := invokeHookErr(ctx, socketPath, "PreInvocation", `{"conversationId":"`+tc.invokeBefore+`"}`); err != nil {
+					t.Fatal(err)
+				}
+				working := activities.await(t, ctx, "working after PreInvocation", func(a harness.Activity) bool { return a.State == "working" })
+				if _, err := invokeHookErr(ctx, socketPath, "SessionStart", `{"conversationId":"`+tc.invokeBefore+`"}`); err != nil {
+					t.Fatal(err)
+				}
+				for _, a := range activities.snapshot() {
+					if a.Revision > working.Revision && a.State == "idle" {
+						t.Fatalf("SessionStart overwrote working with idle: %+v", a)
+					}
+				}
+				activities.setApproveIdle(true)
+				if _, err := invokeHookErr(ctx, socketPath, "Stop", `{"conversationId":"`+tc.invokeBefore+`","fullyIdle":true}`); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				activities.setApproveIdle(true)
+				convID := tc.backendRef
+				if convID == "" {
+					convID = "conv-empty"
+				}
+				if _, err := invokeHookErr(ctx, socketPath, "SessionStart", `{"conversationId":"`+convID+`"}`); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			activities.await(t, ctx, "stopping acknowledgement", func(a harness.Activity) bool { return a.State == "stopping" })
+			if err := child.wait(t, ctx); err != nil {
+				t.Fatalf("idle shutdown returned error: %v", err)
+			}
+			if got := bindings.snapshot(); !slices.Equal(got, tc.wantBindings) {
+				t.Fatalf("bindings = %+v, want %+v", got, tc.wantBindings)
+			}
+		})
+	}
+}
+
+func TestSupervisorIdleShutdownExitStatuses(t *testing.T) {
+	cases := []struct {
+		name         string
+		script       func(readyFile, termFile string) string
+		cancelOnTerm bool
+		wantErr      bool
+	}{
+		{
+			name:   "default SIGTERM termination succeeds",
+			script: func(readyFile, _ string) string { return ": > " + shellQuote(readyFile) + "; exec sleep 30" },
+		},
+		{
+			name: "exit 143 after SIGTERM succeeds",
+			script: func(readyFile, _ string) string {
+				return "trap 'kill $pid 2>/dev/null; exit 143' TERM; : > " + shellQuote(readyFile) + "; sleep 30 & pid=$!; wait $pid"
+			},
+		},
+		{
+			name: "crash exit 1 during idle stop fails",
+			script: func(readyFile, _ string) string {
+				return "trap 'kill $pid 2>/dev/null; exit 1' TERM; : > " + shellQuote(readyFile) + "; sleep 30 & pid=$!; wait $pid"
+			},
+			wantErr: true,
+		},
+		{
+			name: "parent cancellation is not masked as clean idle stop",
+			script: func(readyFile, termFile string) string {
+				return "trap 'if [ -e " + shellQuote(termFile) + " ]; then kill $pid 2>/dev/null; exit 0; fi; : > " + shellQuote(termFile) + "' TERM; : > " + shellQuote(readyFile) + "; sleep 30 & pid=$!; while ! wait $pid; do kill -0 $pid 2>/dev/null || break; done"
+			},
+			cancelOnTerm: true,
+			wantErr:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			activities := newActivityRecorder(t)
+			activities.setApproveIdle(true)
+
+			termFile := filepath.Join(t.TempDir(), "term")
+			child := startSupervisedChild(t, ctx, cancel, harness.Options{}, "", activities, nil,
+				func(readyFile string) string { return tc.script(readyFile, termFile) }, nil)
+
+			activities.await(t, ctx, "initial activity", func(harness.Activity) bool { return true })
+			waitForFile(t, ctx, child.readyFile)
+			if _, err := invokeHookErr(ctx, readHookSocketPath(t, child.stateRoot), "SessionStart", `{}`); err != nil {
+				t.Fatalf("RunHook(SessionStart): %v", err)
+			}
+			if tc.cancelOnTerm {
+				waitForFile(t, ctx, termFile)
+				cancel()
+			}
+
+			waitCtx, waitCancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer waitCancel()
+			err := child.wait(t, waitCtx)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if tc.cancelOnTerm && !errors.Is(err, context.Canceled) {
+					t.Fatalf("parent cancellation err = %v, want context.Canceled", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestSupervisorClosePreventsShutdownRaceAndAbortsStalledHooks(t *testing.T) {
+	t.Run("manual exit racing daemon shutdown offer reports unknown not stopping", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		activities := newActivityRecorder(t)
+		activities.holdNextIdle()
+
+		var stopCalls atomic.Int32
+		sup, err := newSupervisor(harness.Options{ActivityURL: activities.server.URL}, "", t.TempDir(), time.Hour, func() {
+			stopCalls.Add(1)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			activities.unblockIdle()
+			sup.close()
+		})
+		sup.start(ctx)
+
+		hookDone := make(chan error, 1)
+		go func() {
+			_, err := invokeHookErr(ctx, sup.socketPath, "SessionStart", `{}`)
+			hookDone <- err
+		}()
+		select {
+		case <-activities.idleHeld:
+		case <-ctx.Done():
+			t.Fatal("idle report did not reach activity server")
+		}
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			sup.close()
+		}()
+		for {
+			sup.mu.Lock()
+			closed := sup.closed
+			sup.mu.Unlock()
+			if closed {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("supervisor.close did not mark closed immediately")
+			case <-time.After(time.Millisecond):
+			}
+		}
+		activities.unblockIdle()
+
+		select {
+		case <-closeDone:
+		case <-ctx.Done():
+			t.Fatal("supervisor.close did not complete")
+		}
+		<-hookDone
+
+		if sup.stoppedForIdle() || stopCalls.Load() != 0 {
+			t.Fatalf("racing manual close triggered idle stop: stoppedForIdle=%v stopCalls=%d", sup.stoppedForIdle(), stopCalls.Load())
+		}
+		got := activities.snapshot()
+		for _, a := range got {
+			if a.State == "stopping" {
+				t.Fatalf("manual exit sent stopping activity: %+v", got)
+			}
+		}
+		if len(got) == 0 || got[len(got)-1].State != "unknown" {
+			t.Fatalf("final activity = %+v, want trailing unknown", got)
+		}
+	})
+
+	t.Run("timed-out hook handler is force-closed before socket cleanup", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		bindEntered := make(chan struct{}, 1)
+		bindCanceled := make(chan struct{}, 1)
+		releaseBind := make(chan struct{})
+		bindingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Drain request body so net/http monitors client disconnect via r.Context().
+			_, _ = io.Copy(io.Discard, r.Body)
+			bindEntered <- struct{}{}
+			select {
+			case <-r.Context().Done():
+				bindCanceled <- struct{}{}
+			case <-releaseBind:
+			}
+		}))
+		t.Cleanup(func() {
+			close(releaseBind)
+			bindingServer.Close()
+		})
+
+		stateRoot := t.TempDir()
+		writeTestConversationDB(t, stateRoot, "conv-stalled", []byte("sqlite"))
+
+		sup, err := newSupervisor(harness.Options{}, bindingServer.URL, stateRoot, time.Hour, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sup.shutdownGrace = 50 * time.Millisecond
+		t.Cleanup(sup.close)
+		sup.start(ctx)
+
+		hookErr := make(chan error, 1)
+		go func() {
+			_, err := invokeHookErr(ctx, sup.socketPath, "SessionStart", `{"conversationId":"conv-stalled"}`)
+			hookErr <- err
+		}()
+		select {
+		case <-bindEntered:
+		case <-ctx.Done():
+			t.Fatal("stalled hook did not reach binding server")
+		}
+
+		closeStart := time.Now()
+		sup.close()
+		if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+			t.Fatalf("supervisor.close waited %s on stalled hook handler", elapsed)
+		}
+		select {
+		case <-bindCanceled:
+		case <-ctx.Done():
+			t.Fatal("supervisor.close did not cancel stalled binding request")
+		}
+		if err := <-hookErr; err == nil {
+			t.Fatal("stalled hook unexpectedly succeeded after supervisor close")
+		}
+		if _, err := os.Stat(sup.socketDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("socketDir remained after close: %v", err)
+		}
+	})
+}
+
+type bindingRecorder struct {
+	server *httptest.Server
+	mu     sync.Mutex
+	items  []harness.Binding
+}
+
+func newBindingRecorder(t *testing.T) *bindingRecorder {
+	t.Helper()
+	r := &bindingRecorder{}
+	r.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var b harness.Binding
-		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+		if err := json.NewDecoder(req.Body).Decode(&b); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		bindMu.Lock()
-		bindings = append(bindings, b)
-		bindMu.Unlock()
+		r.mu.Lock()
+		r.items = append(r.items, b)
+		r.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	defer bindingServer.Close()
+	t.Cleanup(r.server.Close)
+	return r
+}
 
-	var (
-		actMu        sync.Mutex
-		activities   []harness.Activity
-		holdNextIdle bool
-		approveIdle  bool
-		idleHeld     = make(chan struct{}, 1)
-		releaseIdle  = make(chan struct{})
-		stateCh      = make(chan harness.Activity, 64)
-	)
-	activityServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func (r *bindingRecorder) snapshot() []harness.Binding {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]harness.Binding(nil), r.items...)
+}
+
+type activityRecorder struct {
+	server      *httptest.Server
+	mu          sync.Mutex
+	items       []harness.Activity
+	holdIdle    bool
+	approveIdle bool
+	idleHeld    chan struct{}
+	releaseIdle chan struct{}
+	releaseOnce sync.Once
+	notify      chan struct{}
+}
+
+func newActivityRecorder(t *testing.T) *activityRecorder {
+	t.Helper()
+	r := &activityRecorder{
+		idleHeld:    make(chan struct{}, 1),
+		releaseIdle: make(chan struct{}),
+		notify:      make(chan struct{}, 1),
+	}
+	r.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var a harness.Activity
-		if err := json.NewDecoder(r.Body).Decode(&a); err != nil {
+		if err := json.NewDecoder(req.Body).Decode(&a); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		actMu.Lock()
-		if len(activities) > 0 && a.Sequence <= activities[len(activities)-1].Sequence {
-			actMu.Unlock()
+		r.mu.Lock()
+		if len(r.items) > 0 && a.Sequence <= r.items[len(r.items)-1].Sequence {
+			r.mu.Unlock()
 			http.Error(w, "stale sequence", http.StatusConflict)
 			return
 		}
-		activities = append(activities, a)
-		hold := holdNextIdle && a.State == "idle"
+		r.items = append(r.items, a)
+		hold := r.holdIdle && a.State == "idle"
 		if hold {
-			holdNextIdle = false
+			r.holdIdle = false
 		}
-		shutdown := approveIdle && a.State == "idle"
-		actMu.Unlock()
+		shutdown := r.approveIdle && a.State == "idle"
+		r.mu.Unlock()
 
-		stateCh <- a
-
+		select {
+		case r.notify <- struct{}{}:
+		default:
+		}
 		if hold {
-			idleHeld <- struct{}{}
+			r.idleHeld <- struct{}{}
 			select {
-			case <-releaseIdle:
-			case <-ctx.Done():
+			case <-r.releaseIdle:
+			case <-req.Context().Done():
 				return
 			}
 			shutdown = true
 		}
-
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(harness.Control{Shutdown: shutdown})
 	}))
-	defer activityServer.Close()
+	t.Cleanup(r.server.Close)
+	return r
+}
 
+func (r *activityRecorder) unblockIdle()          { r.releaseOnce.Do(func() { close(r.releaseIdle) }) }
+func (r *activityRecorder) setApproveIdle(v bool) { r.mu.Lock(); r.approveIdle = v; r.mu.Unlock() }
+func (r *activityRecorder) holdNextIdle()         { r.mu.Lock(); r.holdIdle = true; r.mu.Unlock() }
+
+func (r *activityRecorder) latestRevision() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.items) == 0 {
+		return 0
+	}
+	return r.items[len(r.items)-1].Revision
+}
+
+func (r *activityRecorder) snapshot() []harness.Activity {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]harness.Activity(nil), r.items...)
+}
+
+func (r *activityRecorder) await(t *testing.T, ctx context.Context, desc string, match func(harness.Activity) bool) harness.Activity {
+	t.Helper()
+	for {
+		r.mu.Lock()
+		for _, a := range r.items {
+			if match(a) {
+				r.mu.Unlock()
+				return a
+			}
+		}
+		r.mu.Unlock()
+		select {
+		case <-r.notify:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s", desc)
+			return harness.Activity{}
+		}
+	}
+}
+
+type supervisedChild struct {
+	stateRoot string
+	readyFile string
+	done      chan error
+	joined    bool
+}
+
+func startSupervisedChild(t *testing.T, ctx context.Context, cancel context.CancelFunc, opts harness.Options, bindingURL string, activities *activityRecorder, setupDB func(stateRoot string), script func(readyFile string) string, onStateChange func(string)) *supervisedChild {
+	t.Helper()
+	stateRoot, instructions, skillsDir, onboarding := prepareSupervisorFixture(t)
+	if setupDB != nil {
+		setupDB(stateRoot)
+	}
+	readyFile := filepath.Join(filepath.Dir(stateRoot), "child-ready")
+	if script == nil {
+		script = func(ready string) string {
+			return "trap 'kill $pid 2>/dev/null; exit 0' TERM; : > " + shellQuote(ready) + "; sleep 30 & pid=$!; wait $pid"
+		}
+	}
+	child := &supervisedChild{
+		stateRoot: stateRoot,
+		readyFile: readyFile,
+		done:      make(chan error, 1),
+	}
+	t.Cleanup(func() {
+		cancel()
+		activities.unblockIdle()
+		if !child.joined {
+			<-child.done
+		}
+	})
+	opts.ActivityURL = activities.server.URL
+	go func() {
+		child.done <- runWithPaths(ctx, opts, bindingURL, runPaths{
+			stateDir:          stateRoot,
+			instructionsPath:  instructions,
+			skillsPath:        skillsDir,
+			onboardingPath:    onboarding,
+			command:           "sh",
+			commandArgs:       []string{"-c", script(readyFile)},
+			hookBinary:        "pact-agent",
+			heartbeatInterval: 20 * time.Millisecond,
+			onStateChange:     onStateChange,
+		})
+	}()
+	return child
+}
+
+func (c *supervisedChild) wait(t *testing.T, ctx context.Context) error {
+	t.Helper()
+	select {
+	case err := <-c.done:
+		c.joined = true
+		return err
+	case <-ctx.Done():
+		t.Fatal("child did not exit")
+		return nil
+	}
+}
+
+func writeTestConversationDB(t *testing.T, stateRoot, ref string, content []byte) {
+	t.Helper()
+	convDir := filepath.Join(stateRoot, "antigravity-cli", "conversations")
+	if err := os.MkdirAll(convDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, ref+".db"), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func prepareSupervisorFixture(t *testing.T) (stateRoot, instructions, skillsDir, onboarding string) {
+	t.Helper()
 	base := t.TempDir()
-	stateRoot := filepath.Join(base, "state")
-	instructions := filepath.Join(base, "agent-instructions.md")
-	skillsDir := filepath.Join(base, "skills")
-	onboarding := filepath.Join(base, "onboarding.json")
+	stateRoot = filepath.Join(base, "state")
+	instructions = filepath.Join(base, "agent-instructions.md")
+	skillsDir = filepath.Join(base, "skills")
+	onboarding = filepath.Join(base, "onboarding.json")
 	if err := os.WriteFile(instructions, []byte("instructions"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -244,51 +799,11 @@ func TestSupervisorHooksBindingActivityAndIdleShutdown(t *testing.T) {
 	if err := os.WriteFile(onboarding, []byte("{\"consumerOnboardingComplete\":true}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return stateRoot, instructions, skillsDir, onboarding
+}
 
-	// Real child subprocess that traps SIGTERM and exits 0 cleanly (matching agy).
-	readyFile := filepath.Join(base, "child-ready")
-	transitions := make(chan string, 32)
-	runDone := make(chan error, 1)
-	go func() {
-		runDone <- runWithPaths(ctx, harness.Options{
-			Prompt:      "Investigate failure",
-			ActivityURL: activityServer.URL,
-		}, bindingServer.URL, runPaths{
-			stateDir:          stateRoot,
-			instructionsPath:  instructions,
-			skillsPath:        skillsDir,
-			onboardingPath:    onboarding,
-			command:           "sh",
-			commandArgs:       []string{"-c", "trap 'kill $pid 2>/dev/null; exit 0' TERM; : > " + shellQuote(readyFile) + "; sleep 30 & pid=$!; wait $pid"},
-			hookBinary:        "pact-agent",
-			heartbeatInterval: 20 * time.Millisecond,
-			onStateChange: func(state string) {
-				transitions <- state
-			},
-		})
-	}()
-
-	// Wait for initial "unknown" heartbeat and discover the staged hook socket.
-	awaitState := func(want string) harness.Activity {
-		t.Helper()
-		for {
-			select {
-			case a := <-stateCh:
-				if a.State == want {
-					return a
-				}
-			case <-ctx.Done():
-				t.Fatalf("timed out waiting for activity state %q", want)
-				return harness.Activity{}
-			}
-		}
-	}
-
-	first := awaitState("unknown")
-	if first.Revision != 1 {
-		t.Fatalf("initial revision = %d, want 1", first.Revision)
-	}
-
+func readHookSocketPath(t *testing.T, stateRoot string) string {
+	t.Helper()
 	hooksBytes, err := os.ReadFile(filepath.Join(stateRoot, "config", "hooks.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -298,138 +813,27 @@ func TestSupervisorHooksBindingActivityAndIdleShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmdParts := strings.Split(hooks["pact"].SessionStart[0].Command, "'")
-	socketPath := cmdParts[len(cmdParts)-2]
+	return cmdParts[len(cmdParts)-2]
+}
 
-	invokeHook := func(event, stdinJSON string) string {
-		t.Helper()
-		var out bytes.Buffer
-		if err := RunHook(ctx, []string{event, socketPath}, strings.NewReader(stdinJSON), &out); err != nil {
-			t.Fatalf("RunHook(%s): %v", event, err)
-		}
-		return strings.TrimSpace(out.String())
-	}
-
-	// Write-once SessionStart binding.
-	if got := invokeHook("SessionStart", `{"conversationId":"conv-1"}`); got != "{}" {
-		t.Fatalf("SessionStart reply = %q, want {}", got)
-	}
-	if got := invokeHook("SessionStart", `{"conversationId":"conv-2"}`); got != "{}" {
-		t.Fatalf("second SessionStart reply = %q, want {}", got)
-	}
-
-	// PreInvocation for an unbound conversation does not confirm initialPrompt.
-	if got := invokeHook("PreInvocation", `{"conversationId":"conv-2"}`); got != "{}" {
-		t.Fatalf("PreInvocation reply = %q, want {}", got)
-	}
-	// First PreInvocation for bound conversation confirms initialPrompt once.
-	if got := invokeHook("PreInvocation", `{"conversationId":"conv-1"}`); got != "{}" {
-		t.Fatalf("PreInvocation reply = %q, want {}", got)
-	}
-	if got := invokeHook("PreInvocation", `{"conversationId":"conv-1"}`); got != "{}" {
-		t.Fatalf("repeat PreInvocation reply = %q, want {}", got)
-	}
-
-	bindMu.Lock()
-	gotBindings := append([]harness.Binding(nil), bindings...)
-	bindMu.Unlock()
-	wantBindings := []harness.Binding{
-		{BackendRef: "conv-1", InitialPrompt: false},
-		{BackendRef: "conv-1", InitialPrompt: true},
-	}
-	if !slices.Equal(gotBindings, wantBindings) {
-		t.Fatalf("bindings = %+v, want %+v", gotBindings, wantBindings)
-	}
-
-	// PreToolUse returns allow decision; PostToolUse returns {}; both keep state working.
-	if got := invokeHook("PreToolUse", `{"conversationId":"conv-1"}`); got != `{"decision":"allow"}` {
-		t.Fatalf("PreToolUse reply = %q, want allow", got)
-	}
-	if got := invokeHook("PostToolUse", `{"conversationId":"conv-1"}`); got != "{}" {
-		t.Fatalf("PostToolUse reply = %q, want {}", got)
-	}
-
-	// Stop with fullyIdle: false stays working.
-	if got := invokeHook("Stop", `{"conversationId":"conv-1","fullyIdle":false}`); got != "{}" {
-		t.Fatalf("Stop(fullyIdle=false) reply = %q, want {}", got)
-	}
-	awaitState("working")
-
-	// Race guard: hold an idle reply, bump revision with PreToolUse, then send Shutdown: true.
-	actMu.Lock()
-	holdNextIdle = true
-	actMu.Unlock()
-
-	stopDone := make(chan struct{})
-	go func() {
-		defer close(stopDone)
-		invokeHook("Stop", `{"conversationId":"conv-1","fullyIdle":true}`)
-	}()
-
-	select {
-	case <-idleHeld:
-	case <-ctx.Done():
-		t.Fatal("idle report did not reach handler")
-	}
-
-	// Drain prior transitions before testing the idle/working race.
-	for len(transitions) > 0 {
-		<-transitions
-	}
-
-	// Fire new work while the idle reply is in flight.
-	toolDone := make(chan struct{})
-	go func() {
-		defer close(toolDone)
-		invokeHook("PreToolUse", `{"conversationId":"conv-1"}`)
-	}()
-
-	// Release the stale idle offer only after PreToolUse has updated supervisor state.
-	select {
-	case got := <-transitions:
-		if got != "working" {
-			t.Fatalf("unexpected transition %q while racing idle offer", got)
-		}
-	case <-ctx.Done():
-		t.Fatal("PreToolUse did not transition supervisor to working")
-	}
-	close(releaseIdle)
-	<-stopDone
-	<-toolDone
-
-	// Child must still be running and must have reported "working" without "stopping".
-	select {
-	case err := <-runDone:
-		t.Fatalf("stale idle offer terminated running child: %v", err)
-	default:
-	}
-	awaitState("working")
-
-	// Wait for child to install its SIGTERM handler before approving idle shutdown.
+func waitForFile(t *testing.T, ctx context.Context, path string) {
+	t.Helper()
 	for {
-		if _, err := os.Stat(readyFile); err == nil {
-			break
+		if _, err := os.Stat(path); err == nil {
+			return
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("child subprocess did not become ready")
+			t.Fatalf("timed out waiting for %s", path)
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
+}
 
-	// Now approve shutdown on steady idle.
-	actMu.Lock()
-	approveIdle = true
-	actMu.Unlock()
-
-	invokeHook("Stop", `{"conversationId":"conv-1","fullyIdle":true}`)
-	awaitState("stopping")
-
-	select {
-	case err := <-runDone:
-		if err != nil {
-			t.Fatalf("clean idle shutdown returned error: %v", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("child did not exit after idle shutdown SIGTERM")
+func invokeHookErr(ctx context.Context, socketPath, event, stdinJSON string) (string, error) {
+	var out bytes.Buffer
+	if err := RunHook(ctx, []string{event, socketPath}, strings.NewReader(stdinJSON), &out); err != nil {
+		return "", err
 	}
+	return strings.TrimSpace(out.String()), nil
 }

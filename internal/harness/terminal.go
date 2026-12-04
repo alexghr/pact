@@ -11,6 +11,13 @@ import (
 
 // RunTerminal runs the native harness on the container PTY.
 func RunTerminal(ctx context.Context, name string, args []string) error {
+	return RunTerminalWithStop(ctx, nil, name, args)
+}
+
+// RunTerminalWithStop runs the native harness on the container PTY and sends
+// SIGTERM without starting a WaitDelay kill timer if stop closes while the
+// child is running. Parent context cancellation still escalates after WaitDelay.
+func RunTerminalWithStop(ctx context.Context, stop <-chan struct{}, name string, args []string) error {
 	// Let the child handle terminal interrupts without terminating its Go parent.
 	// Notify, rather than Ignore, keeps the child's SIGINT disposition intact.
 	interrupts := make(chan os.Signal, 1)
@@ -21,5 +28,26 @@ func RunTerminal(ctx context.Context, name string, args []string) error {
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
 	command.Cancel = func() error { return command.Process.Signal(syscall.SIGTERM) }
 	command.WaitDelay = 3 * time.Second
-	return command.Run()
+	if stop == nil {
+		return command.Run()
+	}
+	if err := command.Start(); err != nil {
+		return err
+	}
+
+	done := make(chan struct{})
+	stopDone := make(chan struct{})
+	go func() {
+		defer close(stopDone)
+		select {
+		case <-stop:
+			_ = command.Process.Signal(syscall.SIGTERM)
+		case <-done:
+		}
+	}()
+
+	err := command.Wait()
+	close(done)
+	<-stopDone
+	return err
 }

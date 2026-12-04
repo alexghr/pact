@@ -18,10 +18,13 @@ import (
 	"github.com/alexghr/pact/internal/unixhttp"
 )
 
+// hookPayload is the normalized event sent from `pact-agent agy-hook` to the
+// supervisor's local Unix socket, e.g.:
+//
+//	{"event":"Stop","conversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587","fullyIdle":true}
 type hookPayload struct {
 	Event          string `json:"event"`
 	ConversationID string `json:"conversationId,omitempty"`
-	LastUserInput  string `json:"lastUserInput,omitempty"`
 	FullyIdle      bool   `json:"fullyIdle,omitempty"`
 }
 
@@ -32,23 +35,23 @@ func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 		return errors.New("expected hook event and supervisor socket path")
 	}
 	event, socketPath := args[0], args[1]
+
+	payload := hookPayload{Event: event}
 	switch event {
-	case "SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop":
+	case "PreToolUse", "PostToolUse":
+		// Tool hooks receive full tool inputs/outputs that may exceed 1 MiB,
+		// and the supervisor only needs the event name.
+		if _, err := io.Copy(io.Discard, in); err != nil {
+			return fmt.Errorf("drain hook payload: %w", err)
+		}
+	case "SessionStart", "PreInvocation", "Stop":
+		if err := decodeHookPayload(in, &payload); err != nil {
+			return err
+		}
+		payload.Event = event
 	default:
 		return fmt.Errorf("unsupported hook event %q", event)
 	}
-
-	var payload hookPayload
-	data, err := io.ReadAll(io.LimitReader(in, 1<<20))
-	if err != nil {
-		return fmt.Errorf("read hook payload: %w", err)
-	}
-	if len(bytes.TrimSpace(data)) > 0 {
-		if err := json.Unmarshal(data, &payload); err != nil {
-			return fmt.Errorf("decode hook payload: %w", err)
-		}
-	}
-	payload.Event = event
 
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -59,7 +62,10 @@ func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	defer cancel()
 
 	client := &http.Client{
-		Transport: &http.Transport{DialContext: unixhttp.Dialer(socketPath)},
+		Transport: &http.Transport{
+			DialContext:       unixhttp.Dialer(socketPath),
+			DisableKeepAlives: true,
+		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("redirects are not allowed")
 		},
@@ -88,18 +94,37 @@ func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	return err
 }
 
+func decodeHookPayload(in io.Reader, payload *hookPayload) error {
+	dec := json.NewDecoder(in)
+	if err := dec.Decode(payload); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return fmt.Errorf("decode hook payload: %w", err)
+	}
+	if _, err := io.Copy(io.Discard, in); err != nil {
+		return fmt.Errorf("drain hook payload: %w", err)
+	}
+	return nil
+}
+
+const serverShutdownGrace = 2 * time.Second
+
 type supervisor struct {
+	stateDir          string
 	bindingURL        string
 	activityURL       string
 	initialPrompt     string
 	heartbeatInterval time.Duration
+	shutdownGrace     time.Duration
 	stopChild         func()
 	client            *http.Client
 
-	socketDir  string
-	socketPath string
-	listener   net.Listener
-	server     *http.Server
+	socketDir    string
+	socketPath   string
+	listener     net.Listener
+	server       *http.Server
+	cancelServer context.CancelFunc
 
 	// Lock ordering: reportMu -> mu. mu is never held across network I/O.
 	bindMu          sync.Mutex
@@ -118,10 +143,11 @@ type supervisor struct {
 
 	cancelLoop context.CancelFunc
 	wg         sync.WaitGroup
+	hookWG     sync.WaitGroup
 	closeOnce  sync.Once
 }
 
-func newSupervisor(options harness.Options, bindingURL string, interval time.Duration, stopChild func()) (*supervisor, error) {
+func newSupervisor(options harness.Options, bindingURL, stateDir string, interval time.Duration, stopChild func()) (*supervisor, error) {
 	if interval <= 0 {
 		interval = heartbeatInterval
 	}
@@ -145,11 +171,14 @@ func newSupervisor(options harness.Options, bindingURL string, interval time.Dur
 	if options.BackendRef == "" {
 		initialPrompt = options.Prompt
 	}
+	serverCtx, cancelServer := context.WithCancel(context.Background())
 	s := &supervisor{
+		stateDir:          stateDir,
 		bindingURL:        bindingURL,
 		activityURL:       options.ActivityURL,
 		initialPrompt:     initialPrompt,
 		heartbeatInterval: interval,
+		shutdownGrace:     serverShutdownGrace,
 		stopChild:         stopChild,
 		client: &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -159,6 +188,7 @@ func newSupervisor(options harness.Options, bindingURL string, interval time.Dur
 		socketDir:       socketDir,
 		socketPath:      socketPath,
 		listener:        listener,
+		cancelServer:    cancelServer,
 		boundRef:        options.BackendRef,
 		promptConfirmed: initialPrompt == "",
 		state:           "unknown",
@@ -166,7 +196,11 @@ func newSupervisor(options harness.Options, bindingURL string, interval time.Dur
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /hook", s.handleHook)
-	s.server = &http.Server{Handler: mux}
+	s.server = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return serverCtx },
+	}
 	return s, nil
 }
 
@@ -186,18 +220,26 @@ func (s *supervisor) start(ctx context.Context) {
 
 func (s *supervisor) close() {
 	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+
 		if s.cancelLoop != nil {
 			s.cancelLoop()
 		}
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = s.server.Shutdown(shutdownCtx)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownGrace)
+		shutdownErr := s.server.Shutdown(shutdownCtx)
 		cancel()
+		s.cancelServer()
+		if shutdownErr != nil {
+			_ = s.server.Close()
+		}
 		_ = s.listener.Close()
 		s.wg.Wait()
+		s.hookWG.Wait()
 
 		s.reportMu.Lock()
 		s.mu.Lock()
-		s.closed = true
 		sendUnknown := s.cancelLoop != nil && !s.stopping && s.activityURL != ""
 		var seq, rev uint64
 		if sendUnknown {
@@ -225,6 +267,16 @@ func (s *supervisor) stoppedForIdle() bool {
 }
 
 func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		http.Error(w, "supervisor closed", http.StatusServiceUnavailable)
+		return
+	}
+	s.hookWG.Add(1)
+	s.mu.Unlock()
+	defer s.hookWG.Done()
+
 	var ev hookPayload
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err := decoder.Decode(&ev); err != nil {
@@ -238,6 +290,9 @@ func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(os.Stderr, "Pact could not save the Antigravity session binding: %v\n", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		}
+		if s.initialPrompt == "" && s.transitionFrom("unknown", "idle") {
+			s.reportActivity(r.Context())
 		}
 	case "PreInvocation":
 		s.transition("working")
@@ -275,6 +330,22 @@ func (s *supervisor) transition(next string) {
 	}
 }
 
+func (s *supervisor) transitionFrom(want, next string) bool {
+	s.mu.Lock()
+	if s.state != want {
+		s.mu.Unlock()
+		return false
+	}
+	s.revision++
+	s.state = next
+	cb := s.onStateChange
+	s.mu.Unlock()
+	if cb != nil {
+		cb(next)
+	}
+	return true
+}
+
 func (s *supervisor) bindSessionStart(ctx context.Context, conversationID string) error {
 	if s.bindingURL == "" || conversationID == "" {
 		return nil
@@ -282,6 +353,11 @@ func (s *supervisor) bindSessionStart(ctx context.Context, conversationID string
 	s.bindMu.Lock()
 	defer s.bindMu.Unlock()
 	if s.boundRef != "" {
+		return nil
+	}
+	// Only bind on SessionStart when agy has already persisted a resumable
+	// conversation file; otherwise wait for the first turn in PreInvocation.
+	if validateSavedConversation(s.stateDir, conversationID) != nil {
 		return nil
 	}
 	if err := s.postBinding(ctx, harness.Binding{BackendRef: conversationID, InitialPrompt: false}); err != nil {

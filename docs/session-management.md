@@ -127,10 +127,12 @@ target, with no slot table or `active_limit`):
    overrides), and launches a detached worker session in a fresh managed
    workspace. `CreateSession` links `inbox_items.execution_id` atomically before
    the container starts. `BindBackendRef` records `delivered_at` once when the
-   harness confirms initial prompt delivery; `FinishExecution` transitions the
-   running `worker` item to `completed`, `interrupted`, or `failed`. Resuming a
-   worker session creates a new execution and never rewrites the original item's
-   `execution_id` or `delivered_at`.
+   harness confirms initial prompt delivery (for Pi, a durable conversation
+   whose first user message matches the startup brief; for Antigravity, the
+   first `PreInvocation` hook on the bound conversation); `FinishExecution`
+   transitions the running `worker` item to `completed`, `interrupted`, or
+   `failed`. Resuming a worker session creates a new execution and never
+   rewrites the original item's `execution_id` or `delivered_at`.
 
 `pact inbox retry ID` creates a new `queued` child item (`parent_id = ID`,
 `source = "retry"`, same `target`, `text`, and overrides) for any `failed`,
@@ -183,9 +185,11 @@ See [Pi integration](pi.md).
 For `--harness agy`, Antigravity uses the session's private `~/.gemini` volume.
 `pact-agent agy` stages `hooks.json`, `mcp_config.json`, `GEMINI.md`, and bundled
 skills on every execution, and supervises `agy` over a local Unix socket.
-`pact-agent agy-hook` forwards `SessionStart` (write-once binding),
-`PreInvocation` (prompt delivery confirmation and `"working"`), `PreToolUse` /
-`PostToolUse` (`"working"`), and `Stop` (`"idle"` when `fullyIdle` is true).
+`pact-agent agy-hook` forwards `SessionStart` (write-once binding once a
+non-empty `.db` exists, and `"idle"` when no initial prompt is pending),
+`PreInvocation` (first-turn binding fallback, prompt delivery confirmation, and
+`"working"`), `PreToolUse` / `PostToolUse` (`"working"`), and `Stop` (`"idle"`
+when `fullyIdle` is true).
 Cold resume validates `conversations/<backendRef>.db` and passes the saved ID to
 `agy --conversation`, never `--continue`. See [Antigravity integration](agy.md).
 

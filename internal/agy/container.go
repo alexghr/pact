@@ -123,21 +123,48 @@ func Setup(ctx context.Context, harnessDir string, run func(context.Context, fun
 // container runner and mounts a fresh access-only token, onboarding marker,
 // and settings snapshot over any retained session login.
 func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, stateVolume, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (func() error, error) {
-	refresh := func(refreshCtx context.Context) (runErr error) {
-		defer func() {
-			runErr = errors.Join(runErr, cleanHarnessDir(harnessDir))
-		}()
-		refreshCtx, cancel := context.WithTimeout(refreshCtx, refreshTimeout)
-		defer cancel()
-
-		if err := runRefresh(refreshCtx, func(cfg *docker.ContainerConfig) {
-			configureAuthContainer(cfg, harnessDir, "agy", "usage")
-		}); err != nil {
-			return errors.New("refresh host Antigravity login failed; run pact setup agy and retry")
-		}
-		return nil
+	unlock, err := lockAuth(ctx, harnessDir)
+	if err != nil {
+		return nil, err
 	}
-	snapshots, err := prepareAuth(ctx, harnessDir, refresh)
+	defer func() { _ = unlock() }()
+
+	tokenPath := filepath.Join(harnessDir, "antigravity-oauth-token")
+	login, err := readHostLogin(tokenPath)
+	if err != nil {
+		return nil, err
+	}
+	onboardingPath := filepath.Join(harnessDir, onboardingFile)
+	onboarding, err := readHostOnboarding(onboardingPath, login.Method)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	if login.Token.Access == "" || !login.Token.Expiry.After(now.Add(refreshLeeway)) {
+		if login.Token.Refresh != "" {
+			if err := refreshHostLogin(ctx, harnessDir, runRefresh); err != nil {
+				return nil, err
+			}
+			login, err = readHostLogin(tokenPath)
+			if err != nil {
+				return nil, err
+			}
+			if !onboarding.completeFor(login.Method) {
+				return nil, errIncompleteOnboarding
+			}
+			if login.Token.Access == "" || !login.Token.Expiry.After(time.Now()) {
+				return nil, errors.New("host Antigravity access token is still missing or expired after refresh; run pact setup agy and retry")
+			}
+			if err := os.Chmod(tokenPath, 0o600); err != nil {
+				return nil, fmt.Errorf("chmod host Antigravity login: %w", err)
+			}
+		} else if login.Token.Access == "" || !login.Token.Expiry.After(now) {
+			return nil, errors.New("host Antigravity access token is missing or expired and cannot be refreshed; run pact setup agy")
+		}
+	}
+
+	snapshots, err := writeSnapshots(harnessDir, login, onboarding)
 	if err != nil {
 		return nil, err
 	}
@@ -154,49 +181,25 @@ func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, state
 	return func() error { return os.RemoveAll(snapshots) }, nil
 }
 
-func prepareAuth(ctx context.Context, harnessDir string, refresh func(context.Context) error) (string, error) {
-	unlock, err := lockAuth(ctx, harnessDir)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = unlock() }()
+func refreshHostLogin(ctx context.Context, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (runErr error) {
+	defer func() {
+		runErr = errors.Join(runErr, cleanHarnessDir(harnessDir))
+	}()
+	refreshCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
 
-	tokenPath := filepath.Join(harnessDir, "antigravity-oauth-token")
-	login, err := readHostLogin(tokenPath)
-	if err != nil {
-		return "", err
-	}
-	onboardingPath := filepath.Join(harnessDir, onboardingFile)
-	onboarding, err := readHostOnboarding(onboardingPath, login.Method)
-	if err != nil {
-		return "", err
-	}
-
-	now := time.Now()
-	if login.Token.Access == "" || !login.Token.Expiry.After(now.Add(refreshLeeway)) {
-		if login.Token.Refresh != "" {
-			if err := refresh(ctx); err != nil {
-				return "", err
-			}
-			login, err = readHostLogin(tokenPath)
-			if err != nil {
-				return "", err
-			}
-			if !onboarding.completeFor(login.Method) {
-				return "", errIncompleteOnboarding
-			}
-			if login.Token.Access == "" || !login.Token.Expiry.After(time.Now()) {
-				return "", errors.New("host Antigravity access token is still missing or expired after refresh; run pact setup agy and retry")
-			}
-			if err := os.Chmod(tokenPath, 0o600); err != nil {
-				return "", fmt.Errorf("chmod host Antigravity login: %w", err)
-			}
-		} else if login.Token.Access == "" || !login.Token.Expiry.After(now) {
-			return "", errors.New("host Antigravity access token is missing or expired and cannot be refreshed; run pact setup agy")
+	if err := runRefresh(refreshCtx, func(cfg *docker.ContainerConfig) {
+		configureAuthContainer(cfg, harnessDir, "agy", "usage")
+	}); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
+		if errors.Is(refreshCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("refresh host Antigravity login timed out: %w", context.DeadlineExceeded)
+		}
+		return errors.New("refresh host Antigravity login failed; run pact setup agy and retry")
 	}
-
-	return writeSnapshots(harnessDir, login, onboarding)
+	return nil
 }
 
 func configureAuthContainer(cfg *docker.ContainerConfig, harnessDir string, command ...string) {
