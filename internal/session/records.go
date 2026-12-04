@@ -57,7 +57,7 @@ func createRecord(ctx context.Context, store *state.Store, workspaceRoot string,
 		Title: options.Title, Backend: options.Backend,
 		Settings: state.Settings{Model: options.Model, Effort: options.Effort, Capabilities: options.Capabilities},
 		Storage:  state.Storage{Key: key, StateVolume: "pact-state-" + strings.ToLower(key)},
-	}, options.Worker)
+	}, options.InboxItemID)
 	if err != nil {
 		return state.Session{}, err
 	}

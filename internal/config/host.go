@@ -15,10 +15,20 @@ type HostConfig struct {
 	Git              Git                  `json:"git,omitzero"`
 	MCP              map[string]MCPServer `json:"mcp,omitempty"`
 	Approvals        Approvals            `json:"approvals,omitzero"`
+	Chief            *Chief               `json:"chief,omitempty"`
 	DatabasePath     string               `json:"databasePath"`
 	WorkspaceRoot    string               `json:"workspaceRoot"`
 	HarnessStateRoot string               `json:"harnessStateRoot,omitempty"`
 	DefaultHarness   string               `json:"defaultHarness,omitempty"`
+	Path             string               `json:"-"`
+}
+
+type Chief struct {
+	Harness   string `json:"harness,omitempty"`
+	Model     string `json:"model,omitempty"`
+	Effort    string `json:"effort,omitempty"`
+	Prompt    string `json:"prompt,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
 }
 
 type MCPServer struct {
@@ -104,6 +114,10 @@ func Load(path string) (HostConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return HostConfig{}, fmt.Errorf("decode Pact config %s: %w", path, err)
 	}
+	cfg.Path, err = filepath.Abs(path)
+	if err != nil {
+		return HostConfig{}, fmt.Errorf("resolve config path: %w", err)
+	}
 	if cfg.Git.SSHKey != "" {
 		cfg.Git.SSHKey, err = resolvePath(path, cfg.Git.SSHKey)
 		if err != nil {
@@ -138,6 +152,13 @@ func Load(path string) (HostConfig, error) {
 	default:
 		return HostConfig{}, fmt.Errorf("invalid defaultHarness %q (expected agy or pi)", cfg.DefaultHarness)
 	}
+	if cfg.Chief != nil {
+		switch cfg.Chief.Harness {
+		case "", "pi", "agy":
+		default:
+			return HostConfig{}, fmt.Errorf("invalid chief.harness %q (expected agy or pi)", cfg.Chief.Harness)
+		}
+	}
 
 	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" || cfg.HarnessStateRoot == "" {
 		dir, err := defaultStateDir()
@@ -170,7 +191,64 @@ func Load(path string) (HostConfig, error) {
 	if err := cfg.validatePaths(path); err != nil {
 		return HostConfig{}, err
 	}
+	if cfg.Chief != nil {
+		if cfg.Chief.Workspace == "" {
+			cfg.Chief.Workspace = filepath.Join(cfg.WorkspaceRoot, "chief")
+		} else {
+			cfg.Chief.Workspace, err = resolvePath(path, cfg.Chief.Workspace)
+			if err != nil {
+				return HostConfig{}, fmt.Errorf("resolve chief.workspace: %w", err)
+			}
+		}
+	}
 	return cfg, nil
+}
+
+// ResolveTargetSettings resolves harness, model, and effort for an inbox target
+// ("chief" or "worker"), applying config defaults while preserving explicit overrides.
+func (cfg HostConfig) ResolveTargetSettings(target, harness, model, effort string) (string, string, string, error) {
+	defaultHarness := cfg.DefaultHarness
+	if defaultHarness == "" {
+		defaultHarness = "pi"
+	}
+
+	harness = strings.TrimSpace(harness)
+	model = strings.TrimSpace(model)
+	effort = strings.TrimSpace(effort)
+
+	switch target {
+	case "chief":
+		if cfg.Chief != nil {
+			inheritModelAndEffort := harness == "" || cfg.Chief.Harness == "" || harness == cfg.Chief.Harness
+			if harness == "" {
+				harness = cfg.Chief.Harness
+			}
+			if inheritModelAndEffort {
+				if model == "" {
+					model = cfg.Chief.Model
+				}
+				if effort == "" {
+					effort = cfg.Chief.Effort
+				}
+			}
+		}
+		if harness == "" {
+			harness = defaultHarness
+		}
+	case "worker":
+		if harness == "" {
+			harness = defaultHarness
+		}
+	default:
+		return "", "", "", fmt.Errorf("unknown inbox target %q (expected chief or worker)", target)
+	}
+
+	switch harness {
+	case "pi", "agy":
+	default:
+		return "", "", "", fmt.Errorf("invalid harness %q (expected agy or pi)", harness)
+	}
+	return harness, model, effort, nil
 }
 
 func resolvePath(path, key string) (string, error) {

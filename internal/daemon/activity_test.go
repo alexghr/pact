@@ -79,20 +79,23 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	signal, err := store.AddManualSignal(ctx, "Investigate a codename", "")
+	const original = "Remember the codename cobalt-otter."
+	signal, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+		Target: state.InboxTargetWorker,
+		Source: state.InboxSourceManual,
+		Text:   original,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ConfigureInbox(ctx, true, 1); err != nil {
+	if err := store.SetInboxEnabled(ctx, true); err != nil {
 		t.Fatal(err)
 	}
-	claim, ok, err := store.ClaimInbox(ctx)
-	if err != nil || !ok {
-		t.Fatalf("claim: %v, %v", ok, err)
+	claim, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker)
+	if err != nil || !ok || claim.ID != signal {
+		t.Fatalf("claim: %+v, %v, %v", claim, ok, err)
 	}
-	const original = "Remember the codename cobalt-otter."
-	worker := state.WorkerBrief{AttemptID: claim.AttemptID, Text: original}
-	saved, err := store.CreateSession(ctx, state.Workspace{Path: workspace, Status: "ready"}, state.Session{Backend: "pi"}, &worker)
+	saved, err := store.CreateSession(ctx, state.Workspace{Path: workspace, Status: "ready"}, state.Session{Backend: "pi"}, claim.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

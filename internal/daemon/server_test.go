@@ -26,7 +26,7 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	saved, err := store.CreateSession(t.Context(), state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, nil)
+	saved, err := store.CreateSession(t.Context(), state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 	stop()
 }
 
-func TestDaemonAdmitsAndRecoversInbox(t *testing.T) {
+func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	cfg := config.HostConfig{DatabasePath: filepath.Join(t.TempDir(), "catalogue.db")}
 	ctx := t.Context()
@@ -143,58 +143,67 @@ func TestDaemonAdmitsAndRecoversInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	add := func(text string) int64 {
-		t.Helper()
-		id, err := store.AddManualSignal(ctx, text, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return id
-	}
-	reservation := func(id int64) state.InboxItem {
-		t.Helper()
-		timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		for {
-			item, err := store.InboxItem(timeout, id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if item.Status == "reserved" && item.HoldsSlot {
-				return item
-			}
-			select {
-			case <-timeout.Done():
-				t.Fatalf("daemon did not reserve signal: %+v", item)
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
-	}
 
-	// Enable with an existing backlog, then insert while the daemon is idle.
-	socket, stop := serveTestDaemon(t, cfg)
-	firstID := add("The build took 40 minutes.")
-	if err := store.ConfigureInbox(ctx, true, 2); err != nil {
-		t.Fatal(err)
-	}
-	first := reservation(firstID)
-	second := reservation(add("Investigate the build."))
-	for _, item := range []state.InboxItem{first, second} {
-		if err := store.BeginInboxTriage(ctx, item.AttemptID); err != nil {
-			t.Fatal(err)
-		}
-	}
-	brief := state.WorkerBrief{AttemptID: first.AttemptID, Text: "Investigate the build time."}
-	saved, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, &brief)
+	chiefID, err := store.AddManualSignal(ctx, "The build took 40 minutes.", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ConfigureInbox(ctx, false, 0); err != nil {
+	workerID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+		Target: state.InboxTargetWorker,
+		Source: state.InboxSourceManual,
+		Text:   "Investigate the build time.",
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	thirdID := add("A second build was also slow.")
+	queuedID, err := store.AddManualSignal(ctx, "A second build was also slow.", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetInboxEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief); err != nil || !ok {
+		t.Fatalf("claim chief: %v, %v", ok, err)
+	}
+	if _, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker); err != nil || !ok {
+		t.Fatalf("claim worker: %v, %v", ok, err)
+	}
 
-	// A killed daemon leaves its socket on disk without a listener.
+	socket, stop := serveTestDaemon(t, cfg)
+
+	// Daemon startup marks previously running items interrupted and leaves queued items intact.
+	for id, want := range map[int64]string{
+		chiefID:  state.InboxStatusInterrupted,
+		workerID: state.InboxStatusInterrupted,
+		queuedID: state.InboxStatusQueued,
+	} {
+		item, err := store.InboxItem(ctx, id)
+		if err != nil || item.Status != want {
+			t.Fatalf("after startup want %s: %+v, %v", want, item, err)
+		}
+	}
+
+	// Claim a fresh item while the daemon owns the catalogue. A second daemon in
+	// another runtime directory must fail to lock and leave the active item untouched.
+	claimed, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
+	if err != nil || !ok || claimed.ID != queuedID {
+		t.Fatalf("claim queued chief item: %+v, %v, %v", claimed, ok, err)
+	}
+
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := Serve(short, cfg); err == nil || !strings.Contains(err.Error(), cfg.DatabasePath) {
+		t.Fatalf("a second daemon must not reconcile this catalogue: %v", err)
+	}
+	item, err := store.InboxItem(ctx, queuedID)
+	if err != nil || item.Status != state.InboxStatusRunning {
+		t.Fatalf("second daemon changed an active item: %+v, %v", item, err)
+	}
+
+	// A killed daemon leaves its socket on disk without a listener; restarting
+	// cleans up the stale socket and recovers running items.
 	stop()
 	old, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
 	if err != nil {
@@ -204,145 +213,16 @@ func TestDaemonAdmitsAndRecoversInbox(t *testing.T) {
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Dir(filepath.Dir(socket)))
 	serveTestDaemon(t, cfg)
 
-	for id, want := range map[int64]string{first.ID: "uncertain", second.ID: "interrupted", thirdID: "queued"} {
-		item, err := store.InboxItem(ctx, id)
-		if err != nil || item.Status != want || item.HoldsSlot != (id == first.ID) {
-			t.Fatalf("after restart want %s: %+v, %v", want, item, err)
-		}
+	recovered, err := store.InboxItem(ctx, queuedID)
+	if err != nil || recovered.Status != state.InboxStatusInterrupted {
+		t.Fatalf("after restart want interrupted: %+v, %v", recovered, err)
 	}
-	if id, err := store.WorkerSession(ctx, brief); err != nil || id != saved.ID {
-		t.Fatalf("lost worker identity after restart: %d, %v", id, err)
-	}
-	if err := store.RetryInbox(ctx, first.ID); err == nil {
-		t.Fatal("ambiguous dispatch unexpectedly retryable")
-	}
-	if err := store.ConfigureInbox(ctx, true, 0); err != nil {
-		t.Fatal(err)
-	}
-	third := reservation(thirdID)
-	if err := store.BeginInboxTriage(ctx, third.AttemptID); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.RetryInbox(ctx, second.ID); err != nil {
-		t.Fatal(err)
-	}
-	waiting, err := store.InboxItem(ctx, second.ID)
-	if err != nil || !waiting.WaitingForCapacity {
-		t.Fatalf("uncertain dispatch must still count toward capacity: %+v, %v", waiting, err)
-	}
-
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	short, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	if err := Serve(short, cfg); err == nil || !strings.Contains(err.Error(), cfg.DatabasePath) {
-		t.Fatalf("a second daemon must not reconcile this catalogue: %v", err)
-	}
-	item, err := store.InboxItem(ctx, third.ID)
-	if err != nil || item.Status != "triaging" {
-		t.Fatalf("second daemon changed an active claim: %+v, %v", item, err)
-	}
-
-	if err := store.FinishInboxDispatch(ctx, first.AttemptID, false, "worker exited with an error"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.RetryInbox(ctx, first.ID); err == nil {
-		t.Fatal("a failed worker may have acted; it must not be replayed")
-	}
-	retry := reservation(second.ID)
-	if retry.AttemptID == second.AttemptID || retry.Source != second.Source || retry.Text != second.Text {
-		t.Fatalf("expected a new attempt on the original signal: %+v", retry)
-	}
-}
-
-func TestDispatchRecoversWorkerAfterDisconnect(t *testing.T) {
-	ctx := t.Context()
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Setenv("DOCKER_CONTEXT", "")
-	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
-	configPath := filepath.Join(t.TempDir(), "config.json")
-	if err := config.InitEmptyConfig(configPath); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := session.OpenStore(ctx, cfg.DatabasePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	id, err := store.AddManualSignal(ctx, "The build took 40 minutes.", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ConfigureInbox(ctx, true, 1); err != nil {
-		t.Fatal(err)
-	}
-	claim, ok, err := store.ClaimInbox(ctx)
-	if err != nil || !ok {
-		t.Fatalf("claim: %v, %v", ok, err)
-	}
-	socket, stop := serveTestDaemon(t, cfg)
-	submit := func(brief string) net.Conn {
-		t.Helper()
-		conn, err := net.Dial("unix", socket)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		req := request{Worker: &state.WorkerBrief{AttemptID: claim.AttemptID, Text: brief}, ConfigPath: configPath, Detach: true}
-		if err := json.NewEncoder(conn).Encode(req); err != nil {
-			t.Fatal(err)
-		}
-		return conn
-	}
-	const brief = "Find the slow build step."
-	_ = submit(brief).Close() // Lose the reply; daemon owns the launch.
-	timeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	var item state.InboxItem
-	for {
-		item, err = store.InboxItem(timeout, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if item.Status == "workerFailed" {
-			break
-		}
-		select {
-		case <-timeout.Done():
-			t.Fatalf("lost launch failure: %+v", item)
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
-	if item.SessionID == 0 || item.Brief != brief || item.Detail == "" || item.DeliveredAt != 0 || item.LaunchedAt != 0 || item.HoldsSlot {
-		t.Fatalf("launch failure lost acceptance or reported delivery: %+v", item)
-	}
-	stop()
-	serveTestDaemon(t, cfg)
-	for _, text := range []string{brief, "Replace the brief"} {
-		conn := submit(text)
-		var reply response
-		err := json.NewDecoder(conn).Decode(&reply)
-		_ = conn.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if text == brief && (reply.SessionID != item.SessionID || reply.Error != "") || text != brief && reply.Error == "" {
-			t.Fatalf("unexpected retry response: %+v", reply)
-		}
-	}
-	sessions, err := store.Sessions(ctx, "")
-	if err != nil || len(sessions) != 1 || sessions[0].ID != item.SessionID {
-		t.Fatalf("retry replaced the worker: %+v, %v", sessions, err)
-	}
-	dirs, err := os.ReadDir(cfg.WorkspaceRoot)
-	if err != nil || len(dirs) != 1 || dirs[0].Name() != filepath.Base(sessions[0].Workspace) {
-		t.Fatalf("retry replaced the workspace: %v, %v", dirs, err)
+	retried, err := store.RetryInbox(ctx, chiefID)
+	if err != nil || retried.ParentID != chiefID || retried.Source != state.InboxSourceRetry || retried.Status != state.InboxStatusQueued {
+		t.Fatalf("retry after recovery: %+v, %v", retried, err)
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -38,11 +37,8 @@ const (
 )
 
 // CreateSession records a workspace, session, and initial execution atomically.
-// The caller supplies canonical paths and resource identities.
-func (s *Store) CreateSession(ctx context.Context, workspace Workspace, session Session, worker *WorkerBrief) (Session, error) {
-	if worker != nil && strings.TrimSpace(worker.Text) == "" {
-		return Session{}, fmt.Errorf("worker brief is empty")
-	}
+// When inboxItemID is nonzero, it also links the execution to that running inbox item.
+func (s *Store) CreateSession(ctx context.Context, workspace Workspace, session Session, inboxItemID int64) (Session, error) {
 	settings, err := json.Marshal(session.Settings)
 	if err != nil {
 		return Session{}, fmt.Errorf("encode settings: %w", err)
@@ -82,13 +78,13 @@ func (s *Store) CreateSession(ctx context.Context, workspace Workspace, session 
 	if err != nil {
 		return Session{}, err
 	}
-	if worker != nil {
+	if inboxItemID != 0 {
 		result, err := tx.ExecContext(ctx, `
-			UPDATE inbox_attempts SET phase = 'dispatching', worker_execution = ?, brief = ?
-			WHERE id = ? AND phase IN ('reserved', 'triaging') AND worker_execution IS NULL
-		`, session.ExecutionID, worker.Text, worker.AttemptID)
+			UPDATE inbox_items SET execution_id = ?
+			WHERE id = ? AND status = 'running' AND execution_id IS NULL
+		`, session.ExecutionID, inboxItemID)
 		if err := recordUpdate(result, err); err != nil {
-			return Session{}, fmt.Errorf("attempt %d cannot dispatch: %w", worker.AttemptID, err)
+			return Session{}, fmt.Errorf("link execution for inbox item %d: %w", inboxItemID, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -133,19 +129,19 @@ func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionS
 	if err := recordUpdate(result, err); err != nil {
 		return err
 	}
-	// Process exit isn't a handoff or proof of delivery. A resume has a
-	// different execution ID and cannot rewrite the original attempt.
-	phase := "workerFailed"
+	// Only worker items follow execution exit directly; chief items transition
+	// through their MCP decision or the chief scheduler's post-turn check.
+	inboxStatus := InboxStatusFailed
 	switch status {
 	case Succeeded:
-		phase = "stopped"
+		inboxStatus = InboxStatusCompleted
 	case Interrupted:
-		phase = "workerInterrupted"
-	case StopUnconfirmed:
-		phase = "uncertain"
+		inboxStatus = InboxStatusInterrupted
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE inbox_attempts SET phase = ?, detail = ?
-		WHERE worker_execution = ? AND phase = 'dispatching'`, phase, message, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE inbox_items SET status = ?, detail = ?
+		WHERE execution_id = ? AND target = ? AND status = 'running'
+	`, inboxStatus, message, id, InboxTargetWorker); err != nil {
 		return err
 	}
 	return tx.Commit()

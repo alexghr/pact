@@ -29,15 +29,15 @@ import (
 type Capabilities = state.Capabilities
 
 type Options struct {
-	Worker       *state.WorkerBrief `json:"-"`
-	Workspace    string             `json:"workspace,omitempty"`
-	Title        string             `json:"title"`
-	Backend      string             `json:"backend,omitempty"`
-	Model        string             `json:"model"`
-	Effort       string             `json:"effort,omitempty"`
-	Prompt       string             `json:"prompt,omitempty"`
-	ConfigPath   string             `json:"configPath,omitempty"`
-	Capabilities Capabilities       `json:"capabilities"`
+	InboxItemID  int64        `json:"-"`
+	Workspace    string       `json:"workspace,omitempty"`
+	Title        string       `json:"title"`
+	Backend      string       `json:"backend,omitempty"`
+	Model        string       `json:"model"`
+	Effort       string       `json:"effort,omitempty"`
+	Prompt       string       `json:"prompt,omitempty"`
+	ConfigPath   string       `json:"configPath,omitempty"`
+	Capabilities Capabilities `json:"capabilities"`
 }
 
 type Terminal struct {
@@ -77,9 +77,6 @@ func New(ctx context.Context, store *state.Store, workspaceRoot string, options 
 		return nil, err
 	}
 	s.prompt = options.Prompt
-	if options.Worker != nil {
-		s.prompt = options.Worker.Text
-	}
 	return s, nil
 }
 

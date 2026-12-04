@@ -25,8 +25,8 @@ func (s *Store) BindBackendRef(ctx context.Context, executionID int64, ref strin
 		return err
 	}
 	if delivered && ref == saved {
-		if _, err := tx.ExecContext(ctx, `UPDATE inbox_attempts SET delivered_at = ?
-			WHERE worker_execution = ? AND delivered_at IS NULL`, time.Now().UnixMilli(), executionID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE inbox_items SET delivered_at = ?
+			WHERE execution_id = ? AND delivered_at IS NULL`, time.Now().UnixMilli(), executionID); err != nil {
 			return err
 		}
 	}

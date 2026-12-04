@@ -9,43 +9,44 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"text/tabwriter"
 	"time"
 
-	"github.com/alexghr/pact/internal/daemon"
 	"github.com/alexghr/pact/internal/session"
+	"github.com/alexghr/pact/internal/state"
 )
 
 const (
-	addInboxUsage      = "inbox add [--config PATH] [--request-key KEY] TEXT"
-	listInboxUsage     = "inbox list [--config PATH] [--json]"
-	showInboxUsage     = "inbox show [--config PATH] [--json] ID"
-	inboxCapacityUsage = "inbox status [--config PATH] [--json]"
-	enableInboxUsage   = "inbox enable [--config PATH] [--limit N]"
-	pauseInboxUsage    = "inbox pause [--config PATH]"
-	dispatchInboxUsage = "inbox dispatch [--config PATH] ATTEMPT_ID BRIEF"
-	retryInboxUsage    = "inbox retry [--config PATH] ID"
+	addInboxUsage    = "inbox add [--config PATH] [--target chief|worker|human] [--harness agy|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
+	listInboxUsage   = "inbox list [--config PATH] [--target chief|worker|human] [--json]"
+	showInboxUsage   = "inbox show [--config PATH] [--json] ID"
+	statusInboxUsage = "inbox status [--config PATH] [--json]"
+	enableInboxUsage = "inbox enable [--config PATH]"
+	pauseInboxUsage  = "inbox pause [--config PATH]"
+	retryInboxUsage  = "inbox retry [--config PATH] ID"
 )
 
 func manageInbox(ctx context.Context, args []string) (runErr error) {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		printUsage(os.Stderr, addInboxUsage, listInboxUsage, showInboxUsage,
-			inboxCapacityUsage, enableInboxUsage, pauseInboxUsage, retryInboxUsage, dispatchInboxUsage)
+			statusInboxUsage, enableInboxUsage, pauseInboxUsage, retryInboxUsage)
 		return flag.ErrHelp
 	}
 
 	command := args[0]
 	flags := flag.NewFlagSet("pact inbox "+command, flag.ContinueOnError)
-	var configPath, requestKey, usage string
+	var configPath, requestKey, target, harness, model, effort, usage string
 	var asJSON bool
-	var limit int
 	addConfigPathFlag(flags, &configPath)
 	switch command {
 	case "add":
 		usage = addInboxUsage
-		flags.Func("request-key", "Retry a submission without adding another signal", func(key string) error {
+		flags.StringVar(&target, "target", state.InboxTargetChief, "Target queue (chief, worker, or human)")
+		flags.StringVar(&harness, "harness", "", "Override target harness (agy or pi)")
+		flags.StringVar(&model, "model", "", "Override target model")
+		flags.StringVar(&effort, "effort", "", "Override target reasoning effort")
+		flags.Func("request-key", "Retry a submission without adding another item", func(key string) error {
 			if key == "" {
 				return errors.New("request key must not be empty")
 			}
@@ -54,27 +55,18 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		})
 	case "list":
 		usage = listInboxUsage
+		flags.StringVar(&target, "target", "", "Filter items by target (chief, worker, or human)")
 		flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
 	case "show":
 		usage = showInboxUsage
 		flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
 	case "status":
-		usage = inboxCapacityUsage
+		usage = statusInboxUsage
 		flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
 	case "enable":
 		usage = enableInboxUsage
-		flags.Func("limit", "Positive limit on concurrent automated attempts (default: keep the current limit)", func(value string) error {
-			n, err := strconv.Atoi(value)
-			if err != nil || n <= 0 {
-				return errors.New("limit must be a positive integer")
-			}
-			limit = n
-			return nil
-		})
 	case "pause":
 		usage = pauseInboxUsage
-	case "dispatch":
-		usage = dispatchInboxUsage
 	case "retry":
 		usage = retryInboxUsage
 	default:
@@ -92,26 +84,32 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	switch command {
 	case "add":
 		if flags.NArg() != 1 {
-			return errors.New("one signal text argument is required")
+			return errors.New("one inbox item text argument is required")
 		}
-	case "list", "status", "enable", "pause":
+		if harness != "" {
+			if err := session.ValidateBackend(harness); err != nil {
+				return err
+			}
+		}
+	case "list":
 		if flags.NArg() != 0 {
 			return fmt.Errorf("unexpected argument: %q", flags.Arg(0))
 		}
-	case "dispatch":
-		attempt, err := strconv.ParseInt(flags.Arg(0), 10, 64)
-		if flags.NArg() != 2 || err != nil || attempt <= 0 {
-			return errors.New("a positive attempt ID and worker brief are required")
+		if target != "" {
+			switch target {
+			case state.InboxTargetChief, state.InboxTargetWorker, state.InboxTargetHuman:
+			default:
+				return fmt.Errorf("invalid target %q (expected chief, worker, or human)", target)
+			}
 		}
-		path, err := filepath.Abs(configPath)
-		if err != nil {
-			return err
+	case "status", "enable", "pause":
+		if flags.NArg() != 0 {
+			return fmt.Errorf("unexpected argument: %q", flags.Arg(0))
 		}
-		return daemon.Dispatch(ctx, attempt, flags.Arg(1), path)
 	case "show", "retry":
 		parsed, err := strconv.ParseInt(flags.Arg(0), 10, 64)
 		if flags.NArg() != 1 || err != nil || parsed <= 0 {
-			return errors.New("one positive signal ID is required")
+			return errors.New("one positive inbox item ID is required")
 		}
 		id = parsed
 	}
@@ -128,7 +126,15 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 
 	switch command {
 	case "add":
-		id, err := store.AddManualSignal(ctx, flags.Arg(0), requestKey)
+		id, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+			Target:     target,
+			Source:     state.InboxSourceManual,
+			Text:       flags.Arg(0),
+			RequestKey: requestKey,
+			Harness:    harness,
+			Model:      model,
+			Effort:     effort,
+		})
 		if err != nil {
 			return err
 		}
@@ -139,29 +145,36 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if err != nil {
 			return err
 		}
+		if target != "" {
+			filtered := make([]state.InboxItem, 0, len(items))
+			for _, item := range items {
+				if item.Target == target {
+					filtered = append(filtered, item)
+				}
+			}
+			items = filtered
+		}
 		if asJSON {
 			return json.NewEncoder(os.Stdout).Encode(items)
 		}
 		writer := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(writer, "SIGNAL\tSOURCE\tSTATUS\tATTEMPT\tSLOT\tTEXT")
+		fmt.Fprintln(writer, "ID\tPARENT\tTARGET\tSOURCE\tSTATUS\tSESSION\tTEXT")
 		for _, item := range items {
-			status, attempt, slot := item.Status, "-", "-"
-			if item.WaitingForCapacity {
-				status = "queued (capacity)"
+			parent, sess := "-", "-"
+			if item.ParentID != 0 {
+				parent = strconv.FormatInt(item.ParentID, 10)
 			}
-			if item.AttemptID != 0 {
-				attempt = strconv.FormatInt(item.AttemptID, 10)
+			if item.SessionID != 0 {
+				sess = strconv.FormatInt(item.SessionID, 10)
 			}
-			if item.HoldsSlot {
-				slot = "held"
-			}
-			fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%s\t%q\n", item.ID, item.Source, status, attempt, slot, item.Text)
+			fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%s\t%s\t%q\n",
+				item.ID, parent, item.Target, item.Source, item.Status, sess, item.Text)
 		}
 		return writer.Flush()
 	case "show":
 		item, err := store.InboxItem(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("unknown signal %d", id)
+			return fmt.Errorf("unknown inbox item %d", id)
 		}
 		if err != nil {
 			return err
@@ -169,44 +182,56 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if asJSON {
 			return json.NewEncoder(os.Stdout).Encode(item)
 		}
-		status := item.Status
-		if item.WaitingForCapacity {
-			status = "queued (waiting for capacity)"
-		}
 		writer := bufio.NewWriter(os.Stdout)
-		fmt.Fprintf(writer, "Signal: %d\nSource: %s\nReceived: %s\nStatus: %s\nText: %q\n",
-			item.ID, item.Source, time.UnixMilli(item.CreatedAt).UTC().Format(time.RFC3339), status, item.Text)
-		if item.AttemptID != 0 {
-			fmt.Fprintf(writer, "Last attempt: %d\nHolds slot: %t\n", item.AttemptID, item.HoldsSlot)
+		fmt.Fprintf(writer, "Item: %d\n", item.ID)
+		if item.ParentID != 0 {
+			fmt.Fprintf(writer, "Parent: %d\n", item.ParentID)
 		}
+		fmt.Fprintf(writer, "Target: %s\nSource: %s\nCreated: %s\nStatus: %s\n",
+			item.Target, item.Source, time.UnixMilli(item.CreatedAt).UTC().Format(time.RFC3339), item.Status)
+		if item.Harness != "" {
+			fmt.Fprintf(writer, "Harness: %s\n", item.Harness)
+		}
+		if item.Model != "" {
+			fmt.Fprintf(writer, "Model: %s\n", item.Model)
+		}
+		if item.Effort != "" {
+			fmt.Fprintf(writer, "Effort: %s\n", item.Effort)
+		}
+		fmt.Fprintf(writer, "Text: %q\n", item.Text)
 		if item.SessionID != 0 {
-			fmt.Fprintf(writer, "Worker session: %d\nBrief: %q\nLaunch confirmed: %t\nDelivery confirmed: %t\n",
-				item.SessionID, item.Brief, item.LaunchedAt != 0, item.DeliveredAt != 0)
+			fmt.Fprintf(writer, "Session: %d\nLaunch confirmed: %t\nDelivery confirmed: %t\n",
+				item.SessionID, item.LaunchedAt != 0, item.DeliveredAt != 0)
 		}
 		if item.Detail != "" {
 			fmt.Fprintf(writer, "Detail: %q\n", item.Detail)
 		}
 		return writer.Flush()
 	case "status":
-		capacity, err := store.InboxCapacity(ctx)
+		status, err := store.InboxStatus(ctx)
 		if err != nil {
 			return err
 		}
 		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(capacity)
+			return json.NewEncoder(os.Stdout).Encode(status)
 		}
-		status := "paused"
-		if capacity.Enabled {
-			status = "enabled"
+		stateLabel := "paused"
+		if status.Enabled {
+			stateLabel = "enabled"
 		}
-		_, err = fmt.Fprintf(os.Stdout, "Admission: %s\nSlots held: %d/%d\n", status, capacity.Active, capacity.Limit)
+		_, err = fmt.Fprintf(os.Stdout, "Scheduler: %s\nRunning: %d\nQueued: %d\n", stateLabel, status.Running, status.Queued)
 		return err
 	case "enable":
-		return store.ConfigureInbox(ctx, true, limit)
+		return store.SetInboxEnabled(ctx, true)
 	case "pause":
-		return store.ConfigureInbox(ctx, false, 0)
+		return store.SetInboxEnabled(ctx, false)
 	case "retry":
-		return store.RetryInbox(ctx, id)
+		retried, err := store.RetryInbox(ctx, id)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(os.Stdout, retried.ID)
+		return err
 	}
 	panic("unreachable inbox command")
 }

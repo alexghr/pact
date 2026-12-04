@@ -20,7 +20,6 @@ import (
 )
 
 type request struct {
-	Worker     *state.WorkerBrief  `json:"worker,omitempty"`
 	Options    *session.Options    `json:"options,omitempty"`
 	Setup      string              `json:"setup,omitempty"`
 	SessionID  int64               `json:"sessionId,omitempty"`
@@ -66,13 +65,12 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 	}
 	defer lock.Close()
 	if err := store.RecoverInbox(ctx); err != nil {
-		return fmt.Errorf("reconcile inbox attempts: %w", err)
+		return fmt.Errorf("reconcile inbox items: %w", err)
 	}
 
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer cancel()
-	workers.Go(func() { admitInbox(ctx, store) })
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	var mu sync.Mutex
@@ -103,16 +101,12 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 				_ = encoder.Encode(response{Error: "cannot start and resume a session together"})
 				return
 			}
-			if req.Worker != nil && (req.Options != nil || req.ResumeID != nil || req.SessionID != 0 || !req.Detach) {
-				_ = encoder.Encode(response{Error: "worker dispatch must be a detached new session"})
-				return
-			}
 			configPath := req.ConfigPath
 			if req.Options != nil {
 				configPath = req.Options.ConfigPath
 			}
 			var requested config.HostConfig
-			if req.Options != nil || req.ResumeID != nil || req.Worker != nil {
+			if req.Options != nil || req.ResumeID != nil {
 				var err error
 				requested, err = validateSessionConfig(cfg, configPath)
 				if err != nil {
@@ -125,11 +119,6 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 			id, current, err := provision(ctx, store, cfg.WorkspaceRoot, requested.DefaultHarness, sessions, &workers, req)
 			mu.Unlock()
 			req.SessionID = id
-			if err == nil && req.Worker != nil {
-				// Acceptance (including a duplicate request), not a delivery receipt.
-				_ = encoder.Encode(response{SessionID: id})
-				return
-			}
 			if err == nil && current == nil {
 				saved, lookupErr := store.Session(ctx, req.SessionID)
 				switch {
@@ -168,13 +157,6 @@ func provision(ctx context.Context, store *state.Store, root, defaultBackend str
 	var run *session.Session
 	var err error
 	switch {
-	case req.Worker != nil:
-		id, lookupErr := store.WorkerSession(ctx, *req.Worker)
-		if !errors.Is(lookupErr, sql.ErrNoRows) {
-			return id, nil, lookupErr
-		}
-		run, err = session.New(ctx, store, root, session.Options{Worker: req.Worker, Backend: defaultBackend, ConfigPath: req.ConfigPath,
-			Title: fmt.Sprintf("Inbox attempt %d", req.Worker.AttemptID)})
 	case req.Options != nil:
 		options := *req.Options
 		if options.Backend == "" {
@@ -201,7 +183,7 @@ func provision(ctx context.Context, store *state.Store, root, defaultBackend str
 }
 
 func serveSetup(ctx context.Context, cfg config.HostConfig, workers *sync.WaitGroup, decoder *json.Decoder, encoder *json.Encoder, req request) {
-	if req.Options != nil || req.ResumeID != nil || req.Worker != nil || req.SessionID != 0 || req.Detach {
+	if req.Options != nil || req.ResumeID != nil || req.SessionID != 0 || req.Detach {
 		_ = encoder.Encode(response{Error: "setup must be an interactive standalone request"})
 		return
 	}

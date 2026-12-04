@@ -15,15 +15,10 @@ import (
 
 	"github.com/alexghr/pact/internal/docker"
 	"github.com/alexghr/pact/internal/session"
-	"github.com/alexghr/pact/internal/state"
 )
 
 func Start(ctx context.Context, options session.Options, detach bool) error {
 	return connect(ctx, request{Options: &options, Detach: detach})
-}
-
-func Dispatch(ctx context.Context, attemptID int64, brief, configPath string) error {
-	return connect(ctx, request{Worker: &state.WorkerBrief{AttemptID: attemptID, Text: brief}, ConfigPath: configPath, Detach: true})
 }
 
 func Attach(ctx context.Context, id int64) error {

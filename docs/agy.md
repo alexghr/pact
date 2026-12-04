@@ -168,7 +168,7 @@ Key supervisor invariants:
   Later `/new` or `/resume` navigation does not rebind the Pact session.
 - **Prompt delivery confirmation**: When launched with an initial prompt, the
   first `PreInvocation` for the bound conversation ID posts
-  `{backendRef, initialPrompt: true}` once, marking `inbox_attempts.delivered_at`.
+  `{backendRef, initialPrompt: true}` once, marking `inbox_items.delivered_at`.
 - **Semantic activity and idle shutdown**:
   - Starts in `"unknown"` and heartbeats `/harness/activity` every second with
     serialized monotonic `sequence` numbers.
