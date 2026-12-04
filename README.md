@@ -25,24 +25,25 @@ same session to inspect startup errors or continue the conversation. The initial
 task is not replayed on resume or native navigation. Prompt text is task input,
 not a shell command. Ctrl-C reaches the harness. Ctrl-] only disconnects the terminal.
 
-Detached Pi sessions shut down gracefully after 30 continuous minutes of genuine
-idleness. Attached sessions, active work, and live approvals/dialogs are exempt;
-terminal silence alone is not idle. Workspace files and the saved conversation
-remain. Reopen a stopped session with `pact resume 42`; `pact attach 42` is live-only
-and gives the resume command if it has stopped. Opening never replays a prompt.
-`pact sessions show 42` exposes the stop reason and time.
+Detached sessions (both Pi and Antigravity) shut down gracefully after 30
+continuous minutes of genuine idleness. Attached sessions, active work, and live
+approvals/dialogs are exempt; terminal silence alone is not idle. Workspace files
+and the saved conversation remain. Reopen a stopped session with `pact resume 42`;
+`pact attach 42` is live-only and gives the resume command if it has stopped.
+Opening never replays a prompt. `pact sessions show 42` exposes the stop reason
+and time.
 
-For Antigravity, Pact uses the **daemon host’s file-based agy login**. If you
-already use file storage, just run `pact start --harness agy`. If your login
-is only in the OS keyring, run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` and
-sign in once **on the host**. Use that mode when renewing the host login, too.
-Pact reads `~/.gemini/antigravity-cli/antigravity-oauth-token` on each start
-or cold resume. It passes the access token with its original expiry, never the
-refresh token or keyring. If the token expires, renew on the host, exit the old
-execution, and run `pact resume ID` for a fresh snapshot.
-
-Each agy session has its own conversation state. It does not use Pi’s
-extensions, automatic MCP registration, or detached idle shutdown.
+For Antigravity, with `./pact daemon` running, run `./pact setup agy` once to
+sign in and complete onboarding inside an isolated daemon-managed container,
+storing host-only credentials and onboarding state under
+`<harnessStateRoot>/agy` (default `~/.local/state/pact/harness/agy`, separate
+from personal `~/.gemini/` and OS keyrings). On each start or cold resume, Pact
+automatically refreshes expiring tokens on the host and mounts only a
+short-lived access token, completed onboarding marker, and mirrored
+`settings.json` read-only into the worker container; refresh tokens never enter
+worker containers. Antigravity sessions receive configured MCP servers, bundled
+skills, container instructions, and detached idle shutdown. See
+[Antigravity integration](docs/agy.md).
 
 For Pi, configure providers on the host in `~/.pi/agent/auth.json` and
 `~/.pi/agent/models.json`. Pact snapshots these files for every new execution;
@@ -71,7 +72,7 @@ terminal output on attachment. Screen restoration, especially after a resize,
 is experimental. One terminal can attach to each session. Build and startup
 diagnostics appear in the daemon terminal. Stopping the daemon stops its agent
 containers; workspace files and saved conversations remain. A daemon restart
-does not recover live sessions. All session execution runs through the daemon.
+does not recover live sessions. All session and setup execution runs through the daemon.
 
 ## Inbox
 
@@ -135,18 +136,22 @@ Each new session prints its Pact ID. Find sessions from any directory with
 The catalogue defaults to `~/.local/state/pact/store.sqlite`; managed workspaces
 default to `~/.local/state/pact/workspaces/`. `XDG_STATE_HOME` overrides
 `~/.local/state`.
-Set `databasePath` and `workspaceRoot` in `~/.config/pact/config.json`
-(or the file selected by `pact --config PATH daemon`) to choose other locations:
+Set `databasePath`, `workspaceRoot`, `harnessStateRoot`, and optional
+`defaultHarness` (`"pi"` or `"agy"`) in `~/.config/pact/config.json`
+(or the file selected by `pact --config PATH daemon`) to choose other locations
+and defaults:
 
 ```json
 {
   "databasePath": "~/.local/state/pact/store.sqlite",
-  "workspaceRoot": "~/.local/state/pact/workspaces"
+  "workspaceRoot": "~/.local/state/pact/workspaces",
+  "harnessStateRoot": "~/.local/state/pact/harness",
+  "defaultHarness": "pi"
 }
 ```
 
 Relative paths resolve against the config directory. The managed workspace root
-must not contain the database or Pact config. For `-w PATH`, you choose everything
+must not contain the database, harness state root, or Pact config. For `-w PATH`, you choose everything
 exposed to the agent; Pact does not check for host config or credential files
 inside that directory.
 
@@ -191,7 +196,7 @@ The container includes [Graphene](https://github.com/alexghr/graphene) and its
 in `internal/images/context/agent/env/flake.lock`.
 
 Bundled skills are listed in `internal/images/context/agent/env/flake.nix` and exposed through
-`/etc/pi/skills`. To add or remove one, edit the `skills` list (and add any
+`/etc/pact/skills` (linked at `/etc/pi/skills` for Pi). To add or remove one, edit the `skills` list (and add any
 required tools to `pact-tools`), then rebuild the launcher with `./shell p-build`.
 Bundled Pi extension entrypoints are declared in the adjacent `extensions` list
 and loaded from immutable Nix store paths. Host extensions, settings, and packages

@@ -7,14 +7,15 @@ conversation format and interprets the opaque `BackendRef`.
 
 ## Lifecycle
 
-`cmd/pact` parses flags before setup and sends start, resume, or attach requests
-to the daemon. `pact daemon` opens the host catalogue and calls
-`session.New` or `session.Restore`. These record the execution before preparing
+`cmd/pact` parses flags before setup and sends start, resume, attach, or setup
+requests to the daemon. `pact daemon` opens the host catalogue and calls
+`session.New` or `session.Restore` (or `session.NewSetup` for ephemeral harness
+setup). These record session executions before preparing
 the shared Nix service and private storage. The daemon runs
 `StartTerminal`, followed by `Cleanup`. Constructors allocate or restore
 persistent resources. `StartTerminal` owns transient service startup and terminal
-execution. Config loading resolves `databasePath` and `workspaceRoot` and
-validates their layout.
+execution. Config loading resolves `databasePath`, `workspaceRoot`, and `harnessStateRoot`,
+validates their layout, and validates optional `defaultHarness`.
 `session.New` receives the configured root for managed allocation.
 `session.OpenStore` creates the catalogue parent directory;
 `state.Open` accepts an explicit database path and applies migrations.
@@ -25,10 +26,10 @@ execution input and is not persisted with launch settings. `Capabilities`
 currently contains `DIND` and `HostNetwork`. Restoring a session retains its saved
 settings; it uses current host credentials and service endpoints.
 
-The daemon selects `databasePath` and `workspaceRoot` at startup. Start and
-resume requests load their selected config and reject storage paths that differ
+The daemon selects `databasePath` and `workspaceRoot` at startup. Start, resume,
+and setup requests load their selected config and reject storage paths that differ
 from the daemon's. Another config with matching storage paths can supply Git,
-MCP, and approval settings for a new execution. Reattaching a live execution
+MCP, harness state, and approval settings for a new execution. Reattaching a live execution
 keeps the config it started with.
 
 A new session allocates a managed directory when no workspace is supplied,
@@ -61,8 +62,9 @@ session resources, recover live sessions, or replay prompts automatically.
 Start `pact daemon` before running sessions. `pact` or `pact start` provisions a
 managed session and attaches the terminal; `pact -d` or `pact start -d` (also
 `--detach`) only prints its ID. `pact attach ID` joins the same running native
-TUI. Ctrl-] detaches without cancelling the execution. All start and resume
-requests use this supervisor.
+TUI. Ctrl-] detaches without cancelling the execution. All start, resume, and
+setup requests use this supervisor; setup runs are ephemeral (no catalogue
+record, workspace, or state volume) and cancel on client disconnect.
 
 `internal/daemon` owns an in-memory registry, input pipes, a bounded raw output
 history, and one client connection per session. Session-owned input delivery
@@ -110,16 +112,15 @@ and unknown activity reset eligibility. A completed answer waiting for ordinary
 input is idle, whether or not the operator has read it. Terminal output and
 catalogue update times are not activity signals.
 
-Each Pi execution has its own private `/harness/activity` handler. Antigravity
-does not report semantic idle state and is not stopped for inactivity. Ordered native
-reports carry a work revision, so a missed busy report still resets the interval
+Each Pi and Antigravity execution has its own private `/harness/activity` handler.
+Ordered native reports carry a work revision, so a missed busy report still resets the interval
 on the next idle report. A reporting gap longer than five seconds also resets it.
 The next idle report after the deadline reserves shutdown under the same lock
-that admits terminal attachments. Pi rechecks its current state before accepting;
+that admits terminal attachments. The harness rechecks its current state before accepting;
 new work declines the offer and starts a fresh idle period. During the reservation,
 attach/resume reports stopping rather than admitting input or another execution.
 
-Only acknowledged native shutdown permits escalation: Pi gets 20 seconds to exit,
+Only acknowledged native shutdown permits escalation: the harness gets 20 seconds to exit,
 then the daemon cancels the run and performs its existing bounded resource cleanup.
 An unacknowledged offer is uncertain, not permission to kill potentially active
 work. It is logged and exposed in attachment errors; a later native report can
@@ -145,9 +146,13 @@ file. Empty conversations do not become resume targets. Later native `/new`,
 See [Pi integration](pi.md).
 
 For `--harness agy`, Antigravity uses the session's private `~/.gemini` volume.
-Its native `SessionStart` hook reports the conversation ID to the same binding
-endpoint. A cold resume passes the saved ID to `agy --conversation`, not
-`--continue`, which could open a different conversation after native navigation.
+`pact-agent agy` stages `hooks.json`, `mcp_config.json`, `GEMINI.md`, and bundled
+skills on every execution, and supervises `agy` over a local Unix socket.
+`pact-agent agy-hook` forwards `SessionStart` (write-once binding),
+`PreInvocation` (prompt delivery confirmation and `"working"`), `PreToolUse` /
+`PostToolUse` (`"working"`), and `Stop` (`"idle"` when `fullyIdle` is true).
+Cold resume validates `conversations/<backendRef>.db` and passes the saved ID to
+`agy --conversation`, never `--continue`. See [Antigravity integration](agy.md).
 
 `pact resume [ID]` resumes the stored reference. Omitting the ID selects the Pact
 session with the most recently started execution across all workspaces, ordered
@@ -169,16 +174,19 @@ been removed.
 
 - `internal/session`: lifecycle, workspace allocation, path and identity checks,
   explicit directory removal, persistent storage preparation, resource naming,
-  Nix and DinD startup, host service wiring, and outcome recording.
-- `internal/daemon`: execution ownership, start/resume/attach requests, terminal
-  input and output, and cleanup after execution or daemon cancellation.
+  agent container creation/execution/cleanup (for sessions, setup, and token
+  refresh), Nix and DinD startup, host service wiring, and outcome recording.
+- `internal/daemon`: execution ownership, start/resume/attach/setup requests,
+  terminal input and output, and cleanup after execution or daemon cancellation.
 - `internal/state`: SQLite connections, migrations, transactions, and record
   queries/updates for sessions, workspaces, storage, executions, and bindings.
   It does not inspect paths or manage directories.
 - `internal/harness`: Pact-owned launch intent, binding and activity/control payloads.
   Native protocol shapes stay inside the backend adapter.
-- `internal/agy`: Antigravity CLI invocation, translating model, effort, initial
-  prompt and saved conversation ID to native flags.
+- `internal/agy`: host setup validation and auth container configuration,
+  host-locked token refresh coordination and access-only login/settings
+  projection, per-execution MCP/skills/instructions/hooks staging, hook IPC
+  (`agy-hook`), and activity supervisor. It does not invoke Docker directly.
 - `internal/pi`: native state/configuration mounts, login projection, CLI
   invocation, MCP registration, and binding publication through a Pi extension.
   It does not import the catalogue.
@@ -195,12 +203,16 @@ root paths; it has no independent lifecycle. Old physical root paths retain the
 
 ## Authentication and boundaries
 
-For agy, the daemon projects the host's file-based personal or Google Cloud
-OAuth login at the native path inside the session volume. The read-only mount
-overrides any prior container login. Only the access token, expiry, token type
-and login routing fields are copied. Missing, unsupported or expired host
-logins fail startup; no refresh token or OS keyring is shared. Cleanup removes
-the private host snapshot. A cold resume takes a new snapshot.
+For agy, `pact setup agy` runs through `pact daemon` (using the shared Nix and
+agent container lifecycle without creating a catalogue session or workspace) to
+store host-only OAuth credentials and optional `settings.json` under
+`<harnessStateRoot>/agy/` (serialized by `auth.lock`). On each start or cold
+resume, the daemon refreshes expiring tokens on the host using an isolated
+`agy usage` container through `internal/session` with no workspace, Git, or MCP
+mounts, then projects only the access token, expiry, token type, and routing
+fields read-only into the session volume alongside mirrored settings. Refresh
+tokens and OS keyrings never enter worker containers. Cleanup removes the
+private host snapshots. See [Antigravity integration](agy.md).
 
 Host Pi authentication and model snapshots are mounted read-only over the
 private native state volume. API keys and OAuth access tokens are projected;
@@ -211,7 +223,7 @@ Git private keys and upstream MCP credentials remain on the host behind the
 bridge. The Nix daemon has no workspace, private agent state, or credential mounts.
 DinD shares only the workspace and its private socket volume.
 
-The configured managed root cannot contain the catalogue or Pact config.
+The configured managed root cannot contain the catalogue, harness state root, or Pact config.
 Explicit workspaces are chosen by the operator without host-path exclusion
 checks. Back up catalogue, workspace files, and private native volumes together. Missing established private
 state requires restoration; a missing shared package cache can be rebuilt.
