@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,10 +19,23 @@ import (
 const MCPServerName = "pact_chief"
 
 type DispatchRequest struct {
+	Staff   string `json:"staff,omitempty"`
 	Harness string `json:"harness,omitempty"`
 	Model   string `json:"model,omitempty"`
 	Effort  string `json:"effort,omitempty"`
 	Brief   string `json:"brief"`
+}
+
+type StaffMember struct {
+	Name            string
+	Description     string
+	Harness         string
+	Model           string
+	Effort          string
+	Busy            bool
+	ActiveSessionID int64
+	ActiveBrief     string
+	QueuedCount     int
 }
 
 type Signal struct {
@@ -44,6 +58,7 @@ type RecentItem struct {
 }
 
 type Actions struct {
+	Staff           []string
 	Dispatch        func(ctx context.Context, req DispatchRequest) (int64, error)
 	Dismiss         func(ctx context.Context, reason string) error
 	NeedsHumanInput func(ctx context.Context, reason string) (int64, error)
@@ -68,6 +83,10 @@ type Handler struct {
 }
 
 func NewHandler(actions Actions) *Handler {
+	if len(actions.Staff) > 0 {
+		actions.Staff = slices.Clone(actions.Staff)
+		slices.Sort(actions.Staff)
+	}
 	return &Handler{actions: actions}
 }
 
@@ -150,7 +169,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "ping":
 		writeResult(w, req.ID, map[string]any{})
 	case "tools/list":
-		writeResult(w, req.ID, map[string]any{"tools": toolDefinitions()})
+		writeResult(w, req.ID, map[string]any{"tools": toolDefinitions(h.actions.Staff)})
 	case "tools/call":
 		h.handleToolCall(w, r, req.ID, req.Params)
 	default:
@@ -175,15 +194,39 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 	var run func(context.Context) (string, error)
 	switch params.Name {
 	case "dispatch":
-		var input DispatchRequest
-		if err := json.Unmarshal(args, &input, json.RejectUnknownMembers(true)); err != nil {
+		var raw struct {
+			Staff   *string `json:"staff,omitempty"`
+			Harness string  `json:"harness,omitempty"`
+			Model   string  `json:"model,omitempty"`
+			Effort  string  `json:"effort,omitempty"`
+			Brief   string  `json:"brief"`
+		}
+		if err := json.Unmarshal(args, &raw, json.RejectUnknownMembers(true)); err != nil {
 			writeToolResult(w, id, fmt.Sprintf("invalid dispatch arguments: %v", err), true)
 			return
 		}
-		input.Harness = strings.TrimSpace(input.Harness)
-		input.Model = strings.TrimSpace(input.Model)
-		input.Effort = strings.TrimSpace(input.Effort)
-		input.Brief = strings.TrimSpace(input.Brief)
+		input := DispatchRequest{
+			Harness: strings.TrimSpace(raw.Harness),
+			Model:   strings.TrimSpace(raw.Model),
+			Effort:  strings.TrimSpace(raw.Effort),
+			Brief:   strings.TrimSpace(raw.Brief),
+		}
+		if len(h.actions.Staff) == 0 {
+			if raw.Staff != nil {
+				writeToolResult(w, id, "staff is not configured; omit the staff parameter", true)
+				return
+			}
+		} else {
+			if raw.Staff == nil || strings.TrimSpace(*raw.Staff) == "" {
+				writeToolResult(w, id, fmt.Sprintf("dispatch requires staff (available: %s)", strings.Join(h.actions.Staff, ", ")), true)
+				return
+			}
+			input.Staff = strings.TrimSpace(*raw.Staff)
+			if !slices.Contains(h.actions.Staff, input.Staff) {
+				writeToolResult(w, id, fmt.Sprintf("unknown staff %q (available: %s)", input.Staff, strings.Join(h.actions.Staff, ", ")), true)
+				return
+			}
+		}
 		if input.Brief == "" {
 			writeToolResult(w, id, "dispatch requires a nonempty brief", true)
 			return
@@ -196,6 +239,9 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 			itemID, err := h.actions.Dispatch(ctx, input)
 			if err != nil {
 				return "", err
+			}
+			if input.Staff != "" {
+				return fmt.Sprintf("Queued inbox item #%d for staff %q. You may now finish your turn.", itemID, input.Staff), nil
 			}
 			return fmt.Sprintf("Queued worker inbox item #%d. You may now finish your turn.", itemID), nil
 		}
@@ -298,7 +344,7 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 	writeToolResult(w, id, message, false)
 }
 
-func SystemPrompt(customPrompt, defaultHarness string) string {
+func SystemPrompt(customPrompt, defaultHarness string, hasStaff bool) string {
 	if defaultHarness == "" {
 		defaultHarness = "pi"
 	}
@@ -309,7 +355,11 @@ func SystemPrompt(customPrompt, defaultHarness string) string {
 	b.WriteString("`/home/pact/workspace` persists across triage runs. Check existing notes there when relevant to recall operator preferences, active projects, or routing patterns, and keep brief, organized notes when something is worth remembering.\n\n")
 	b.WriteString("## Decision contract\n\n")
 	b.WriteString("Do not implement the task yourself. Before finishing your turn, call **exactly one** tool from the `pact_chief` MCP server:\n")
-	fmt.Fprintf(&b, "- `dispatch`: Queue a brief for the `worker` target in a fresh managed workspace. Supply a clear, self-contained `brief` (the worker does not see your workspace notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`, default `%s`), `model`, and `effort`.\n", defaultHarness)
+	if hasStaff {
+		fmt.Fprintf(&b, "- `dispatch`: Queue a brief for one configured `staff` member from the roster in the triage prompt. Each staff member owns a persistent workspace and runs one execution at a time; if they are busy, Pact runs their queued items in order once their current execution stops. Supply `staff` and a clear, self-contained `brief` (workers have their own role prompt and persistent workspace, but do not see your Chief desk notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`), `model`, and `effort` (omitting `harness`/`model`/`effort` uses that staff member's defaults, then `%s`).\n", defaultHarness)
+	} else {
+		fmt.Fprintf(&b, "- `dispatch`: Queue a brief for the `worker` target in a fresh managed workspace. Supply a clear, self-contained `brief` (the worker does not see your workspace notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`, default `%s`), `model`, and `effort`.\n", defaultHarness)
+	}
 	b.WriteString("- `needs_human_input`: Queue a question or request for the `human` inbox when the item appears important but requires missing context or an operator decision before useful groundwork can begin.\n")
 	b.WriteString("- `dismiss`: Dismiss the item when no worker or human follow-up is needed (noise, FYI, or duplicate of active work).\n")
 
@@ -321,7 +371,7 @@ func SystemPrompt(customPrompt, defaultHarness string) string {
 	return b.String()
 }
 
-func UserPrompt(signal Signal, recent []RecentItem) string {
+func UserPrompt(signal Signal, staff []StaffMember, recent []RecentItem) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Triage inbox item #%d.\n", signal.ID)
 	if signal.ParentID != 0 {
@@ -337,6 +387,13 @@ func UserPrompt(signal Signal, recent []RecentItem) string {
 		b.WriteString("\n")
 	}
 	b.WriteString("SIGNAL>>>\n")
+
+	if len(staff) > 0 {
+		b.WriteString("\nStaff roster:\n")
+		for _, member := range staff {
+			writeStaffLine(&b, member)
+		}
+	}
 
 	if len(recent) > 0 {
 		b.WriteString("\nRecent inbox activity:\n")
@@ -357,6 +414,49 @@ func UserPrompt(signal Signal, recent []RecentItem) string {
 	return b.String()
 }
 
+func writeStaffLine(b *strings.Builder, member StaffMember) {
+	fmt.Fprintf(b, "- %s", member.Name)
+	if desc := strings.Join(strings.Fields(member.Description), " "); desc != "" {
+		fmt.Fprintf(b, ": %s", desc)
+	}
+	defaults := make([]string, 0, 3)
+	if member.Harness != "" {
+		defaults = append(defaults, "harness="+member.Harness)
+	}
+	if member.Model != "" {
+		defaults = append(defaults, "model="+member.Model)
+	}
+	if member.Effort != "" {
+		defaults = append(defaults, "effort="+member.Effort)
+	}
+	if len(defaults) > 0 {
+		fmt.Fprintf(b, " (defaults: %s)", strings.Join(defaults, ", "))
+	}
+
+	status := "idle"
+	var details []string
+	if member.Busy {
+		status = "busy"
+		brief := truncateSummary(member.ActiveBrief, 140)
+		switch {
+		case member.ActiveSessionID != 0 && brief != "":
+			details = append(details, fmt.Sprintf("session %d: %q", member.ActiveSessionID, brief))
+		case member.ActiveSessionID != 0:
+			details = append(details, fmt.Sprintf("session %d", member.ActiveSessionID))
+		case brief != "":
+			details = append(details, fmt.Sprintf("%q", brief))
+		}
+	}
+	if member.QueuedCount > 0 {
+		details = append(details, fmt.Sprintf("%d queued", member.QueuedCount))
+	}
+	if len(details) > 0 {
+		fmt.Fprintf(b, " — %s (%s)\n", status, strings.Join(details, ", "))
+	} else {
+		fmt.Fprintf(b, " — %s\n", status)
+	}
+}
+
 func truncateSummary(text string, limit int) string {
 	text = strings.Join(strings.Fields(text), " ")
 	runes := []rune(text)
@@ -366,34 +466,54 @@ func truncateSummary(text string, limit int) string {
 	return string(runes[:limit-1]) + "…"
 }
 
-func toolDefinitions() []map[string]any {
+func toolDefinitions(staff []string) []map[string]any {
+	dispatchDesc := "Queue a brief into the worker inbox for Pact's worker scheduler to run. Call at most one decision tool per triage."
+	required := []string{"brief"}
+	harnessDesc := "Worker harness to run. Omit to use Pact's defaultHarness."
+	modelDesc := "Model name for the selected harness. Omit to use the harness default."
+	effortDesc := "Reasoning effort for the selected harness (e.g. low, medium, high, xhigh, max). Omit to use the harness default."
+	if len(staff) > 0 {
+		dispatchDesc = "Queue a brief for a configured persistent staff profile. Runs immediately if idle, or in FIFO order once busy work finishes. Call at most one decision tool per triage."
+		required = []string{"staff", "brief"}
+		harnessDesc = "Optional harness override. Omit to use the staff member's default harness (or Pact's defaultHarness)."
+		modelDesc = "Optional model override. Omit to use the staff member's default model."
+		effortDesc = "Optional reasoning effort override (e.g. low, medium, high, xhigh, max). Omit to use the staff member's default effort."
+	}
+	properties := map[string]any{
+		"brief": map[string]any{
+			"type":        "string",
+			"description": "Self-contained actionable instructions for the worker session.",
+		},
+		"harness": map[string]any{
+			"type":        "string",
+			"enum":        []string{"pi", "agy"},
+			"description": harnessDesc,
+		},
+		"model": map[string]any{
+			"type":        "string",
+			"description": modelDesc,
+		},
+		"effort": map[string]any{
+			"type":        "string",
+			"description": effortDesc,
+		},
+	}
+	if len(staff) > 0 {
+		properties["staff"] = map[string]any{
+			"type":        "string",
+			"enum":        staff,
+			"description": "Configured staff profile name to assign this work to.",
+		}
+	}
 	return []map[string]any{
 		{
 			"name":        "dispatch",
-			"description": "Queue a brief into the worker inbox for Pact's worker scheduler to run. Call at most one decision tool per triage.",
+			"description": dispatchDesc,
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
-				"required":             []string{"brief"},
-				"properties": map[string]any{
-					"brief": map[string]any{
-						"type":        "string",
-						"description": "Self-contained actionable instructions for the worker session.",
-					},
-					"harness": map[string]any{
-						"type":        "string",
-						"enum":        []string{"pi", "agy"},
-						"description": "Worker harness to run. Omit to use Pact's defaultHarness.",
-					},
-					"model": map[string]any{
-						"type":        "string",
-						"description": "Model name for the selected harness. Omit to use the harness default.",
-					},
-					"effort": map[string]any{
-						"type":        "string",
-						"description": "Reasoning effort for the selected harness (e.g. low, medium, high, xhigh, max). Omit to use the harness default.",
-					},
-				},
+				"required":             required,
+				"properties":           properties,
 			},
 		},
 		{

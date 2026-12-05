@@ -201,14 +201,14 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 		Model:        chiefModel,
 		Effort:       chiefEffort,
 		ConfigPath:   cfg.Path,
-		SystemPrompt: chief.SystemPrompt(cfg.Chief.Prompt, defaultWorkerBackend),
+		SystemPrompt: chief.SystemPrompt(cfg.Chief.Prompt, defaultWorkerBackend, false),
 		Prompt: chief.UserPrompt(chief.Signal{
 			ID:        item.ID,
 			ParentID:  item.ParentID,
 			Source:    item.Source,
 			Text:      item.Text,
 			CreatedAt: item.CreatedAt,
-		}, recent),
+		}, nil, recent),
 		ExtraMCP: map[string]http.Handler{chief.MCPServerName: handler},
 	}
 	return handler, opts, nil

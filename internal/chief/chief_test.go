@@ -123,6 +123,14 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			},
 		})
 
+		// Anonymous mode rejects staff (nonempty or empty string) without committing.
+		for _, args := range []string{`{"staff":"bob","brief":"Fix CI"}`, `{"staff":"","brief":"Fix CI"}`} {
+			resp := decodeToolResponse(t, postMCP(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"dispatch","arguments":%s}}`, args)))
+			if !resp.Result.IsError || h.Decided() || calls != 0 {
+				t.Fatalf("anonymous staff arg %s = %+v decided=%v calls=%d", args, resp, h.Decided(), calls)
+			}
+		}
+
 		// Empty brief fails without committing.
 		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"brief":"  "}}}`))
 		if !resp.Result.IsError || h.Decided() || calls != 0 {
@@ -274,6 +282,101 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			t.Fatalf("dispatch=%+v decided=%v dismissCalls=%d", resp, h.Decided(), dismissCalls.Load())
 		}
 	})
+
+	t.Run("staff mode schema validation and dispatch", func(t *testing.T) {
+		var calls int
+		var got DispatchRequest
+		h := NewHandler(Actions{
+			Staff: []string{"lexy", "bob"},
+			Dispatch: func(_ context.Context, req DispatchRequest) (int64, error) {
+				calls++
+				got = req
+				return 42, nil
+			},
+		})
+
+		listW := postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		if listW.Code != http.StatusOK {
+			t.Fatalf("tools/list status = %d: %s", listW.Code, listW.Body.String())
+		}
+		var listed struct {
+			Result struct {
+				Tools []struct {
+					Name        string `json:"name"`
+					InputSchema struct {
+						Required   []string `json:"required"`
+						Properties map[string]struct {
+							Enum []string `json:"enum"`
+						} `json:"properties"`
+					} `json:"inputSchema"`
+				} `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(listW.Body.Bytes(), &listed); err != nil {
+			t.Fatal(err)
+		}
+		if len(listed.Result.Tools) == 0 || listed.Result.Tools[0].Name != "dispatch" {
+			t.Fatalf("unexpected tools/list: %+v", listed)
+		}
+		schema := listed.Result.Tools[0].InputSchema
+		if strings.Join(schema.Required, ",") != "staff,brief" || strings.Join(schema.Properties["staff"].Enum, ",") != "bob,lexy" {
+			t.Fatalf("dispatch schema = %+v", schema)
+		}
+
+		// Missing or unknown staff fails without committing so the model can retry.
+		for _, args := range []string{`{"brief":"Fix bug"}`, `{"staff":"  ","brief":"Fix bug"}`, `{"staff":"charlie","brief":"Fix bug"}`} {
+			resp := decodeToolResponse(t, postMCP(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":%s}}`, args)))
+			if !resp.Result.IsError || h.Decided() || calls != 0 {
+				t.Fatalf("invalid staff %s = %+v decided=%v calls=%d", args, resp, h.Decided(), calls)
+			}
+		}
+
+		// Valid staff dispatch commits and reports queued inbox item + staff name.
+		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch","arguments":{"staff":"bob","brief":"Fix Foo"}}}`))
+		if resp.Result.IsError || !h.Decided() || calls != 1 || got.Staff != "bob" || got.Brief != "Fix Foo" {
+			t.Fatalf("valid staff dispatch = %+v decided=%v calls=%d got=%+v", resp, h.Decided(), calls, got)
+		}
+		if len(resp.Result.Content) != 1 || !strings.Contains(resp.Result.Content[0].Text, `Queued inbox item #42 for staff "bob".`) {
+			t.Fatalf("unexpected staff dispatch reply: %+v", resp.Result.Content)
+		}
+	})
+
+	t.Run("staff roster prompt formatting", func(t *testing.T) {
+		prompt := UserPrompt(
+			Signal{ID: 9, Source: "manual", Text: "Add Foo tests"},
+			[]StaffMember{
+				{
+					Name:            "bob",
+					Description:     "Owns Foo\n  backend",
+					Harness:         "pi",
+					Model:           "gpt-5",
+					Effort:          "high",
+					Busy:            true,
+					ActiveSessionID: 12,
+					ActiveBrief:     "Fix Foo auth bug",
+					QueuedCount:     2,
+				},
+				{
+					Name:        "lexy",
+					Description: "Owns QA and tests",
+					Harness:     "agy",
+				},
+			},
+			[]RecentItem{
+				{ID: 8, Target: "bob", Status: "queued", Text: "Refactor Foo config"},
+			},
+		)
+		for _, want := range []string{
+			"Staff roster:",
+			`- bob: Owns Foo backend (defaults: harness=pi, model=gpt-5, effort=high) — busy (session 12: "Fix Foo auth bug", 2 queued)`,
+			`- lexy: Owns QA and tests (defaults: harness=agy) — idle`,
+			"- #8 [bob/queued]: Refactor Foo config",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("UserPrompt missing %q:\n%s", want, prompt)
+			}
+		}
+	})
 }
 
 // Exercise real pinned Pi calling the Chief MCP server over HTTP and receiving
@@ -343,8 +446,8 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	systemPrompt := SystemPrompt("Prefer draft PRs for bugs.", "agy")
-	userPrompt := UserPrompt(Signal{ID: 1, Source: "manual", Text: "Fix flaky test", CreatedAt: time.Now().UnixMilli()}, nil)
+	systemPrompt := SystemPrompt("Prefer draft PRs for bugs.", "agy", false)
+	userPrompt := UserPrompt(Signal{ID: 1, Source: "manual", Text: "Fix flaky test", CreatedAt: time.Now().UnixMilli()}, nil, nil)
 	options := harness.Options{
 		Model:        "local-llama/gpt-oss-20b",
 		Effort:       "low",
