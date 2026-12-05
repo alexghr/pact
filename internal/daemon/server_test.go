@@ -34,15 +34,15 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 	sessions := map[int64]*liveSession{saved.ID: current}
 	for _, id := range []int64{saved.ID, 0} {
 		selected, live, err := resumeTarget(t.Context(), store, sessions, id)
-		if err != nil || selected != saved.ID || live != current {
-			t.Fatalf("resume %d did not reuse active run: %d, %p, %v", id, selected, live, err)
+		if err != nil || selected.ID != saved.ID || live != current {
+			t.Fatalf("resume %d did not reuse active run: %+v, %p, %v", id, selected, live, err)
 		}
 	}
 	close(current.done)
 	for _, owned := range []map[int64]*liveSession{sessions, nil} {
 		selected, live, err := resumeTarget(t.Context(), store, owned, saved.ID)
-		if err != nil || selected != saved.ID || live != nil {
-			t.Fatalf("completed or previously owned session cannot restore: %d, %p, %v", selected, live, err)
+		if err != nil || selected.ID != saved.ID || live != nil {
+			t.Fatalf("completed or previously owned session cannot restore: %+v, %p, %v", selected, live, err)
 		}
 	}
 }

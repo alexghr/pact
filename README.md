@@ -83,13 +83,14 @@ operator. Submit items from any directory, even without a running daemon.
 ```sh
 pact inbox add "The build took 40 minutes."
 pact inbox add --target worker "Investigate the slow build."
+pact inbox add --target bob "Fix the backend API timeout."
 pact inbox list
 pact inbox list --target human
 pact inbox show 1
 ```
 
 `add` prints the saved item ID. Submissions default to `--target chief` and
-`source = "manual"` (optional `--target chief|worker|human`, `--harness`,
+`source = "manual"` (optional `--target chief|worker|human|<staff>`, `--harness`,
 `--model`, and `--effort` override the target and execution settings). To retry
 a submission idempotently, pass `--request-key KEY` before the text: the same
 key and text return the original ID; changing the text for that key is an error.
@@ -97,11 +98,12 @@ All inbox commands accept `--config PATH`; `list`, `show`, and `status` also
 accept `--json`.
 
 The inbox scheduler starts paused. Run `pact inbox enable` to let the daemon run
-its two independent single-concurrency target schedulers (`chief` and `worker`,
-at most one running execution per target). `pact inbox pause` stops new claims
-without interrupting running sessions. `pact inbox status` reports whether the
-scheduler is enabled and how many items are running or queued. Interactive
-`pact` / `pact start` sessions bypass the inbox completely.
+its independent per-target schedulers (`chief`, `worker`, and configured `staff`
+targets, at most one running execution per target). `pact inbox pause` stops new
+claims without interrupting running sessions. `pact inbox status` reports whether
+the scheduler is enabled and how many items are running or queued. Manual
+`pact` and `pact start` sessions bypass the inbox unless targeting a configured
+staff workspace.
 
 To enable Chief of Staff triage for `target = "chief"` items, add a `chief`
 block to `config.json`:
@@ -136,6 +138,62 @@ detached worker session in a fresh managed workspace. Use `pact inbox show ID`
 to inspect lineage (`Parent`), target, source, status, linked session ID, launch
 and delivery confirmation, and `Detail`, and `pact resume SESSION_ID` to attach
 or reopen a worker session.
+
+To route Chief dispatches (or direct `pact inbox add --target <name>` items) to
+named persistent worker profiles instead of anonymous fresh workspaces, add an
+optional `staff` map to `config.json`:
+
+```json
+{
+  "chief": {
+    "harness": "agy",
+    "model": "gemini-...",
+    "effort": "low"
+  },
+  "staff": {
+    "bob": {
+      "description": "Owns project Foo backend and API changes",
+      "harness": "pi",
+      "model": "gpt-...",
+      "effort": "high",
+      "prompt": "Keep changes small and include targeted tests."
+    },
+    "lexy": {
+      "description": "Owns QA, test suites, and release verification",
+      "harness": "agy",
+      "workspace": "~/workspaces/lexy"
+    }
+  }
+}
+```
+
+Each staff entry supports `description`, optional `harness` (`"pi"` or `"agy"`,
+falling back to `defaultHarness` then `"pi"`), `model`, `effort`, `prompt`
+(appended to that worker's system prompt), and `workspace` (defaulting to
+`<workspaceRoot>/staff/<name>`). Staff names must start with an ASCII letter or
+digit, contain only ASCII letters, digits, `-`, or `_`, and cannot match
+reserved target names (`chief`, `worker`, `human`) or another staff name
+case-insensitively. Each staff member must have a distinct canonical workspace
+path (and cannot share `chief.workspace`).
+
+When `staff` is configured:
+- The Chief receives the staff roster with each member's description, defaults,
+  and live availability (idle vs. busy with active session/brief and queued
+  count) and must supply `staff` on `dispatch` (optionally overriding `harness`,
+  `model`, or `effort`). `dispatch` queues a child inbox item targeting that
+  staff member (`target = "<name>"`).
+- Different staff members execute concurrently, while items for the same staff
+  member run strictly FIFO one at a time in their persistent workspace.
+- Dispatches create ordinary resumable Pact sessions so `pact attach ID` and
+  `pact resume ID` work as usual. Starting `pact -w` or resuming a different
+  stopped session on a busy staff workspace is rejected, and any live manual or
+  resumed session on a staff workspace pauses inbox dispatch for that staff
+  member until it stops.
+
+Omitting `staff` (or leaving it empty) preserves anonymous `worker` target
+behavior (`dispatch` rejects `staff`). Manual `pact`, `pact start`, and
+`pact resume` workflows remain unchanged when `staff` is omitted or when using
+non-staff workspaces.
 
 Items interrupted by a daemon stop or crash become `interrupted` on restart. Use
 `pact inbox retry ID` on any `failed`, `interrupted`, or `dismissed` item to

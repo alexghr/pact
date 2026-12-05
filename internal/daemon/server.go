@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -79,10 +82,14 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 		mu:         &mu,
 		sessions:   sessions,
 		workers:    &workers,
+		wakeChief:  make(chan struct{}, 1),
 		wakeWorker: make(chan struct{}, 1),
+		wakeStaff:  make(chan struct{}, 1),
 	}
 	workers.Go(func() { scheduler.runChief(ctx) })
 	workers.Go(func() { scheduler.runWorker(ctx) })
+	workers.Go(func() { scheduler.runStaff(ctx) })
+	onSessionDone := func() { signalWake(scheduler.wakeStaff) }
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	fmt.Fprintf(os.Stderr, "Pact daemon listening on %s\n", socket)
@@ -126,7 +133,7 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 			}
 			// Serialize provisioning; the actual executions run independently.
 			mu.Lock()
-			id, current, err := provision(ctx, store, cfg.WorkspaceRoot, requested.DefaultHarness, sessions, &workers, req)
+			id, current, err := provision(ctx, store, cfg, requested, sessions, &workers, req, onSessionDone)
 			mu.Unlock()
 			req.SessionID = id
 			if err == nil && current == nil {
@@ -163,22 +170,46 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 
 // Called under the registry lock: a retry observes the committed identity even
 // if the first connection disappeared during allocation or after launch.
-func provision(ctx context.Context, store *state.Store, root, defaultBackend string, sessions map[int64]*liveSession, workers *sync.WaitGroup, req request) (int64, *liveSession, error) {
+func provision(ctx context.Context, store *state.Store, daemonCfg, requested config.HostConfig, sessions map[int64]*liveSession, workers *sync.WaitGroup, req request, onDone func()) (int64, *liveSession, error) {
 	var run *session.Session
 	var err error
 	switch {
 	case req.Options != nil:
 		options := *req.Options
 		if options.Backend == "" {
-			options.Backend = defaultBackend
+			options.Backend = requested.DefaultHarness
 		}
-		run, err = session.New(ctx, store, root, options)
+		if options.Workspace != "" {
+			staffCfg, cfgErr := resolveStaffConfig(daemonCfg, requested)
+			if cfgErr != nil {
+				return 0, nil, cfgErr
+			}
+			if len(staffCfg.Staff) > 0 {
+				canonical, pathErr := config.CanonicalPath(options.Workspace)
+				if pathErr != nil {
+					return 0, nil, pathErr
+				}
+				if busyErr := checkStaffWorkspaceFree(ctx, store, staffCfg, sessions, canonical); busyErr != nil {
+					return 0, nil, busyErr
+				}
+			}
+		}
+		run, err = session.New(ctx, store, daemonCfg.WorkspaceRoot, options)
 	case req.ResumeID != nil:
-		id, current, lookupErr := resumeTarget(ctx, store, sessions, *req.ResumeID)
+		saved, current, lookupErr := resumeTarget(ctx, store, sessions, *req.ResumeID)
 		if lookupErr != nil || current != nil {
-			return id, current, lookupErr
+			return saved.ID, current, lookupErr
 		}
-		run, err = session.Restore(ctx, store, id, req.ConfigPath)
+		staffCfg, cfgErr := resolveStaffConfig(daemonCfg, requested)
+		if cfgErr != nil {
+			return 0, nil, cfgErr
+		}
+		if len(staffCfg.Staff) > 0 {
+			if busyErr := checkStaffWorkspaceFree(ctx, store, staffCfg, sessions, saved.Workspace); busyErr != nil {
+				return 0, nil, busyErr
+			}
+		}
+		run, err = session.Restore(ctx, store, saved.ID, req.ConfigPath)
 	default:
 		return req.SessionID, sessions[req.SessionID], nil
 	}
@@ -187,9 +218,18 @@ func provision(ctx context.Context, store *state.Store, root, defaultBackend str
 	}
 	current := newLiveSession()
 	current.id = run.Record.ID
+	current.workspace = run.Record.Workspace
+	current.onDone = onDone
 	sessions[current.id] = current
 	workers.Go(func() { current.run(ctx, run, req.Size) })
 	return current.id, current, nil
+}
+
+func resolveStaffConfig(daemonCfg, requested config.HostConfig) (config.HostConfig, error) {
+	if daemonCfg.Path != "" && requested.Path == daemonCfg.Path {
+		return requested, nil
+	}
+	return loadInboxConfig(daemonCfg)
 }
 
 func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoot string, mu *sync.Mutex, sessions map[int64]*liveSession, workers *sync.WaitGroup, opts session.Options, idleTimeout time.Duration) (*liveSession, error) {
@@ -213,6 +253,7 @@ func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoo
 	}
 	current := newLiveSession()
 	current.id = run.Record.ID
+	current.workspace = run.Record.Workspace
 	if idleTimeout > 0 {
 		current.idleTimeout = idleTimeout
 	}
@@ -221,6 +262,63 @@ func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoo
 
 	workers.Go(func() { current.run(runCtx, run, docker.TerminalSize{Rows: 24, Cols: 80}) })
 	return current, nil
+}
+
+func staffWorkspacePath(cfg config.HostConfig, name string, profile config.Staff) string {
+	if profile.Workspace != "" {
+		return profile.Workspace
+	}
+	return filepath.Join(cfg.WorkspaceRoot, "staff", name)
+}
+
+func activeWorkspaceSession(sessions map[int64]*liveSession, canonicalWorkspace string) int64 {
+	if canonicalWorkspace == "" {
+		return 0
+	}
+	for id, s := range sessions {
+		if s.workspace != canonicalWorkspace {
+			continue
+		}
+		select {
+		case <-s.done:
+		default:
+			return id
+		}
+	}
+	return 0
+}
+
+func staffForWorkspace(cfg config.HostConfig, canonicalWorkspace string) (string, bool) {
+	if canonicalWorkspace == "" || len(cfg.Staff) == 0 {
+		return "", false
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Staff)) {
+		canonical, err := config.CanonicalPath(staffWorkspacePath(cfg, name, cfg.Staff[name]))
+		if err == nil && canonical == canonicalWorkspace {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// Requires the daemon registry lock. Prevents starting or restoring another
+// session on a configured staff workspace while that staff member is active.
+func checkStaffWorkspaceFree(ctx context.Context, store *state.Store, cfg config.HostConfig, sessions map[int64]*liveSession, canonicalWorkspace string) error {
+	name, ok := staffForWorkspace(cfg, canonicalWorkspace)
+	if !ok {
+		return nil
+	}
+	if activeID := activeWorkspaceSession(sessions, canonicalWorkspace); activeID != 0 {
+		return fmt.Errorf("staff %q workspace is busy with active session %d; attach with pact attach %d or wait for it to stop", name, activeID, activeID)
+	}
+	running, err := store.HasRunningInbox(ctx, name)
+	if err != nil {
+		return err
+	}
+	if running {
+		return fmt.Errorf("staff %q has a running inbox item; wait for it to finish before starting another session on this workspace", name)
+	}
+	return nil
 }
 
 func serveSetup(ctx context.Context, cfg config.HostConfig, workers *sync.WaitGroup, decoder *json.Decoder, encoder *json.Encoder, req request) {
@@ -271,7 +369,7 @@ func validateSessionConfig(daemon config.HostConfig, path string) (config.HostCo
 
 // The caller serializes target selection with provisioning so concurrent resume
 // requests reuse the same live run instead of restoring duplicate executions.
-func resumeTarget(ctx context.Context, store *state.Store, sessions map[int64]*liveSession, id int64) (int64, *liveSession, error) {
+func resumeTarget(ctx context.Context, store *state.Store, sessions map[int64]*liveSession, id int64) (state.Session, *liveSession, error) {
 	var saved state.Session
 	var err error
 	if id == 0 {
@@ -286,7 +384,7 @@ func resumeTarget(ctx context.Context, store *state.Store, sessions map[int64]*l
 		}
 	}
 	if err != nil {
-		return 0, nil, err
+		return state.Session{}, nil, err
 	}
 	current := sessions[saved.ID]
 	if current != nil {
@@ -296,12 +394,14 @@ func resumeTarget(ctx context.Context, store *state.Store, sessions map[int64]*l
 		default:
 		}
 	}
-	return saved.ID, current, nil
+	return saved, current, nil
 }
 
 type liveSession struct {
 	mu        sync.Mutex
 	id        int64
+	workspace string
+	onDone    func()
 	ephemeral bool
 	input     chan []byte
 	output    []byte
@@ -364,6 +464,9 @@ func (s *liveSession) run(ctx context.Context, run *session.Session, size docker
 	}
 	close(s.done)
 	s.mu.Unlock()
+	if s.onDone != nil {
+		s.onDone()
+	}
 }
 
 func (s *liveSession) runSetup(ctx context.Context, setup *session.Setup, size docker.TerminalSize) {

@@ -90,30 +90,33 @@ commands.
 
 `inbox_items` stores a self-referencing DAG of work items (`parent_id` linking
 delegations and retries to their parent item). Each row has a `target`
-(`chief`, `worker`, or `human`), a `source` (`manual`, `chief`, `retry`, etc.),
-optional `harness`/`model`/`effort` overrides, a `status` (`queued`, `running`,
-`completed`, `dismissed`, `failed`, or `interrupted`), at most one linked
-`execution_id`, and `delivered_at`. Ad-hoc `pact` / `pact start` sessions do not
-touch `inbox_items`.
+(`chief`, `worker`, `human`, or a valid staff name), a `source` (`manual`,
+`chief`, `retry`, etc.), optional `harness`/`model`/`effort` overrides, a
+`status` (`queued`, `running`, `completed`, `dismissed`, `failed`, or
+`interrupted`), at most one linked `execution_id`, and `delivered_at`. Ad-hoc
+`pact` / `pact start` sessions do not touch `inbox_items`.
 
-When `inbox_scheduler.enabled` is set (`pact inbox enable`), the daemon runs two
-independent single-concurrency target schedulers (at most one `running` item per
-target, with no slot table or `active_limit`):
+When `inbox_scheduler.enabled` is set (`pact inbox enable`), the daemon runs
+independent per-target schedulers (at most one `running` item per target):
 
 1. **Chief scheduler (`target = "chief"`)**: When `chief` is configured in
-   `config.json` (reloaded per claim), claims the oldest `queued` `chief` item,
-   resolves `chief` defaults (`cfg.Chief` with `defaultHarness` fallback) and
-   item overrides, and launches a fresh Chief session on the persistent Chief
-   workspace (`<workspaceRoot>/chief` by default, or `chief.workspace`). Each
-   run receives the appended Chief system prompt (`--append-system-prompt` for
-   Pi or combined `GEMINI.md` for Antigravity), the item text plus recent inbox
-   context, a short detached idle shutdown window, and a private `pact_chief`
-   MCP server on `/harness/pact_chief`. The Chief calls at most one tool:
-   - `dispatch`: validates and resolves worker settings (`defaultHarness` plus
-     optional `harness`, `model`, `effort`), atomically marks the `chief` item
-     `completed` and inserts a `queued` child item with `target = "worker"`,
+   `config.json` (reloaded only when a claimable `chief` item is queued), claims
+   the oldest `queued` `chief` item, resolves `chief` defaults (`cfg.Chief` with
+   `defaultHarness` fallback) and item overrides, and launches a fresh Chief
+   session on the persistent Chief workspace (`<workspaceRoot>/chief` by default,
+   or `chief.workspace`). Each run receives the appended Chief system prompt
+   (`--append-system-prompt` for Pi or combined `GEMINI.md` for Antigravity),
+   the item text plus live staff roster (when `staff` is configured) and recent
+   inbox context, a short detached idle shutdown window, and a private
+   `pact_chief` MCP server on `/harness/pact_chief`. The Chief calls at most one
+   tool:
+   - `dispatch`: validates and resolves target settings (`defaultHarness` or
+     staff defaults plus optional `harness`, `model`, `effort`; overriding
+     `harness` drops incompatible profile `model`/`effort`), atomically marks
+     the `chief` item `completed` and inserts a `queued` child item with
+     `target = "worker"` (anonymous mode) or `target = "<staff>"` (staff mode),
      `parent_id = chiefItem.ID`, `source = "chief"`, and `text = brief`, then
-     wakes the worker scheduler.
+     wakes the corresponding scheduler.
    - `needs_human_input`: atomically marks the `chief` item `completed` and
      inserts a `queued` child item with `target = "human"`,
      `parent_id = chiefItem.ID`, `source = "chief"`, and `text = reason`. No
@@ -130,9 +133,25 @@ target, with no slot table or `active_limit`):
    harness confirms initial prompt delivery (for Pi, a durable conversation
    whose first user message matches the startup brief; for Antigravity, the
    first `PreInvocation` hook on the bound conversation); `FinishExecution`
-   transitions the running `worker` item to `completed`, `interrupted`, or
-   `failed`. Resuming a worker session creates a new execution and never
-   rewrites the original item's `execution_id` or `delivered_at`.
+   transitions the running item to `completed`, `interrupted`, or `failed`.
+   Resuming a worker session creates a new execution and never rewrites the
+   original item's `execution_id` or `delivered_at`.
+3. **Staff scheduler (`target = "<staff>"`)**: Polls `QueuedStaffTargets` before
+   reloading `config.json` (skipping disk reads when idle). For each configured
+   staff member with queued items and no live session on their canonical
+   workspace, claims one queued item under the daemon registry lock and launches
+   it asynchronously in that staff member's persistent workspace
+   (`<workspaceRoot>/staff/<name>` by default, or `staff.<name>.workspace`) with
+   resolved `harness`/`model`/`effort` settings and `staff.<name>.prompt` as
+   `SystemPrompt`. Distinct staff execute concurrently; items for the same staff
+   member execute strictly FIFO one at a time, and queued items targeting a
+   staff member removed from `config.json` fail cleanly. The daemon's workspace
+   guard (`checkStaffWorkspaceFree`) coordinates live in-memory sessions and
+   `running` `inbox_items` rows under the registry lock so manual `-w` starts
+   and cold `pact resume` calls cannot collide with a busy staff workspace while
+   live reattachment (`pact resume ID` for the already-live session) continues
+   to work and any live manual or resumed session pauses inbox dispatch for that
+   staff member until it stops.
 
 `pact inbox retry ID` creates a new `queued` child item (`parent_id = ID`,
 `source = "retry"`, same `target`, `text`, and overrides) for any `failed`,

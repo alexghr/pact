@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -67,6 +68,7 @@ func newTestInboxScheduler(cfg config.HostConfig, store *state.Store) *inboxSche
 		workers:    &workers,
 		wakeChief:  make(chan struct{}, 4),
 		wakeWorker: make(chan struct{}, 4),
+		wakeStaff:  make(chan struct{}, 4),
 	}
 }
 
@@ -79,6 +81,34 @@ func writeHostConfig(t *testing.T, path string, cfg config.HostConfig) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func claimChiefInbox(t *testing.T, ctx context.Context, store *state.Store, text string) state.InboxItem {
+	t.Helper()
+	id, err := store.AddManualSignal(ctx, text, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
+	if err != nil || !ok || item.ID != id {
+		t.Fatalf("ClaimInbox = (%+v, %v, %v), want id %d", item, ok, err, id)
+	}
+	return item
+}
+
+func findInboxChild(t *testing.T, ctx context.Context, store *state.Store, parentID int64) state.InboxItem {
+	t.Helper()
+	items, err := store.InboxItems(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.ParentID == parentID {
+			return item
+		}
+	}
+	t.Fatalf("no child found for parent %d; items=%+v", parentID, items)
+	return state.InboxItem{}
 }
 
 func awaitInboxStatus(t *testing.T, ctx context.Context, store *state.Store, id int64, want string) state.InboxItem {
@@ -174,10 +204,12 @@ func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 	scheduler := newTestInboxScheduler(cfg, store)
 	scheduler.wakeChief = make(chan struct{})
 	scheduler.wakeWorker = make(chan struct{})
+	scheduler.wakeStaff = make(chan struct{})
 	runCtx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
 	wg.Go(func() { scheduler.runChief(runCtx) })
 	wg.Go(func() { scheduler.runWorker(runCtx) })
+	wg.Go(func() { scheduler.runStaff(runCtx) })
 
 	sendWake := func(name string, ch chan struct{}) {
 		t.Helper()
@@ -194,6 +226,7 @@ func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 	// Enabled with empty queues: each unbuffered send proves a full idle iteration.
 	sendWake("chief", scheduler.wakeChief)
 	sendWake("worker", scheduler.wakeWorker)
+	sendWake("staff", scheduler.wakeStaff)
 
 	// Disabled with queued items: still must not reload config.json.
 	if err := store.SetInboxEnabled(t.Context(), false); err != nil {
@@ -207,10 +240,17 @@ func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.EnqueueInbox(t.Context(), state.EnqueueInboxItem{
+		Target: "bob", Source: state.InboxSourceManual, Text: "Staff queued while disabled",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	sendWake("chief", scheduler.wakeChief)
 	sendWake("worker", scheduler.wakeWorker)
+	sendWake("staff", scheduler.wakeStaff)
 	sendWake("chief", scheduler.wakeChief)
 	sendWake("worker", scheduler.wakeWorker)
+	sendWake("staff", scheduler.wakeStaff)
 
 	cancel()
 	wg.Wait()
@@ -331,18 +371,6 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	}
 	scheduler := newTestInboxScheduler(startupCfg, store)
 
-	claimChief := func(text string) state.InboxItem {
-		t.Helper()
-		id, err := store.AddManualSignal(ctx, text, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		item, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
-		if err != nil || !ok || item.ID != id {
-			t.Fatalf("ClaimInbox = (%+v, %v, %v), want id %d", item, ok, err, id)
-		}
-		return item
-	}
 	drainWorkerWake := func() bool {
 		select {
 		case <-scheduler.wakeWorker:
@@ -351,23 +379,9 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 			return false
 		}
 	}
-	findChild := func(parentID int64) state.InboxItem {
-		t.Helper()
-		items, err := store.InboxItems(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, item := range items {
-			if item.ParentID == parentID {
-				return item
-			}
-		}
-		t.Fatalf("no child found for parent %d; items=%+v", parentID, items)
-		return state.InboxItem{}
-	}
 
 	// 1. Dismiss over real hostbridge.
-	itemDismiss := claimChief("Noisy cron alert")
+	itemDismiss := claimChiefInbox(t, ctx, store, "Noisy cron alert")
 	hDismiss, optsDismiss, err := scheduler.prepareTriage(ctx, loadedCfg, itemDismiss)
 	if err != nil {
 		t.Fatal(err)
@@ -388,7 +402,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	}
 
 	// 2. needs_human_input receives recent inbox context and queues a human child.
-	itemHuman := claimChief("Migrate prod?")
+	itemHuman := claimChiefInbox(t, ctx, store, "Migrate prod?")
 	hHuman, optsHuman, err := scheduler.prepareTriage(ctx, loadedCfg, itemHuman)
 	if err != nil {
 		t.Fatal(err)
@@ -404,18 +418,21 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	if item, err := store.InboxItem(ctx, itemHuman.ID); err != nil || item.Status != state.InboxStatusCompleted || drainWorkerWake() {
 		t.Fatalf("human parent = %+v, %v", item, err)
 	}
-	if child := findChild(itemHuman.ID); child.Target != state.InboxTargetHuman || child.Source != state.InboxSourceChief ||
+	if child := findInboxChild(t, ctx, store, itemHuman.ID); child.Target != state.InboxTargetHuman || child.Source != state.InboxSourceChief ||
 		child.Status != state.InboxStatusQueued || child.Text != "confirm maintenance window" {
 		t.Fatalf("human child = %+v", child)
 	}
 
-	// 3. dispatch rejects invalid harness, allows retry, enqueues worker child with overrides, and wakes worker.
-	itemDispatch := claimChief("Draft PR for bug 1")
+	// 3. dispatch rejects invalid harness and anonymous staff parameter, allows retry, enqueues worker child with overrides, and wakes worker.
+	itemDispatch := claimChiefInbox(t, ctx, store, "Draft PR for bug 1")
 	hDispatch, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemDispatch)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, client, endpoint = startChiefBridge(t, ctx, hDispatch)
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{"staff": "bob", "brief": "Wrong mode"}); err != nil || !strings.Contains(body, "staff is not configured") {
+		t.Fatalf("anonymous staff arg reply = %q, %v", body, err)
+	}
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{"harness": "codex", "brief": "Wrong harness"}); err != nil || !strings.Contains(body, "invalid harness") {
 		t.Fatalf("invalid harness reply = %q, %v", body, err)
 	}
@@ -428,14 +445,14 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	if item, err := store.InboxItem(ctx, itemDispatch.ID); err != nil || item.Status != state.InboxStatusCompleted || !drainWorkerWake() {
 		t.Fatalf("dispatched parent = %+v, %v", item, err)
 	}
-	if child := findChild(itemDispatch.ID); child.Target != state.InboxTargetWorker || child.Source != state.InboxSourceChief ||
+	if child := findInboxChild(t, ctx, store, itemDispatch.ID); child.Target != state.InboxTargetWorker || child.Source != state.InboxSourceChief ||
 		child.Status != state.InboxStatusQueued || child.Text != "Investigate bug 1 and open a draft PR." ||
 		child.Harness != "agy" || child.Model != "gpt-6.2-sol" || child.Effort != "high" {
 		t.Fatalf("worker child = %+v", child)
 	}
 
 	// 4. dispatch with omitted overrides resolves defaultHarness.
-	itemDefault := claimChief("Check flaky lint")
+	itemDefault := claimChiefInbox(t, ctx, store, "Check flaky lint")
 	hDefault, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemDefault)
 	if err != nil {
 		t.Fatal(err)
@@ -445,12 +462,12 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		t.Fatalf("default dispatch = %q, %v", body, err)
 	}
 	scheduler.finishTriage(ctx, ctx, hDefault, itemDefault.ID, nil)
-	if child := findChild(itemDefault.ID); child.Harness != "pi" || child.Model != "" || child.Effort != "" || !drainWorkerWake() {
+	if child := findInboxChild(t, ctx, store, itemDefault.ID); child.Harness != "pi" || child.Model != "" || child.Effort != "" || !drainWorkerWake() {
 		t.Fatalf("default worker child = %+v", child)
 	}
 
 	// 5. Undecided outcomes: silent exit, triage timeout, and daemon cancellation.
-	itemSilent := claimChief("Silent failure")
+	itemSilent := claimChiefInbox(t, ctx, store, "Silent failure")
 	hSilent, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemSilent)
 	if err != nil {
 		t.Fatal(err)
@@ -461,7 +478,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		t.Fatalf("silent failure item = %+v, %v", item, err)
 	}
 
-	itemTimeout := claimChief("Timed out triage")
+	itemTimeout := claimChiefInbox(t, ctx, store, "Timed out triage")
 	hTimeout, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemTimeout)
 	if err != nil {
 		t.Fatal(err)
@@ -475,7 +492,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	}
 
 	// 6. Cancelled daemon context rejects decision callbacks safely and marks interrupted.
-	itemCancel := claimChief("Cancelled triage")
+	itemCancel := claimChiefInbox(t, ctx, store, "Cancelled triage")
 	stoppedDaemonCtx, cancelDaemon := context.WithCancel(ctx)
 	cancelDaemon()
 	hCancel, _, err := scheduler.prepareTriage(stoppedDaemonCtx, loadedCfg, itemCancel)
@@ -728,4 +745,448 @@ func TestInboxClaimErrorAndWorkerOutcomes(t *testing.T) {
 			t.Fatalf("finishWorkerItem(%q) = %+v, %v", tc.text, got, err)
 		}
 	}
+}
+
+func TestChiefTriageStaffRoutingOverHostBridge(t *testing.T) {
+	ctx := t.Context()
+	chiefWorkspace := filepath.Join(t.TempDir(), "chief")
+	bobWorkspace := filepath.Join(t.TempDir(), "bob")
+	for _, dir := range []string{chiefWorkspace, bobWorkspace} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configPath, cfg, store := newInboxTestEnv(t, &config.Chief{
+		Harness: "agy", Model: "gemini-fast", Effort: "low", Workspace: chiefWorkspace,
+	})
+	cfg.Staff = map[string]config.Staff{
+		"bob": {
+			Description: "Owns backend",
+			Harness:     "pi",
+			Model:       "gpt-5",
+			Effort:      "high",
+			Prompt:      "Keep diffs minimal.",
+			Workspace:   bobWorkspace,
+		},
+		"lexy": {
+			Description: "Owns QA",
+			Harness:     "agy",
+		},
+	}
+	writeHostConfig(t, configPath, cfg)
+	loadedCfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetInboxEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	scheduler := newTestInboxScheduler(loadedCfg, store)
+
+	// Populate an active running item + queued item for bob so the roster reflects live state.
+	runningBobID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceChief, Text: "Fix auth bug"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
+		t.Fatalf("ClaimInbox(bob) = (%v, %v)", ok, err)
+	}
+	bobSess, err := store.CreateSession(ctx, state.Workspace{Path: bobWorkspace, Status: "ready"}, state.Session{Backend: "pi", Title: "Staff bob"}, runningBobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceChief, Text: "Follow up auth tests"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Staff mode prompt includes live roster; missing staff is retryable; valid staff queues bob item and wakes staff.
+	item1 := claimChiefInbox(t, ctx, store, "Refactor API handler")
+	h1, opts1, err := scheduler.prepareTriage(ctx, loadedCfg, item1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Staff roster:",
+		fmt.Sprintf(`- bob: Owns backend (defaults: harness=pi, model=gpt-5, effort=high) — busy (session %d: "Fix auth bug", 1 queued)`, bobSess.ID),
+		"- lexy: Owns QA (defaults: harness=agy) — idle",
+	} {
+		if !strings.Contains(opts1.Prompt, want) {
+			t.Fatalf("UserPrompt missing %q:\n%s", want, opts1.Prompt)
+		}
+	}
+
+	_, client, endpoint := startChiefBridge(t, ctx, h1)
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{"brief": "Missing staff"}); err != nil || !strings.Contains(body, "dispatch requires staff") {
+		t.Fatalf("missing staff reply = %q, %v", body, err)
+	}
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{"staff": "bob", "brief": "Refactor API handler cleanly."}); err != nil || strings.Contains(body, `"isError":true`) || !strings.Contains(body, `for staff \"bob\"`) {
+		t.Fatalf("valid staff dispatch = %q, %v", body, err)
+	}
+	scheduler.finishTriage(ctx, ctx, h1, item1.ID, nil)
+
+	select {
+	case <-scheduler.wakeStaff:
+	default:
+		t.Fatal("staff dispatch did not wake staff scheduler")
+	}
+	select {
+	case <-scheduler.wakeWorker:
+		t.Fatal("staff dispatch unexpectedly woke anonymous worker scheduler")
+	default:
+	}
+
+	child1 := findInboxChild(t, ctx, store, item1.ID)
+	if child1.Target != "bob" || child1.Source != state.InboxSourceChief || child1.Status != state.InboxStatusQueued ||
+		child1.Harness != "pi" || child1.Model != "gpt-5" || child1.Effort != "high" {
+		t.Fatalf("bob child1 = %+v", child1)
+	}
+
+	// 2. Harness override drops incompatible staff model/effort on queued child item.
+	item2 := claimChiefInbox(t, ctx, store, "Switch bob to agy")
+	h2, _, err := scheduler.prepareTriage(ctx, loadedCfg, item2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, client, endpoint = startChiefBridge(t, ctx, h2)
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"staff": "bob", "harness": "agy", "brief": "Run with agy default model.",
+	}); err != nil || strings.Contains(body, `"isError":true`) {
+		t.Fatalf("override staff dispatch = %q, %v", body, err)
+	}
+	scheduler.finishTriage(ctx, ctx, h2, item2.ID, nil)
+	child2 := findInboxChild(t, ctx, store, item2.ID)
+	if child2.Target != "bob" || child2.Harness != "agy" || child2.Model != "" || child2.Effort != "" {
+		t.Fatalf("bob override child2 = %+v", child2)
+	}
+}
+
+func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T) {
+	t.Run("live manual session blocks staff while other staff run, then FIFO resumes on stop", func(t *testing.T) {
+		ctx := t.Context()
+		bobWorkspace := filepath.Join(t.TempDir(), "bob-ws")
+		if err := os.MkdirAll(bobWorkspace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		bobCanonical, err := config.CanonicalPath(bobWorkspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		configPath, cfg, store := newInboxTestEnv(t, &config.Chief{})
+		cfg.Staff = map[string]config.Staff{
+			"bob": {
+				Description: "Backend owner",
+				Harness:     "pi",
+				Model:       "gpt-5",
+				Effort:      "high",
+				Prompt:      "  Keep diffs minimal.  ",
+				Workspace:   bobWorkspace,
+			},
+			"lexy": {
+				Description: "QA owner",
+				Harness:     "agy",
+				Model:       "gemini-pro",
+				Effort:      "low",
+			},
+		}
+		writeHostConfig(t, configPath, cfg)
+		loadedCfg, err := config.Load(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetInboxEnabled(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify SystemPrompt and workspace option propagation directly.
+		optsCheck, err := staffSessionOptions(loadedCfg, state.InboxItem{ID: 7, Target: "bob", Text: "Ship fix"}, loadedCfg.Staff["bob"])
+		if err != nil || optsCheck.Workspace != loadedCfg.Staff["bob"].Workspace ||
+			optsCheck.Backend != "pi" || optsCheck.Model != "gpt-5" || optsCheck.Effort != "high" ||
+			optsCheck.SystemPrompt != "Keep diffs minimal." || optsCheck.Prompt != "Ship fix" {
+			t.Fatalf("staffSessionOptions = (%+v, %v)", optsCheck, err)
+		}
+
+		// Record a live manual session on bob's canonical workspace.
+		manualSaved, err := store.CreateSession(ctx, state.Workspace{Path: bobCanonical, Status: "ready"}, state.Session{
+			Backend: "pi", Title: "Manual bob debug",
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		scheduler := newTestInboxScheduler(loadedCfg, store)
+		manualLive := newLiveSession()
+		manualLive.id = manualSaved.ID
+		manualLive.workspace = bobCanonical
+		scheduler.sessions[manualLive.id] = manualLive
+
+		bob1, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceManual, Text: "Bob task 1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bob2, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceManual, Text: "Bob task 2", Harness: "agy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lexy1, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "lexy", Source: state.InboxSourceManual, Text: "Lexy QA task", Model: "gemini-fast"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ghost1, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "ghost", Source: state.InboxSourceManual, Text: "Removed staff task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Chief roster sees bob busy with the live manual session + 2 queued items.
+		chiefID, err := store.AddManualSignal(ctx, "Status check", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		chiefItem, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
+		if err != nil || !ok || chiefItem.ID != chiefID {
+			t.Fatalf("ClaimInbox(chief) = (%+v, %v, %v)", chiefItem, ok, err)
+		}
+		_, chiefOpts, err := scheduler.prepareTriage(ctx, loadedCfg, chiefItem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(chiefOpts.Prompt, `"Manual bob debug", 2 queued`) {
+			t.Fatalf("Chief prompt did not reflect live manual session on bob workspace:\n%s", chiefOpts.Prompt)
+		}
+
+		runCtx, cancel := context.WithCancel(ctx)
+		scheduler.workers.Go(func() { scheduler.runStaff(runCtx) })
+		defer func() {
+			cancel()
+			scheduler.workers.Wait()
+		}()
+
+		// Removed staff fails cleanly; lexy runs concurrently despite bob's busy workspace.
+		gotGhost := awaitInboxStatus(t, ctx, store, ghost1, state.InboxStatusFailed)
+		if gotGhost.SessionID != 0 || !strings.Contains(gotGhost.Detail, `staff "ghost" is not configured`) {
+			t.Fatalf("removed staff item = %+v", gotGhost)
+		}
+		gotLexy := awaitInboxStatus(t, ctx, store, lexy1, state.InboxStatusFailed)
+		lexySess, err := store.Session(ctx, gotLexy.SessionID)
+		lexyCanonical, _ := config.CanonicalPath(loadedCfg.Staff["lexy"].Workspace)
+		if err != nil || gotLexy.SessionID == 0 || lexySess.Workspace != lexyCanonical || lexySess.WorkspaceManaged ||
+			lexySess.Backend != "agy" || lexySess.Settings.Model != "gemini-fast" || lexySess.Settings.Effort != "low" {
+			t.Fatalf("lexy item=%+v session=%+v err=%v", gotLexy, lexySess, err)
+		}
+
+		// Bob's items stay queued while the manual session holds bob's workspace.
+		for _, id := range []int64{bob1, bob2} {
+			if item, err := store.InboxItem(ctx, id); err != nil || item.Status != state.InboxStatusQueued {
+				t.Fatalf("bob item %d claimed while manual session active: %+v, %v", id, item, err)
+			}
+		}
+
+		// Stopping the manual session wakes staff scheduling; bob1 and bob2 run strictly FIFO.
+		close(manualLive.done)
+		signalWake(scheduler.wakeStaff)
+
+		gotBob1 := awaitInboxStatus(t, ctx, store, bob1, state.InboxStatusFailed)
+		gotBob2 := awaitInboxStatus(t, ctx, store, bob2, state.InboxStatusFailed)
+		if !(gotBob1.SessionID > 0 && gotBob1.SessionID < gotBob2.SessionID) {
+			t.Fatalf("bob sessions not FIFO: bob1=%+v bob2=%+v", gotBob1, gotBob2)
+		}
+		bobSess1, err := store.Session(ctx, gotBob1.SessionID)
+		if err != nil || bobSess1.Workspace != bobCanonical || bobSess1.WorkspaceManaged ||
+			bobSess1.Backend != "pi" || bobSess1.Settings.Model != "gpt-5" || bobSess1.Settings.Effort != "high" {
+			t.Fatalf("bob1 session = (%+v, %v)", bobSess1, err)
+		}
+		bobSess2, err := store.Session(ctx, gotBob2.SessionID)
+		if err != nil || bobSess2.Workspace != bobCanonical || bobSess2.WorkspaceManaged ||
+			bobSess2.Backend != "agy" || bobSess2.Settings.Model != "" || bobSess2.Settings.Effort != "" {
+			t.Fatalf("bob2 session = (%+v, %v)", bobSess2, err)
+		}
+	})
+
+	t.Run("running staff item blocks same staff FIFO while other staff runs concurrently", func(t *testing.T) {
+		ctx := t.Context()
+		configPath, cfg, store := newInboxTestEnv(t, nil)
+		cfg.Staff = map[string]config.Staff{
+			"bob":  {Harness: "pi"},
+			"lexy": {Harness: "agy"},
+		}
+		writeHostConfig(t, configPath, cfg)
+		loadedCfg, err := config.Load(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetInboxEnabled(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+
+		bob1, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Text: "Bob first"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
+			t.Fatalf("ClaimInbox(bob1) = (%v, %v)", ok, err)
+		}
+		bob2, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Text: "Bob second"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lexy1, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "lexy", Text: "Lexy concurrent"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		scheduler := newTestInboxScheduler(loadedCfg, store)
+		runCtx, cancel := context.WithCancel(ctx)
+		scheduler.workers.Go(func() { scheduler.runStaff(runCtx) })
+		defer func() {
+			cancel()
+			scheduler.workers.Wait()
+		}()
+
+		// Lexy executes while bob1 is still running and bob2 remains queued.
+		gotLexy := awaitInboxStatus(t, ctx, store, lexy1, state.InboxStatusFailed)
+		if gotLexy.SessionID == 0 {
+			t.Fatalf("lexy1 did not launch: %+v", gotLexy)
+		}
+		if gotBob2, err := store.InboxItem(ctx, bob2); err != nil || gotBob2.Status != state.InboxStatusQueued {
+			t.Fatalf("bob2 ran while bob1 still running: %+v, %v", gotBob2, err)
+		}
+
+		// Finishing bob1 unblocks bob2 immediately.
+		if err := store.FinishInboxItem(ctx, bob1, state.InboxStatusCompleted, ""); err != nil {
+			t.Fatal(err)
+		}
+		signalWake(scheduler.wakeStaff)
+		gotBob2 := awaitInboxStatus(t, ctx, store, bob2, state.InboxStatusFailed)
+		if gotBob2.SessionID == 0 {
+			t.Fatalf("bob2 did not launch after bob1 finished: %+v", gotBob2)
+		}
+	})
+
+	t.Run("workspace guard blocks concurrent -w and cold resume while allowing live reattach", func(t *testing.T) {
+		ctx := t.Context()
+		base := t.TempDir()
+		bobWorkspace := filepath.Join(base, "bob-ws")
+		bobLink := filepath.Join(base, "bob-link")
+		if err := os.MkdirAll(bobWorkspace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(bobWorkspace, bobLink); err != nil {
+			t.Fatal(err)
+		}
+		bobCanonical, err := config.CanonicalPath(bobWorkspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		configPath, cfg, store := newInboxTestEnv(t, nil)
+		cfg.Staff = map[string]config.Staff{
+			"bob": {Harness: "pi", Workspace: bobWorkspace},
+		}
+		writeHostConfig(t, configPath, cfg)
+		loadedCfg, err := config.Load(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		liveSessRecord, err := store.CreateSession(ctx, state.Workspace{Path: bobCanonical, Status: "ready"}, state.Session{Backend: "pi"}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stoppedSessRecord, err := store.CreateSession(ctx, state.Workspace{Path: bobCanonical, Status: "ready"}, state.Session{Backend: "pi"}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Live session on bob's workspace blocks -w (including symlink) and cold resume of another session,
+		//    including when the client supplies a storage-compatible config lacking staff entries,
+		//    while resuming the already-live session reattaches.
+		clientConfigPath := filepath.Join(t.TempDir(), "client-config.json")
+		clientOnlyCfg := loadedCfg
+		clientOnlyCfg.Staff = nil
+		writeHostConfig(t, clientConfigPath, clientOnlyCfg)
+		clientCfg, err := config.Load(clientConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		brokenDaemonCfg := loadedCfg
+		brokenDaemonCfg.Path = filepath.Join(base, "missing-daemon-config.json")
+
+		live := newLiveSession()
+		live.id = liveSessRecord.ID
+		live.workspace = bobCanonical
+		sessions := map[int64]*liveSession{live.id: live}
+		var workers sync.WaitGroup
+
+		if _, _, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
+			Options: &session.Options{Workspace: bobLink, ConfigPath: configPath},
+		}, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+			t.Fatalf("concurrent -w via symlink error = %v, want busy error", err)
+		}
+		if _, _, err := provision(ctx, store, loadedCfg, clientCfg, sessions, &workers, request{
+			Options: &session.Options{Workspace: bobWorkspace, ConfigPath: clientConfigPath},
+		}, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+			t.Fatalf("concurrent -w with client config lacking staff error = %v, want busy error", err)
+		}
+		stoppedID := stoppedSessRecord.ID
+		if _, _, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
+			ResumeID: &stoppedID, ConfigPath: configPath,
+		}, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+			t.Fatalf("cold resume of other bob session error = %v, want busy error", err)
+		}
+		if _, _, err := provision(ctx, store, loadedCfg, clientCfg, sessions, &workers, request{
+			ResumeID: &stoppedID, ConfigPath: clientConfigPath,
+		}, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+			t.Fatalf("cold resume with client config lacking staff error = %v, want busy error", err)
+		}
+		if _, _, err := provision(ctx, store, brokenDaemonCfg, clientCfg, sessions, &workers, request{
+			Options: &session.Options{Workspace: bobWorkspace, ConfigPath: clientConfigPath},
+		}, nil); err == nil {
+			t.Fatal("provision with unreadable daemon config succeeded, want fail-closed error")
+		}
+		liveID := liveSessRecord.ID
+		gotID, gotLive, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
+			ResumeID: &liveID, ConfigPath: configPath,
+		}, nil)
+		if err != nil || gotID != liveID || gotLive != live {
+			t.Fatalf("live reattach via resume = (%d, %p, %v), want (%d, %p, nil)", gotID, gotLive, err, liveID, live)
+		}
+		close(live.done)
+
+		// 2. Running inbox item for bob blocks -w and cold resume under provision.
+		if err := store.SetInboxEnabled(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		bobItemID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Text: "In progress"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
+			t.Fatalf("ClaimInbox(bob) = (%v, %v)", ok, err)
+		}
+		if _, _, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
+			Options: &session.Options{Workspace: bobWorkspace, ConfigPath: configPath},
+		}, nil); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
+			t.Fatalf("start -w while bob running error = %v, want running inbox error", err)
+		}
+		if _, _, err := provision(ctx, store, loadedCfg, clientCfg, sessions, &workers, request{
+			ResumeID: &stoppedID, ConfigPath: clientConfigPath,
+		}, nil); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
+			t.Fatalf("resume while bob running with client config lacking staff error = %v, want running inbox error", err)
+		}
+
+		// 3. Real Serve daemon recovers running staff item on startup and executes queued staff via runStaff.
+		queuedBob, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Text: "Run after daemon startup"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, stop := serveTestDaemon(t, loadedCfg)
+		recovered, err := store.InboxItem(ctx, bobItemID)
+		if err != nil || recovered.Status != state.InboxStatusInterrupted {
+			t.Fatalf("running staff item after daemon startup = (%+v, %v), want interrupted", recovered, err)
+		}
+		gotQueued := awaitInboxStatus(t, ctx, store, queuedBob, state.InboxStatusFailed)
+		stop()
+		if gotQueued.SessionID == 0 {
+			t.Fatalf("daemon runStaff did not launch queued staff item: %+v", gotQueued)
+		}
+	})
 }

@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +33,7 @@ type inboxScheduler struct {
 	workers    *sync.WaitGroup
 	wakeChief  chan struct{}
 	wakeWorker chan struct{}
+	wakeStaff  chan struct{}
 }
 
 // runChief claims and triages queued chief items one at a time on the Chief's
@@ -100,6 +104,95 @@ func (s *inboxScheduler) runWorker(ctx context.Context) {
 	}
 }
 
+// runStaff launches queued items for configured staff members concurrently
+// across distinct staff while serializing each staff member FIFO on their
+// persistent workspace.
+func (s *inboxScheduler) runStaff(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if s.drainQueuedStaff(ctx) {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.wakeStaff:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *inboxScheduler) drainQueuedStaff(ctx context.Context) bool {
+	targets, err := s.store.QueuedStaffTargets(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "staff inbox query: %v\n", err)
+		}
+		return false
+	}
+	if len(targets) == 0 {
+		return false
+	}
+	loaded, err := loadInboxConfig(s.startupCfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "staff config: %v\n", err)
+		return false
+	}
+
+	progressed := false
+	for _, target := range targets {
+		member, configured := loaded.Staff[target]
+		if !configured {
+			item, ok, err := s.store.ClaimInbox(ctx, target)
+			if err != nil {
+				if ctx.Err() == nil {
+					fmt.Fprintf(os.Stderr, "staff claim inbox %q: %v\n", target, err)
+				}
+				continue
+			}
+			if ok {
+				finishWorkerItem(ctx, s.store, item.ID, fmt.Errorf("staff %q is not configured", target))
+				progressed = true
+			}
+			continue
+		}
+
+		canonical, err := config.CanonicalPath(staffWorkspacePath(loaded, target, member))
+		if err != nil {
+			item, ok, claimErr := s.store.ClaimInbox(ctx, target)
+			if claimErr == nil && ok {
+				finishWorkerItem(ctx, s.store, item.ID, fmt.Errorf("resolve staff.%s.workspace: %w", target, err))
+				progressed = true
+			}
+			continue
+		}
+
+		// Serialize live-workspace check with ClaimInbox under the daemon
+		// registry lock so manual -w / resume cannot race onto the same
+		// staff workspace while an inbox item is being claimed.
+		s.mu.Lock()
+		if activeWorkspaceSession(s.sessions, canonical) != 0 {
+			s.mu.Unlock()
+			continue
+		}
+		item, ok, err := s.store.ClaimInbox(ctx, target)
+		s.mu.Unlock()
+		if err != nil {
+			if ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "staff claim inbox %q: %v\n", target, err)
+			}
+			continue
+		}
+		if !ok {
+			continue
+		}
+		progressed = true
+		s.workers.Go(func() { s.executeStaffItem(ctx, loaded, item, member) })
+	}
+	return progressed
+}
+
 func loadInboxConfig(startupCfg config.HostConfig) (config.HostConfig, error) {
 	if startupCfg.Path == "" {
 		return startupCfg, nil
@@ -141,9 +234,16 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 		return nil, session.Options{}, err
 	}
 
+	staffNames := slices.Sorted(maps.Keys(cfg.Staff))
+	hasStaff := len(staffNames) > 0
+	var roster []chief.StaffMember
+	if hasStaff {
+		roster = s.buildStaffRoster(ctx, cfg, staffNames, defaultWorkerBackend)
+	}
 	recent := recentInboxContext(ctx, s.store, item.ID, recentInboxLimit)
 
 	handler := chief.NewHandler(chief.Actions{
+		Staff: staffNames,
 		Dispatch: func(callCtx context.Context, req chief.DispatchRequest) (int64, error) {
 			if err := ctx.Err(); err != nil {
 				return 0, err
@@ -151,12 +251,18 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			if err := callCtx.Err(); err != nil {
 				return 0, err
 			}
-			backend, model, effort, err := cfg.ResolveTargetSettings(state.InboxTargetWorker, req.Harness, req.Model, req.Effort)
+			target := state.InboxTargetWorker
+			wake := s.wakeWorker
+			if req.Staff != "" {
+				target = req.Staff
+				wake = s.wakeStaff
+			}
+			backend, model, effort, err := cfg.ResolveTargetSettings(target, req.Harness, req.Model, req.Effort)
 			if err != nil {
 				return 0, err
 			}
 			childID, err := s.store.CompleteInboxAndEnqueue(ctx, item.ID, state.EnqueueInboxItem{
-				Target:  state.InboxTargetWorker,
+				Target:  target,
 				Source:  state.InboxSourceChief,
 				Text:    req.Brief,
 				Harness: backend,
@@ -166,7 +272,7 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			if err != nil {
 				return 0, err
 			}
-			signalWake(s.wakeWorker)
+			signalWake(wake)
 			return childID, nil
 		},
 		Dismiss: func(callCtx context.Context, reason string) error {
@@ -201,17 +307,71 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 		Model:        chiefModel,
 		Effort:       chiefEffort,
 		ConfigPath:   cfg.Path,
-		SystemPrompt: chief.SystemPrompt(cfg.Chief.Prompt, defaultWorkerBackend, false),
+		SystemPrompt: chief.SystemPrompt(cfg.Chief.Prompt, defaultWorkerBackend, hasStaff),
 		Prompt: chief.UserPrompt(chief.Signal{
 			ID:        item.ID,
 			ParentID:  item.ParentID,
 			Source:    item.Source,
 			Text:      item.Text,
 			CreatedAt: item.CreatedAt,
-		}, nil, recent),
+		}, roster, recent),
 		ExtraMCP: map[string]http.Handler{chief.MCPServerName: handler},
 	}
 	return handler, opts, nil
+}
+
+func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostConfig, staffNames []string, defaultWorkerBackend string) []chief.StaffMember {
+	items, err := s.store.ActiveStaffInboxItems(ctx)
+	if err != nil && ctx.Err() == nil {
+		fmt.Fprintf(os.Stderr, "read staff activity: %v\n", err)
+	}
+	runningByStaff := make(map[string]state.InboxItem)
+	queuedByStaff := make(map[string]int)
+	for _, item := range items {
+		switch item.Status {
+		case state.InboxStatusRunning:
+			if _, exists := runningByStaff[item.Target]; !exists {
+				runningByStaff[item.Target] = item
+			}
+		case state.InboxStatusQueued:
+			queuedByStaff[item.Target]++
+		}
+	}
+
+	roster := make([]chief.StaffMember, 0, len(staffNames))
+	for _, name := range staffNames {
+		profile := cfg.Staff[name]
+		harness := profile.Harness
+		if harness == "" {
+			harness = defaultWorkerBackend
+		}
+		entry := chief.StaffMember{
+			Name:        name,
+			Description: profile.Description,
+			Harness:     harness,
+			Model:       profile.Model,
+			Effort:      profile.Effort,
+			QueuedCount: queuedByStaff[name],
+		}
+		if active, ok := runningByStaff[name]; ok {
+			entry.Busy = true
+			entry.ActiveSessionID = active.SessionID
+			entry.ActiveBrief = active.Text
+		} else if canonical, err := config.CanonicalPath(staffWorkspacePath(cfg, name, profile)); err == nil {
+			s.mu.Lock()
+			liveID := activeWorkspaceSession(s.sessions, canonical)
+			s.mu.Unlock()
+			if liveID != 0 {
+				entry.Busy = true
+				entry.ActiveSessionID = liveID
+				if sess, err := s.store.Session(ctx, liveID); err == nil {
+					entry.ActiveBrief = sess.Title
+				}
+			}
+		}
+		roster = append(roster, entry)
+	}
+	return roster
 }
 
 func (s *inboxScheduler) finishTriage(daemonCtx, triageCtx context.Context, handler *chief.Handler, itemID int64, runErr error) {
@@ -252,8 +412,7 @@ func (s *inboxScheduler) executeWorkerItem(ctx context.Context, cfg config.HostC
 		finishWorkerItem(ctx, s.store, item.ID, err)
 		return
 	}
-
-	opts := session.Options{
+	s.runWorkerSession(ctx, item.ID, session.Options{
 		InboxItemID: item.ID,
 		Title:       fmt.Sprintf("Inbox item %d", item.ID),
 		Backend:     backend,
@@ -261,11 +420,23 @@ func (s *inboxScheduler) executeWorkerItem(ctx context.Context, cfg config.HostC
 		Effort:      effort,
 		Prompt:      item.Text,
 		ConfigPath:  cfg.Path,
-	}
+	})
+}
 
-	current, err := launchInboxSession(ctx, s.store, s.startupCfg.WorkspaceRoot, s.mu, s.sessions, s.workers, opts, 0)
+func (s *inboxScheduler) executeStaffItem(ctx context.Context, cfg config.HostConfig, item state.InboxItem, member config.Staff) {
+	defer signalWake(s.wakeStaff)
+	opts, err := staffSessionOptions(cfg, item, member)
 	if err != nil {
 		finishWorkerItem(ctx, s.store, item.ID, err)
+		return
+	}
+	s.runWorkerSession(ctx, item.ID, opts)
+}
+
+func (s *inboxScheduler) runWorkerSession(ctx context.Context, itemID int64, opts session.Options) {
+	current, err := launchInboxSession(ctx, s.store, s.startupCfg.WorkspaceRoot, s.mu, s.sessions, s.workers, opts, 0)
+	if err != nil {
+		finishWorkerItem(ctx, s.store, itemID, err)
 		return
 	}
 
@@ -273,7 +444,25 @@ func (s *inboxScheduler) executeWorkerItem(ctx context.Context, cfg config.HostC
 	current.mu.Lock()
 	runErr := current.err
 	current.mu.Unlock()
-	finishWorkerItem(ctx, s.store, item.ID, runErr)
+	finishWorkerItem(ctx, s.store, itemID, runErr)
+}
+
+func staffSessionOptions(cfg config.HostConfig, item state.InboxItem, member config.Staff) (session.Options, error) {
+	backend, model, effort, err := cfg.ResolveTargetSettings(item.Target, item.Harness, item.Model, item.Effort)
+	if err != nil {
+		return session.Options{}, err
+	}
+	return session.Options{
+		InboxItemID:  item.ID,
+		Workspace:    staffWorkspacePath(cfg, item.Target, member),
+		Title:        fmt.Sprintf("Staff %s item %d", item.Target, item.ID),
+		Backend:      backend,
+		Model:        model,
+		Effort:       effort,
+		SystemPrompt: strings.TrimSpace(member.Prompt),
+		Prompt:       item.Text,
+		ConfigPath:   cfg.Path,
+	}, nil
 }
 
 func finishWorkerItem(daemonCtx context.Context, store *state.Store, itemID int64, runErr error) {
