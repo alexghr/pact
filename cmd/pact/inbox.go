@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	addInboxUsage    = "inbox add [--config PATH] [--target chief|worker|human] [--harness agy|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
-	listInboxUsage   = "inbox list [--config PATH] [--target chief|worker|human] [--json]"
+	addInboxUsage    = "inbox add [--config PATH] [--target TARGET] [--harness agy|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
+	listInboxUsage   = "inbox list [--config PATH] [--target TARGET] [--json]"
 	showInboxUsage   = "inbox show [--config PATH] [--json] ID"
 	statusInboxUsage = "inbox status [--config PATH] [--json]"
 	enableInboxUsage = "inbox enable [--config PATH]"
@@ -42,7 +42,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	switch command {
 	case "add":
 		usage = addInboxUsage
-		flags.StringVar(&target, "target", state.InboxTargetChief, "Target queue (chief, worker, or human)")
+		flags.StringVar(&target, "target", state.InboxTargetChief, "Target queue (chief, worker, human, or staff name)")
 		flags.StringVar(&harness, "harness", "", "Override target harness (agy or pi)")
 		flags.StringVar(&model, "model", "", "Override target model")
 		flags.StringVar(&effort, "effort", "", "Override target reasoning effort")
@@ -55,7 +55,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		})
 	case "list":
 		usage = listInboxUsage
-		flags.StringVar(&target, "target", "", "Filter items by target (chief, worker, or human)")
+		flags.StringVar(&target, "target", "", "Filter items by target (chief, worker, human, or staff name)")
 		flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
 	case "show":
 		usage = showInboxUsage
@@ -86,6 +86,9 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if flags.NArg() != 1 {
 			return errors.New("one inbox item text argument is required")
 		}
+		if !state.IsValidInboxTarget(target) {
+			return fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", target)
+		}
 		if harness != "" {
 			if err := session.ValidateBackend(harness); err != nil {
 				return err
@@ -95,12 +98,8 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if flags.NArg() != 0 {
 			return fmt.Errorf("unexpected argument: %q", flags.Arg(0))
 		}
-		if target != "" {
-			switch target {
-			case state.InboxTargetChief, state.InboxTargetWorker, state.InboxTargetHuman:
-			default:
-				return fmt.Errorf("invalid target %q (expected chief, worker, or human)", target)
-			}
+		if target != "" && !state.IsValidInboxTarget(target) {
+			return fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", target)
 		}
 	case "status", "enable", "pause":
 		if flags.NArg() != 0 {

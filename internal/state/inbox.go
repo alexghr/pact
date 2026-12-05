@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/alexghr/pact/internal/config"
 )
 
 const (
@@ -132,6 +134,21 @@ func (s *Store) EnqueueInbox(ctx context.Context, item EnqueueInboxItem) (int64,
 	return id, nil
 }
 
+// IsValidInboxTarget reports whether target is a valid built-in target
+// ("chief", "worker", or "human") or staff target name (ASCII letters, digits,
+// '-' or '_', starting with an ASCII letter or digit).
+func IsValidInboxTarget(target string) bool {
+	switch target {
+	case InboxTargetChief, InboxTargetWorker, InboxTargetHuman:
+		return true
+	}
+	return config.ValidateStaffName(target) == nil
+}
+
+func isClaimableTarget(target string) bool {
+	return IsValidInboxTarget(target) && target != InboxTargetHuman
+}
+
 func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 	if strings.TrimSpace(item.Text) == "" || !utf8.ValidString(item.Text) {
 		return EnqueueInboxItem{}, errors.New("inbox item text must be nonempty and valid UTF-8")
@@ -139,10 +156,8 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 	if item.Target == "" {
 		item.Target = InboxTargetChief
 	}
-	switch item.Target {
-	case InboxTargetChief, InboxTargetWorker, InboxTargetHuman:
-	default:
-		return EnqueueInboxItem{}, fmt.Errorf("invalid inbox target %q (expected chief, worker, or human)", item.Target)
+	if !IsValidInboxTarget(item.Target) {
+		return EnqueueInboxItem{}, fmt.Errorf("invalid inbox target %q (expected chief, worker, human, or staff name)", item.Target)
 	}
 	if item.Source == "" {
 		item.Source = InboxSourceManual
@@ -195,14 +210,85 @@ func (s *Store) SetInboxEnabled(ctx context.Context, enabled bool) error {
 // HasQueuedInbox reports whether target has a claimable queued item (the
 // scheduler is enabled and no item for target is currently running).
 func (s *Store) HasQueuedInbox(ctx context.Context, target string) (bool, error) {
-	switch target {
-	case InboxTargetChief, InboxTargetWorker:
-	default:
+	if !isClaimableTarget(target) {
 		return false, fmt.Errorf("target %q cannot be claimed by a scheduler", target)
 	}
 	var ready bool
 	err := s.db.QueryRowContext(ctx, "SELECT EXISTS("+nextInboxForTarget+")", target, target).Scan(&ready)
 	return ready, err
+}
+
+// HasRunningInbox reports whether target currently has a running inbox item.
+func (s *Store) HasRunningInbox(ctx context.Context, target string) (bool, error) {
+	if !IsValidInboxTarget(target) {
+		return false, fmt.Errorf("invalid inbox target %q", target)
+	}
+	var running bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM inbox_items
+			WHERE target = ? AND status = 'running'
+		)
+	`, target).Scan(&running)
+	return running, err
+}
+
+// QueuedStaffTargets returns distinct named staff targets that currently have
+// a claimable queued item (scheduler enabled and no running item for that
+// target), ordered by their oldest queued item ID.
+func (s *Store) QueuedStaffTargets(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT i.target
+		FROM inbox_scheduler s
+		CROSS JOIN inbox_items i
+		WHERE s.singleton = 1 AND s.enabled
+		  AND i.target NOT IN (?, ?, ?)
+		  AND i.status = 'queued'
+		  AND NOT EXISTS (
+		    SELECT 1 FROM inbox_items r
+		    WHERE r.target = i.target AND r.status = 'running'
+		  )
+		GROUP BY i.target
+		ORDER BY MIN(i.id)
+	`, InboxTargetChief, InboxTargetWorker, InboxTargetHuman)
+	if err != nil {
+		return nil, fmt.Errorf("list queued staff targets: %w", err)
+	}
+	defer rows.Close()
+
+	var targets []string
+	for rows.Next() {
+		var target string
+		if err := rows.Scan(&target); err != nil {
+			return nil, fmt.Errorf("read queued staff target: %w", err)
+		}
+		targets = append(targets, target)
+	}
+	return targets, rows.Err()
+}
+
+// ActiveStaffInboxItems returns running and queued inbox items targeting named
+// staff members, ordered by ID.
+func (s *Store) ActiveStaffInboxItems(ctx context.Context) ([]InboxItem, error) {
+	rows, err := s.db.QueryContext(ctx, inboxQuery+`
+		WHERE i.target NOT IN (?, ?, ?)
+		  AND i.status IN (?, ?)
+		ORDER BY i.id
+	`, InboxTargetChief, InboxTargetWorker, InboxTargetHuman, InboxStatusRunning, InboxStatusQueued)
+	if err != nil {
+		return nil, fmt.Errorf("list active staff inbox items: %w", err)
+	}
+	defer rows.Close()
+
+	items := []InboxItem{}
+	for rows.Next() {
+		item, err := scanInboxItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
 }
 
 // ClaimInbox transitions the oldest queued item for target to running when the

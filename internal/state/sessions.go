@@ -129,8 +129,8 @@ func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionS
 	if err := recordUpdate(result, err); err != nil {
 		return err
 	}
-	// Only worker items follow execution exit directly; chief items transition
-	// through their MCP decision or the chief scheduler's post-turn check.
+	// Worker and staff items follow execution exit directly; chief items
+	// transition through their MCP decision or the chief scheduler's post-turn check.
 	inboxStatus := InboxStatusFailed
 	switch status {
 	case Succeeded:
@@ -140,8 +140,8 @@ func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionS
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE inbox_items SET status = ?, detail = ?
-		WHERE execution_id = ? AND target = ? AND status = 'running'
-	`, inboxStatus, message, id, InboxTargetWorker); err != nil {
+		WHERE execution_id = ? AND target NOT IN (?, ?) AND status = 'running'
+	`, inboxStatus, message, id, InboxTargetChief, InboxTargetHuman); err != nil {
 		return err
 	}
 	return tx.Commit()

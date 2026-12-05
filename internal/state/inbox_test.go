@@ -348,3 +348,103 @@ func TestUpgradeMigratesInboxToTargetModel(t *testing.T) {
 		t.Fatalf("child after migration = %+v, %v", child, err)
 	}
 }
+
+func TestInboxNamedStaffTargets(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "store.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, bad := range []string{"../escape", "-bad", "bob smith", "Chief", "WORKER", "Human"} {
+		if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: bad, Text: "nope"}); err == nil {
+			t.Fatalf("EnqueueInbox(%q) succeeded, want error", bad)
+		}
+		if _, err := store.HasQueuedInbox(ctx, bad); err == nil {
+			t.Fatalf("HasQueuedInbox(%q) succeeded, want error", bad)
+		}
+	}
+
+	bob1, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Source: InboxSourceChief, Text: "Fix backend", Harness: "pi", Model: "gpt-5", Effort: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lexy1, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "lexy_qa-1", Source: InboxSourceManual, Text: "Run QA suite"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob2, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Source: InboxSourceChief, Text: "Follow-up backend"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{InboxTargetChief, InboxTargetWorker, InboxTargetHuman} {
+		if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: target, Text: "Built-in " + target}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Scheduler paused: QueuedStaffTargets returns empty.
+	if targets, err := store.QueuedStaffTargets(ctx); err != nil || len(targets) != 0 {
+		t.Fatalf("paused QueuedStaffTargets = (%v, %v), want empty", targets, err)
+	}
+	if err := store.SetInboxEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Enabled: returns distinct staff targets ordered by oldest queued item ID.
+	if targets, err := store.QueuedStaffTargets(ctx); err != nil || !reflect.DeepEqual(targets, []string{"bob", "lexy_qa-1"}) {
+		t.Fatalf("QueuedStaffTargets = (%v, %v), want [bob lexy_qa-1]", targets, err)
+	}
+
+	// Claiming bob blocks bob2 (per-target serialization) while lexy remains claimable.
+	claimedBob1, ok, err := store.ClaimInbox(ctx, "bob")
+	if err != nil || !ok || claimedBob1.ID != bob1 || claimedBob1.Target != "bob" {
+		t.Fatalf("ClaimInbox(bob) = (%+v, %v, %v)", claimedBob1, ok, err)
+	}
+	if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || ok {
+		t.Fatalf("second ClaimInbox(bob) while running = (%v, %v), want false", ok, err)
+	}
+	if running, err := store.HasRunningInbox(ctx, "bob"); err != nil || !running {
+		t.Fatalf("HasRunningInbox(bob) = (%v, %v), want true", running, err)
+	}
+	if running, err := store.HasRunningInbox(ctx, "lexy_qa-1"); err != nil || running {
+		t.Fatalf("HasRunningInbox(lexy_qa-1) = (%v, %v), want false", running, err)
+	}
+	if targets, err := store.QueuedStaffTargets(ctx); err != nil || !reflect.DeepEqual(targets, []string{"lexy_qa-1"}) {
+		t.Fatalf("QueuedStaffTargets while bob running = (%v, %v), want [lexy_qa-1]", targets, err)
+	}
+
+	// Link execution and verify ActiveStaffInboxItems reflects running session + queued items only.
+	bobSess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "pi"}, bob1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := store.ActiveStaffInboxItems(ctx)
+	if err != nil || len(active) != 3 ||
+		active[0].ID != bob1 || active[0].Status != InboxStatusRunning || active[0].SessionID != bobSess.ID ||
+		active[1].ID != lexy1 || active[1].Status != InboxStatusQueued ||
+		active[2].ID != bob2 || active[2].Status != InboxStatusQueued {
+		t.Fatalf("ActiveStaffInboxItems = (%+v, %v)", active, err)
+	}
+
+	// Finishing bob1's execution transitions the staff inbox item directly and unblocks bob2.
+	if err := store.FinishExecution(ctx, bobSess.ExecutionID, Succeeded, 0, "", "detachedIdle"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.InboxItem(ctx, bob1); err != nil || got.Status != InboxStatusCompleted {
+		t.Fatalf("completed bob1 = (%+v, %v)", got, err)
+	}
+	if running, err := store.HasRunningInbox(ctx, "bob"); err != nil || running {
+		t.Fatalf("HasRunningInbox(bob) after finish = (%v, %v), want false", running, err)
+	}
+	if targets, err := store.QueuedStaffTargets(ctx); err != nil || !reflect.DeepEqual(targets, []string{"lexy_qa-1", "bob"}) {
+		t.Fatalf("QueuedStaffTargets after bob1 done = (%v, %v), want [lexy_qa-1 bob]", targets, err)
+	}
+	active, err = store.ActiveStaffInboxItems(ctx)
+	if err != nil || len(active) != 2 ||
+		active[0].ID != lexy1 || active[0].Status != InboxStatusQueued ||
+		active[1].ID != bob2 || active[1].Status != InboxStatusQueued {
+		t.Fatalf("ActiveStaffInboxItems after bob1 done = (%+v, %v)", active, err)
+	}
+}

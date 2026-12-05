@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -16,6 +18,7 @@ type HostConfig struct {
 	MCP              map[string]MCPServer `json:"mcp,omitempty"`
 	Approvals        Approvals            `json:"approvals,omitzero"`
 	Chief            *Chief               `json:"chief,omitempty"`
+	Staff            map[string]Staff     `json:"staff,omitempty"`
 	DatabasePath     string               `json:"databasePath"`
 	WorkspaceRoot    string               `json:"workspaceRoot"`
 	HarnessStateRoot string               `json:"harnessStateRoot,omitempty"`
@@ -29,6 +32,15 @@ type Chief struct {
 	Effort    string `json:"effort,omitempty"`
 	Prompt    string `json:"prompt,omitempty"`
 	Workspace string `json:"workspace,omitempty"`
+}
+
+type Staff struct {
+	Description string `json:"description,omitempty"`
+	Harness     string `json:"harness,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Effort      string `json:"effort,omitempty"`
+	Prompt      string `json:"prompt,omitempty"`
+	Workspace   string `json:"workspace,omitempty"`
 }
 
 type MCPServer struct {
@@ -163,6 +175,25 @@ func Load(path string) (HostConfig, error) {
 		}
 	}
 
+	staffNames := slices.Sorted(maps.Keys(cfg.Staff))
+	seenStaffNames := make(map[string]string, len(staffNames))
+	for _, name := range staffNames {
+		if err := ValidateStaffName(name); err != nil {
+			return HostConfig{}, err
+		}
+		lower := strings.ToLower(name)
+		if existing, exists := seenStaffNames[lower]; exists {
+			return HostConfig{}, fmt.Errorf("duplicate staff name %q (conflicts with %q)", name, existing)
+		}
+		seenStaffNames[lower] = name
+		member := cfg.Staff[name]
+		switch member.Harness {
+		case "", "pi", "agy":
+		default:
+			return HostConfig{}, fmt.Errorf("invalid staff.%s.harness %q (expected agy or pi)", name, member.Harness)
+		}
+	}
+
 	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" || cfg.HarnessStateRoot == "" {
 		dir, err := defaultStateDir()
 		if err != nil {
@@ -194,6 +225,7 @@ func Load(path string) (HostConfig, error) {
 	if err := cfg.validatePaths(path); err != nil {
 		return HostConfig{}, err
 	}
+	var chiefWorkspace string
 	if cfg.Chief != nil {
 		if cfg.Chief.Workspace == "" {
 			cfg.Chief.Workspace = filepath.Join(cfg.WorkspaceRoot, "chief")
@@ -203,12 +235,42 @@ func Load(path string) (HostConfig, error) {
 				return HostConfig{}, fmt.Errorf("resolve chief.workspace: %w", err)
 			}
 		}
+		chiefWorkspace, err = CanonicalPath(cfg.Chief.Workspace)
+		if err != nil {
+			return HostConfig{}, fmt.Errorf("resolve chief.workspace: %w", err)
+		}
+	}
+
+	seenWorkspaces := make(map[string]string, len(staffNames))
+	for _, name := range staffNames {
+		member := cfg.Staff[name]
+		if member.Workspace == "" {
+			member.Workspace = filepath.Join(cfg.WorkspaceRoot, "staff", name)
+		} else {
+			member.Workspace, err = resolvePath(path, member.Workspace)
+			if err != nil {
+				return HostConfig{}, fmt.Errorf("resolve staff.%s.workspace: %w", name, err)
+			}
+		}
+		canonical, err := CanonicalPath(member.Workspace)
+		if err != nil {
+			return HostConfig{}, fmt.Errorf("resolve staff.%s.workspace: %w", name, err)
+		}
+		if chiefWorkspace != "" && canonical == chiefWorkspace {
+			return HostConfig{}, fmt.Errorf("staff.%s.workspace must not match chief.workspace (%s)", name, canonical)
+		}
+		if other, exists := seenWorkspaces[canonical]; exists {
+			return HostConfig{}, fmt.Errorf("staff.%s.workspace duplicates staff.%s.workspace (%s)", name, other, canonical)
+		}
+		seenWorkspaces[canonical] = name
+		cfg.Staff[name] = member
 	}
 	return cfg, nil
 }
 
 // ResolveTargetSettings resolves harness, model, and effort for an inbox target
-// ("chief" or "worker"), applying config defaults while preserving explicit overrides.
+// ("chief", "worker", or a configured staff name), applying config defaults
+// while preserving explicit overrides.
 func (cfg HostConfig) ResolveTargetSettings(target, harness, model, effort string) (string, string, string, error) {
 	defaultHarness := cfg.DefaultHarness
 	if defaultHarness == "" {
@@ -222,20 +284,8 @@ func (cfg HostConfig) ResolveTargetSettings(target, harness, model, effort strin
 	switch target {
 	case "chief":
 		if cfg.Chief != nil {
-			inheritModelAndEffort := harness == "" || cfg.Chief.Harness == "" || harness == cfg.Chief.Harness
-			if harness == "" {
-				harness = cfg.Chief.Harness
-			}
-			if inheritModelAndEffort {
-				if model == "" {
-					model = cfg.Chief.Model
-				}
-				if effort == "" {
-					effort = cfg.Chief.Effort
-				}
-			}
-		}
-		if harness == "" {
+			harness, model, effort = applyProfileDefaults(harness, model, effort, cfg.Chief.Harness, cfg.Chief.Model, cfg.Chief.Effort, defaultHarness)
+		} else if harness == "" {
 			harness = defaultHarness
 		}
 	case "worker":
@@ -243,7 +293,11 @@ func (cfg HostConfig) ResolveTargetSettings(target, harness, model, effort strin
 			harness = defaultHarness
 		}
 	default:
-		return "", "", "", fmt.Errorf("unknown inbox target %q (expected chief or worker)", target)
+		member, ok := cfg.Staff[target]
+		if !ok {
+			return "", "", "", fmt.Errorf("unknown inbox target %q (expected chief, worker, or configured staff)", target)
+		}
+		harness, model, effort = applyProfileDefaults(harness, model, effort, member.Harness, member.Model, member.Effort, defaultHarness)
 	}
 
 	switch harness {
@@ -252,6 +306,52 @@ func (cfg HostConfig) ResolveTargetSettings(target, harness, model, effort strin
 		return "", "", "", fmt.Errorf("invalid harness %q (expected agy or pi)", harness)
 	}
 	return harness, model, effort, nil
+}
+
+func applyProfileDefaults(harness, model, effort, profileHarness, profileModel, profileEffort, defaultHarness string) (string, string, string) {
+	effectiveProfileHarness := profileHarness
+	if effectiveProfileHarness == "" {
+		effectiveProfileHarness = defaultHarness
+	}
+	if harness == "" {
+		harness = effectiveProfileHarness
+	}
+	if harness == effectiveProfileHarness {
+		if model == "" {
+			model = profileModel
+		}
+		if effort == "" {
+			effort = profileEffort
+		}
+	}
+	return harness, model, effort
+}
+
+// ValidateStaffName reports whether name is a valid, non-reserved staff
+// identifier (ASCII letters, digits, '-' or '_', starting with an ASCII letter
+// or digit, and not matching the built-in targets "chief", "worker", or "human").
+func ValidateStaffName(name string) error {
+	if name == "" {
+		return fmt.Errorf("invalid staff name %q (expected ASCII letters, digits, '-' or '_', starting with letter or digit)", name)
+	}
+	for i := range len(name) {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return fmt.Errorf("invalid staff name %q (expected ASCII letters, digits, '-' or '_', starting with letter or digit)", name)
+			}
+			continue
+		}
+		if !isAlphaNum && c != '-' && c != '_' {
+			return fmt.Errorf("invalid staff name %q (expected ASCII letters, digits, '-' or '_', starting with letter or digit)", name)
+		}
+	}
+	switch strings.ToLower(name) {
+	case "chief", "worker", "human":
+		return fmt.Errorf("staff name %q is reserved", name)
+	}
+	return nil
 }
 
 func resolvePath(path, key string) (string, error) {
