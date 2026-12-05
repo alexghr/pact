@@ -213,6 +213,67 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			t.Fatalf("concurrent calls = %d, results = %+v", calls.Load(), results)
 		}
 	})
+
+	t.Run("close drains in-flight decision and rejects later calls", func(t *testing.T) {
+		var dismissCalls atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		h := NewHandler(Actions{
+			Dispatch: func(_ context.Context, _ DispatchRequest) (int64, error) {
+				close(entered)
+				<-release
+				return 99, nil
+			},
+			Dismiss: func(_ context.Context, _ string) error {
+				dismissCalls.Add(1)
+				return nil
+			},
+		})
+
+		dispatchDone := make(chan rpcToolResponse, 1)
+		go func() {
+			dispatchDone <- decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"brief":"Investigate"}}}`))
+		}()
+		<-entered
+
+		closeDone := make(chan struct{})
+		go func() {
+			h.Close()
+			close(closeDone)
+		}()
+
+		// Wait until Close marks the handler closed before verifying it still waits on dispatch.
+		deadline := time.After(2 * time.Second)
+		for {
+			resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"late"}}}`))
+			if len(resp.Result.Content) > 0 && strings.Contains(resp.Result.Content[0].Text, "ended") {
+				break
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("Close did not reject post-close call: %+v", resp)
+			case <-time.After(time.Millisecond):
+			}
+		}
+
+		select {
+		case <-closeDone:
+			t.Fatal("Close returned while dispatch callback was still in flight")
+		default:
+		}
+
+		close(release)
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not return after in-flight decision finished")
+		}
+
+		resp := <-dispatchDone
+		if resp.Result.IsError || !h.Decided() || dismissCalls.Load() != 0 {
+			t.Fatalf("dispatch=%+v decided=%v dismissCalls=%d", resp, h.Decided(), dismissCalls.Load())
+		}
+	})
 }
 
 // Exercise real pinned Pi calling the Chief MCP server over HTTP and receiving

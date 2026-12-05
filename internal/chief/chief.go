@@ -61,8 +61,10 @@ const (
 type Handler struct {
 	actions Actions
 
-	mu    sync.Mutex
-	state decisionState
+	mu       sync.Mutex
+	state    decisionState
+	closed   bool
+	inFlight sync.WaitGroup
 }
 
 func NewHandler(actions Actions) *Handler {
@@ -73,6 +75,15 @@ func (h *Handler) Decided() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.state == decisionCommitted
+}
+
+// Close rejects new decision calls and waits for any in-flight decision
+// callback to settle before returning.
+func (h *Handler) Close() {
+	h.mu.Lock()
+	h.closed = true
+	h.mu.Unlock()
+	h.inFlight.Wait()
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -241,6 +252,11 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 	}
 
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		writeToolResult(w, id, "triage has ended", true)
+		return
+	}
 	switch h.state {
 	case decisionCommitted:
 		h.mu.Unlock()
@@ -252,19 +268,33 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 		return
 	case decisionPending:
 		h.state = decisionInProgress
+		h.inFlight.Add(1)
 		h.mu.Unlock()
 	}
 
-	message, err := run(r.Context())
-	h.mu.Lock()
+	var (
+		message string
+		err     error
+	)
+	func() {
+		defer h.inFlight.Done()
+		committed := false
+		defer func() {
+			h.mu.Lock()
+			if committed {
+				h.state = decisionCommitted
+			} else {
+				h.state = decisionPending
+			}
+			h.mu.Unlock()
+		}()
+		message, err = run(r.Context())
+		committed = err == nil
+	}()
 	if err != nil {
-		h.state = decisionPending
-		h.mu.Unlock()
 		writeToolResult(w, id, err.Error(), true)
 		return
 	}
-	h.state = decisionCommitted
-	h.mu.Unlock()
 	writeToolResult(w, id, message, false)
 }
 

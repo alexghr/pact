@@ -192,19 +192,25 @@ func (s *Store) SetInboxEnabled(ctx context.Context, enabled bool) error {
 	return err
 }
 
-// ClaimInbox transitions the oldest queued item for target to running when the
-// scheduler is enabled and no other item for target is currently running.
-func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool, error) {
+// HasQueuedInbox reports whether target has a claimable queued item (the
+// scheduler is enabled and no item for target is currently running).
+func (s *Store) HasQueuedInbox(ctx context.Context, target string) (bool, error) {
 	switch target {
 	case InboxTargetChief, InboxTargetWorker:
 	default:
-		return InboxItem{}, false, fmt.Errorf("target %q cannot be claimed by a scheduler", target)
+		return false, fmt.Errorf("target %q cannot be claimed by a scheduler", target)
 	}
-
-	// Avoid taking SQLite's writer lock on idle scheduler ticks. Eligibility is
-	// rechecked inside the atomic UPDATE below.
 	var ready bool
 	err := s.db.QueryRowContext(ctx, "SELECT EXISTS("+nextInboxForTarget+")", target, target).Scan(&ready)
+	return ready, err
+}
+
+// ClaimInbox transitions the oldest queued item for target to running when the
+// scheduler is enabled and no other item for target is currently running.
+func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool, error) {
+	// Avoid taking SQLite's writer lock on idle scheduler ticks. Eligibility is
+	// rechecked inside the atomic UPDATE below.
+	ready, err := s.HasQueuedInbox(ctx, target)
 	if err != nil || !ready {
 		return InboxItem{}, false, err
 	}

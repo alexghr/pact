@@ -73,39 +73,16 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 	defer cancel()
 	var mu sync.Mutex
 	sessions := make(map[int64]*liveSession)
-	wakeWorker := make(chan struct{}, 1)
-	launchInboxSession := func(runCtx context.Context, _ config.HostConfig, opts session.Options, idleTimeout time.Duration) (inboxSessionRun, error) {
-		if opts.Workspace != "" {
-			if err := os.MkdirAll(opts.Workspace, 0o700); err != nil {
-				return inboxSessionRun{}, fmt.Errorf("create inbox workspace: %w", err)
-			}
-		}
-		mu.Lock()
-		run, err := session.New(runCtx, store, cfg.WorkspaceRoot, opts)
-		if err != nil {
-			mu.Unlock()
-			return inboxSessionRun{}, err
-		}
-		current := newLiveSession()
-		current.id = run.Record.ID
-		if idleTimeout > 0 {
-			current.idleTimeout = idleTimeout
-		}
-		sessions[current.id] = current
-		mu.Unlock()
-
-		workers.Go(func() { current.run(runCtx, run, docker.TerminalSize{Rows: 24, Cols: 80}) })
-		return inboxSessionRun{
-			Done: current.done,
-			Err: func() error {
-				current.mu.Lock()
-				defer current.mu.Unlock()
-				return current.err
-			},
-		}, nil
+	scheduler := inboxScheduler{
+		startupCfg: cfg,
+		store:      store,
+		mu:         &mu,
+		sessions:   sessions,
+		workers:    &workers,
+		wakeWorker: make(chan struct{}, 1),
 	}
-	workers.Go(func() { runChief(ctx, cfg, store, nil, wakeWorker, launchInboxSession) })
-	workers.Go(func() { runWorker(ctx, cfg, store, wakeWorker, launchInboxSession) })
+	workers.Go(func() { scheduler.runChief(ctx) })
+	workers.Go(func() { scheduler.runWorker(ctx) })
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	fmt.Fprintf(os.Stderr, "Pact daemon listening on %s\n", socket)
@@ -213,6 +190,37 @@ func provision(ctx context.Context, store *state.Store, root, defaultBackend str
 	sessions[current.id] = current
 	workers.Go(func() { current.run(ctx, run, req.Size) })
 	return current.id, current, nil
+}
+
+func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoot string, mu *sync.Mutex, sessions map[int64]*liveSession, workers *sync.WaitGroup, opts session.Options, idleTimeout time.Duration) (*liveSession, error) {
+	if err := runCtx.Err(); err != nil {
+		return nil, err
+	}
+	if opts.Workspace != "" {
+		if err := os.MkdirAll(opts.Workspace, 0o700); err != nil {
+			return nil, fmt.Errorf("create inbox workspace: %w", err)
+		}
+	}
+	mu.Lock()
+	if err := runCtx.Err(); err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	run, err := session.New(runCtx, store, workspaceRoot, opts)
+	if err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	current := newLiveSession()
+	current.id = run.Record.ID
+	if idleTimeout > 0 {
+		current.idleTimeout = idleTimeout
+	}
+	sessions[current.id] = current
+	mu.Unlock()
+
+	workers.Go(func() { current.run(runCtx, run, docker.TerminalSize{Rows: 24, Cols: 80}) })
+	return current, nil
 }
 
 func serveSetup(ctx context.Context, cfg config.HostConfig, workers *sync.WaitGroup, decoder *json.Decoder, encoder *json.Encoder, req request) {

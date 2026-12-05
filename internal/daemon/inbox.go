@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/alexghr/pact/internal/chief"
@@ -21,36 +22,45 @@ const (
 	recentInboxLimit   = 10
 )
 
-type inboxSessionRun struct {
-	Done <-chan struct{}
-	Err  func() error
+type inboxScheduler struct {
+	startupCfg config.HostConfig
+	store      *state.Store
+	mu         *sync.Mutex
+	sessions   map[int64]*liveSession
+	workers    *sync.WaitGroup
+	wakeChief  chan struct{}
+	wakeWorker chan struct{}
 }
-
-type inboxSessionLauncher func(ctx context.Context, cfg config.HostConfig, opts session.Options, idleTimeout time.Duration) (inboxSessionRun, error)
 
 // runChief claims and triages queued chief items one at a time on the Chief's
 // persistent workspace when a chief section is configured.
-func runChief(ctx context.Context, startupCfg config.HostConfig, store *state.Store, wakeChief, wakeWorker chan struct{}, launch inboxSessionLauncher) {
+func (s *inboxScheduler) runChief(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		loaded, err := loadInboxConfig(startupCfg)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "chief config: %v\n", err)
-		} else if loaded.Chief != nil {
-			item, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
-			if err != nil && ctx.Err() == nil {
-				fmt.Fprintf(os.Stderr, "chief claim inbox: %v\n", err)
-			}
-			if ok {
-				triageItem(ctx, loaded, store, item, wakeWorker, launch)
-				continue
+		ready, err := s.store.HasQueuedInbox(ctx, state.InboxTargetChief)
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "chief inbox query: %v\n", err)
+		}
+		if ready {
+			loaded, err := loadInboxConfig(s.startupCfg)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "chief config: %v\n", err)
+			} else if loaded.Chief != nil {
+				item, ok, err := s.store.ClaimInbox(ctx, state.InboxTargetChief)
+				if err != nil && ctx.Err() == nil {
+					fmt.Fprintf(os.Stderr, "chief claim inbox: %v\n", err)
+				}
+				if ok {
+					s.triageItem(ctx, loaded, item)
+					continue
+				}
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-wakeChief:
+		case <-s.wakeChief:
 		case <-ticker.C:
 		}
 	}
@@ -58,27 +68,33 @@ func runChief(ctx context.Context, startupCfg config.HostConfig, store *state.St
 
 // runWorker claims and executes queued worker items one at a time in fresh
 // managed workspaces.
-func runWorker(ctx context.Context, startupCfg config.HostConfig, store *state.Store, wakeWorker chan struct{}, launch inboxSessionLauncher) {
+func (s *inboxScheduler) runWorker(ctx context.Context) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		loaded, err := loadInboxConfig(startupCfg)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "worker config: %v\n", err)
-		} else {
-			item, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker)
-			if err != nil && ctx.Err() == nil {
-				fmt.Fprintf(os.Stderr, "worker claim inbox: %v\n", err)
-			}
-			if ok {
-				executeWorkerItem(ctx, loaded, store, item, launch)
-				continue
+		ready, err := s.store.HasQueuedInbox(ctx, state.InboxTargetWorker)
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "worker inbox query: %v\n", err)
+		}
+		if ready {
+			loaded, err := loadInboxConfig(s.startupCfg)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "worker config: %v\n", err)
+			} else {
+				item, ok, err := s.store.ClaimInbox(ctx, state.InboxTargetWorker)
+				if err != nil && ctx.Err() == nil {
+					fmt.Fprintf(os.Stderr, "worker claim inbox: %v\n", err)
+				}
+				if ok {
+					s.executeWorkerItem(ctx, loaded, item)
+					continue
+				}
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-wakeWorker:
+		case <-s.wakeWorker:
 		case <-ticker.C:
 		}
 	}
@@ -91,27 +107,55 @@ func loadInboxConfig(startupCfg config.HostConfig) (config.HostConfig, error) {
 	return validateSessionConfig(startupCfg, startupCfg.Path)
 }
 
-func triageItem(ctx context.Context, cfg config.HostConfig, store *state.Store, item state.InboxItem, wakeWorker chan struct{}, launch inboxSessionLauncher) {
+func (s *inboxScheduler) triageItem(ctx context.Context, cfg config.HostConfig, item state.InboxItem) {
+	handler, opts, err := s.prepareTriage(ctx, cfg, item)
+	if err != nil {
+		finishUndecidedTriage(ctx, ctx, s.store, item.ID, err)
+		return
+	}
+	defer handler.Close()
+
+	triageCtx, cancelTriage := context.WithTimeout(ctx, chiefTriageTimeout)
+	defer cancelTriage()
+
+	current, err := launchInboxSession(triageCtx, s.store, s.startupCfg.WorkspaceRoot, s.mu, s.sessions, s.workers, opts, chiefIdleTimeout)
+	if err != nil {
+		s.finishTriage(ctx, triageCtx, handler, item.ID, err)
+		return
+	}
+
+	<-current.done
+	current.mu.Lock()
+	runErr := current.err
+	current.mu.Unlock()
+	s.finishTriage(ctx, triageCtx, handler, item.ID, runErr)
+}
+
+func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfig, item state.InboxItem) (*chief.Handler, session.Options, error) {
 	chiefBackend, chiefModel, chiefEffort, err := cfg.ResolveTargetSettings(state.InboxTargetChief, item.Harness, item.Model, item.Effort)
 	if err != nil {
-		finishUndecidedTriage(ctx, ctx, store, item.ID, err)
-		return
+		return nil, session.Options{}, err
 	}
 	defaultWorkerBackend, _, _, err := cfg.ResolveTargetSettings(state.InboxTargetWorker, "", "", "")
 	if err != nil {
-		finishUndecidedTriage(ctx, ctx, store, item.ID, err)
-		return
+		return nil, session.Options{}, err
 	}
 
-	recent := recentInboxContext(ctx, store, item.ID, recentInboxLimit)
+	recent := recentInboxContext(ctx, s.store, item.ID, recentInboxLimit)
 
 	handler := chief.NewHandler(chief.Actions{
 		Dispatch: func(callCtx context.Context, req chief.DispatchRequest) (int64, error) {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if err := callCtx.Err(); err != nil {
+				return 0, err
+			}
 			backend, model, effort, err := cfg.ResolveTargetSettings(state.InboxTargetWorker, req.Harness, req.Model, req.Effort)
 			if err != nil {
 				return 0, err
 			}
-			childID, err := store.CompleteInboxAndEnqueue(callCtx, item.ID, state.EnqueueInboxItem{
+			childID, err := s.store.CompleteInboxAndEnqueue(ctx, item.ID, state.EnqueueInboxItem{
 				Target:  state.InboxTargetWorker,
 				Source:  state.InboxSourceChief,
 				Text:    req.Brief,
@@ -122,14 +166,26 @@ func triageItem(ctx context.Context, cfg config.HostConfig, store *state.Store, 
 			if err != nil {
 				return 0, err
 			}
-			signalWake(wakeWorker)
+			signalWake(s.wakeWorker)
 			return childID, nil
 		},
 		Dismiss: func(callCtx context.Context, reason string) error {
-			return store.FinishInboxItem(callCtx, item.ID, state.InboxStatusDismissed, reason)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := callCtx.Err(); err != nil {
+				return err
+			}
+			return s.store.FinishInboxItem(ctx, item.ID, state.InboxStatusDismissed, reason)
 		},
 		NeedsHumanInput: func(callCtx context.Context, reason string) (int64, error) {
-			return store.CompleteInboxAndEnqueue(callCtx, item.ID, state.EnqueueInboxItem{
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if err := callCtx.Err(); err != nil {
+				return 0, err
+			}
+			return s.store.CompleteInboxAndEnqueue(ctx, item.ID, state.EnqueueInboxItem{
 				Target: state.InboxTargetHuman,
 				Source: state.InboxSourceChief,
 				Text:   reason,
@@ -155,20 +211,17 @@ func triageItem(ctx context.Context, cfg config.HostConfig, store *state.Store, 
 		}, recent),
 		ExtraMCP: map[string]http.Handler{chief.MCPServerName: handler},
 	}
+	return handler, opts, nil
+}
 
-	triageCtx, cancelTriage := context.WithTimeout(ctx, chiefTriageTimeout)
-	defer cancelTriage()
-
-	run, err := launch(triageCtx, cfg, opts, chiefIdleTimeout)
-	if err != nil {
-		finishUndecidedTriage(ctx, triageCtx, store, item.ID, err)
+func (s *inboxScheduler) finishTriage(daemonCtx, triageCtx context.Context, handler *chief.Handler, itemID int64, runErr error) {
+	// Stop accepting new pact_chief calls and wait for any in-flight decision
+	// callback to settle before checking Decided or returning to Serve's WaitGroup.
+	handler.Close()
+	if handler.Decided() {
 		return
 	}
-
-	<-run.Done
-	if !handler.Decided() {
-		finishUndecidedTriage(ctx, triageCtx, store, item.ID, run.Err())
-	}
+	finishUndecidedTriage(daemonCtx, triageCtx, s.store, itemID, runErr)
 }
 
 func finishUndecidedTriage(daemonCtx, triageCtx context.Context, store *state.Store, itemID int64, runErr error) {
@@ -193,10 +246,10 @@ func finishUndecidedTriage(daemonCtx, triageCtx context.Context, store *state.St
 	}
 }
 
-func executeWorkerItem(ctx context.Context, cfg config.HostConfig, store *state.Store, item state.InboxItem, launch inboxSessionLauncher) {
+func (s *inboxScheduler) executeWorkerItem(ctx context.Context, cfg config.HostConfig, item state.InboxItem) {
 	backend, model, effort, err := cfg.ResolveTargetSettings(state.InboxTargetWorker, item.Harness, item.Model, item.Effort)
 	if err != nil {
-		finishWorkerItem(ctx, store, item.ID, err)
+		finishWorkerItem(ctx, s.store, item.ID, err)
 		return
 	}
 
@@ -210,14 +263,17 @@ func executeWorkerItem(ctx context.Context, cfg config.HostConfig, store *state.
 		ConfigPath:  cfg.Path,
 	}
 
-	run, err := launch(ctx, cfg, opts, 0)
+	current, err := launchInboxSession(ctx, s.store, s.startupCfg.WorkspaceRoot, s.mu, s.sessions, s.workers, opts, 0)
 	if err != nil {
-		finishWorkerItem(ctx, store, item.ID, err)
+		finishWorkerItem(ctx, s.store, item.ID, err)
 		return
 	}
 
-	<-run.Done
-	finishWorkerItem(ctx, store, item.ID, run.Err())
+	<-current.done
+	current.mu.Lock()
+	runErr := current.err
+	current.mu.Unlock()
+	finishWorkerItem(ctx, s.store, item.ID, runErr)
 }
 
 func finishWorkerItem(daemonCtx context.Context, store *state.Store, itemID int64, runErr error) {
