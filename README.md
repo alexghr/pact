@@ -25,13 +25,15 @@ same session to inspect startup errors or continue the conversation. The initial
 task is not replayed on resume or native navigation. Prompt text is task input,
 not a shell command. Ctrl-C reaches the harness. Ctrl-] only disconnects the terminal.
 
-Detached sessions (both Pi and Antigravity) shut down gracefully after 30
-continuous minutes of genuine idleness. Attached sessions, active work, and live
-approvals/dialogs are exempt; terminal silence alone is not idle. Workspace files
-and the saved conversation remain. Reopen a stopped session with `pact resume 42`;
-`pact attach 42` is live-only and gives the resume command if it has stopped.
-Opening never replays a prompt. `pact sessions show 42` exposes the stop reason
-and time.
+Detached manual and resumed sessions (both Pi and Antigravity) shut down
+gracefully after 30 continuous minutes of genuine idleness; automated inbox runs
+(Chief of Staff triage, anonymous `worker`, and named `staff` sessions) shut
+down after 3 seconds of idleness once their turn settles. Attached sessions,
+active work, and live approvals/dialogs are exempt; terminal silence alone is
+not idle. Workspace files and the saved conversation remain. Reopen a stopped
+session with `pact resume 42`; `pact attach 42` is live-only and gives the
+resume command if it has stopped. Opening never replays a prompt.
+`pact sessions show 42` exposes the stop reason and time.
 
 For Antigravity, with `./pact daemon` running, run `./pact setup agy` once to
 sign in and complete onboarding inside an isolated daemon-managed container,
@@ -183,7 +185,9 @@ When `staff` is configured:
   `model`, or `effort`). `dispatch` queues a child inbox item targeting that
   staff member (`target = "<name>"`).
 - Different staff members execute concurrently, while items for the same staff
-  member run strictly FIFO one at a time in their persistent workspace.
+  member run strictly FIFO one at a time in their persistent workspace; each
+  automated run shuts down after 3 seconds of idleness once its turn settles,
+  freeing its container and unblocking queued items for that staff member.
 - Dispatches create ordinary resumable Pact sessions so `pact attach ID` and
   `pact resume ID` work as usual. Starting `pact -w` or resuming a different
   stopped session on a busy staff workspace is rejected, and any live manual or

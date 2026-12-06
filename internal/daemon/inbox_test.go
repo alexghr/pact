@@ -20,6 +20,8 @@ import (
 
 	"github.com/alexghr/pact/internal/chief"
 	"github.com/alexghr/pact/internal/config"
+	"github.com/alexghr/pact/internal/docker"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/hostbridge"
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
@@ -1189,4 +1191,245 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 			t.Fatalf("daemon runStaff did not launch queued staff item: %+v", gotQueued)
 		}
 	})
+}
+
+func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
+	ctx := t.Context()
+	base := t.TempDir()
+	chiefWorkspace := filepath.Join(base, "chief")
+	bobWorkspace := filepath.Join(base, "bob")
+	manualWorkspace := filepath.Join(base, "manual")
+	for _, dir := range []string{chiefWorkspace, bobWorkspace, manualWorkspace} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	configPath, cfg, store := newInboxTestEnv(t, &config.Chief{Harness: "pi", Workspace: chiefWorkspace})
+	cfg.Staff = map[string]config.Staff{
+		"bob": {Harness: "pi", Workspace: bobWorkspace},
+	}
+	writeHostConfig(t, configPath, cfg)
+	loadedCfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetInboxEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+
+	type startedRun struct {
+		live   *liveSession
+		record state.Session
+	}
+	started := make(chan startedRun, 8)
+	var managedSeq int
+	var managedMu sync.Mutex
+
+	origNew, origRestore, origStart := newSessionRun, restoreSessionRun, startLiveSession
+	t.Cleanup(func() {
+		newSessionRun, restoreSessionRun, startLiveSession = origNew, origRestore, origStart
+	})
+
+	newSessionRun = func(runCtx context.Context, st *state.Store, root string, opts session.Options) (*session.Session, error) {
+		ws := opts.Workspace
+		managed := ws == ""
+		if managed {
+			managedMu.Lock()
+			managedSeq++
+			ws = filepath.Join(root, fmt.Sprintf("managed-%d", managedSeq))
+			managedMu.Unlock()
+			if err := os.MkdirAll(ws, 0o700); err != nil {
+				return nil, err
+			}
+		}
+		canonical, err := config.CanonicalPath(ws)
+		if err != nil {
+			return nil, err
+		}
+		saved, err := st.CreateSession(runCtx, state.Workspace{Path: canonical, Managed: managed, Status: "ready"}, state.Session{
+			Backend: opts.Backend, Title: opts.Title,
+			Settings: state.Settings{Model: opts.Model, Effort: opts.Effort},
+		}, opts.InboxItemID)
+		if err != nil {
+			return nil, err
+		}
+		return &session.Session{Record: saved}, nil
+	}
+	restoreSessionRun = func(runCtx context.Context, st *state.Store, id int64, _ string) (*session.Session, error) {
+		saved, err := st.Session(runCtx, id)
+		if err != nil {
+			return nil, err
+		}
+		execID, err := st.CreateExecution(runCtx, saved.ID, saved.Settings)
+		if err != nil {
+			return nil, err
+		}
+		saved.ExecutionID = execID
+		return &session.Session{Record: saved}, nil
+	}
+	startLiveSession = func(s *liveSession, runCtx context.Context, run *session.Session, _ docker.TerminalSize) {
+		_ = store.StartExecution(runCtx, run.Record.ExecutionID)
+		started <- startedRun{live: s, record: run.Record}
+		select {
+		case <-s.shutdown:
+		case <-runCtx.Done():
+		}
+		s.mu.Lock()
+		stopReason := ""
+		if s.stopping {
+			stopReason = "detachedIdle"
+		}
+		if s.checkTimer != nil {
+			s.checkTimer.Stop()
+		}
+		s.mu.Unlock()
+		_ = store.FinishExecution(context.Background(), run.Record.ExecutionID, state.Succeeded, 0, "", stopReason)
+		s.mu.Lock()
+		close(s.done)
+		s.mu.Unlock()
+		if s.onDone != nil {
+			s.onDone()
+		}
+	}
+
+	scheduler := newTestInboxScheduler(loadedCfg, store)
+	runCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(func() {
+		cancel()
+		scheduler.workers.Wait()
+	})
+
+	awaitStarted := func(label string) startedRun {
+		t.Helper()
+		select {
+		case run := <-started:
+			return run
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s session did not start", label)
+			return startedRun{}
+		}
+	}
+	assertIdleWindow := func(label string, s *liveSession, wantAutomated bool) {
+		t.Helper()
+		ctrl, err := s.report(harness.Activity{Sequence: 1, Revision: 1, State: "idle"})
+		if err != nil || ctrl.Shutdown {
+			t.Fatalf("%s initial idle report = (%+v, %v), want no shutdown", label, ctrl, err)
+		}
+		s.mu.Lock()
+		s.idleSince = s.idleSince.Add(-automatedIdleTimeout)
+		s.mu.Unlock()
+		ctrl, err = s.report(harness.Activity{Sequence: 2, Revision: 1, State: "idle"})
+		if err != nil || ctrl.Shutdown != wantAutomated {
+			t.Fatalf("%s idle report after %s = (%+v, %v), want shutdown=%v", label, automatedIdleTimeout, ctrl, err, wantAutomated)
+		}
+		seq := uint64(3)
+		if !wantAutomated {
+			s.mu.Lock()
+			s.idleSince = s.idleSince.Add(-manualIdleTimeout)
+			s.mu.Unlock()
+			ctrl, err = s.report(harness.Activity{Sequence: seq, Revision: 1, State: "idle"})
+			if err != nil || !ctrl.Shutdown {
+				t.Fatalf("%s idle report after %s = (%+v, %v), want shutdown=true", label, manualIdleTimeout, ctrl, err)
+			}
+			seq++
+		}
+		if _, err := s.report(harness.Activity{Sequence: seq, Revision: 1, State: "stopping"}); err != nil {
+			t.Fatalf("%s stopping ack: %v", label, err)
+		}
+	}
+
+	// 1. Chief triage (launchInboxSession) uses automatedIdleTimeout.
+	chiefItem := claimChiefInbox(t, ctx, store, "Check idle shutdown")
+	chiefDone := make(chan struct{})
+	go func() {
+		defer close(chiefDone)
+		scheduler.triageItem(runCtx, loadedCfg, chiefItem)
+	}()
+	chiefRun := awaitStarted("chief")
+	assertIdleWindow("chief", chiefRun.live, true)
+	<-chiefDone
+	if sess, err := store.Session(ctx, chiefRun.record.ID); err != nil || sess.StopReason != "detachedIdle" {
+		t.Fatalf("chief session = (%+v, %v), want stopReason detachedIdle", sess, err)
+	}
+
+	// 2. Anonymous worker (executeWorkerItem -> launchInboxSession) uses automatedIdleTimeout.
+	workerID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: state.InboxTargetWorker, Source: state.InboxSourceManual, Text: "Worker idle test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerItem, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker)
+	if err != nil || !ok || workerItem.ID != workerID {
+		t.Fatalf("ClaimInbox(worker) = (%+v, %v, %v)", workerItem, ok, err)
+	}
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		scheduler.executeWorkerItem(runCtx, loadedCfg, workerItem)
+	}()
+	workerRun := awaitStarted("worker")
+	assertIdleWindow("worker", workerRun.live, true)
+	<-workerDone
+	if got, err := store.InboxItem(ctx, workerID); err != nil || got.Status != state.InboxStatusCompleted {
+		t.Fatalf("worker item = (%+v, %v), want completed", got, err)
+	}
+	if sess, err := store.Session(ctx, workerRun.record.ID); err != nil || sess.StopReason != "detachedIdle" {
+		t.Fatalf("worker session = (%+v, %v), want stopReason detachedIdle", sess, err)
+	}
+
+	// 3. Named staff (runStaff -> executeStaffItem -> launchInboxSession) uses
+	//    automatedIdleTimeout and unblocks queued same-staff work on idle shutdown.
+	bob1, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceChief, Text: "Staff task 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob2, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceChief, Text: "Staff task 2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler.workers.Go(func() { scheduler.runStaff(runCtx) })
+
+	bob1Run := awaitStarted("staff bob1")
+	if got2, err := store.InboxItem(ctx, bob2); err != nil || got2.Status != state.InboxStatusQueued {
+		t.Fatalf("bob2 status while bob1 live = (%+v, %v), want queued", got2, err)
+	}
+	assertIdleWindow("staff bob1", bob1Run.live, true)
+
+	bob2Run := awaitStarted("staff bob2")
+	assertIdleWindow("staff bob2", bob2Run.live, true)
+
+	for _, id := range []int64{bob1, bob2} {
+		got := awaitInboxStatus(t, ctx, store, id, state.InboxStatusCompleted)
+		if sess, err := store.Session(ctx, got.SessionID); err != nil || sess.StopReason != "detachedIdle" {
+			t.Fatalf("staff item %d session = (%+v, %v), want detachedIdle", id, sess, err)
+		}
+	}
+
+	// 4. Manual start and cold resume via provision keep manualIdleTimeout (30m).
+	scheduler.mu.Lock()
+	manualID, _, err := provision(runCtx, store, loadedCfg, loadedCfg, scheduler.sessions, scheduler.workers, request{
+		Options: &session.Options{Workspace: manualWorkspace, Backend: "pi", ConfigPath: configPath},
+		Detach:  true,
+	}, nil)
+	scheduler.mu.Unlock()
+	if err != nil {
+		t.Fatalf("provision manual: %v", err)
+	}
+	manualRun := awaitStarted("manual")
+	assertIdleWindow("manual", manualRun.live, false)
+	<-manualRun.live.done
+
+	scheduler.mu.Lock()
+	resumedID, _, err := provision(runCtx, store, loadedCfg, loadedCfg, scheduler.sessions, scheduler.workers, request{
+		ResumeID:   &manualID,
+		ConfigPath: configPath,
+		Detach:     true,
+	}, nil)
+	scheduler.mu.Unlock()
+	if err != nil || resumedID != manualID {
+		t.Fatalf("provision resume = (%d, %v), want %d", resumedID, err, manualID)
+	}
+	resumedRun := awaitStarted("resumed")
+	assertIdleWindow("resumed", resumedRun.live, false)
+	<-resumedRun.live.done
 }

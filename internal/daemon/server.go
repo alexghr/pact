@@ -194,7 +194,7 @@ func provision(ctx context.Context, store *state.Store, daemonCfg, requested con
 				}
 			}
 		}
-		run, err = session.New(ctx, store, daemonCfg.WorkspaceRoot, options)
+		run, err = newSessionRun(ctx, store, daemonCfg.WorkspaceRoot, options)
 	case req.ResumeID != nil:
 		saved, current, lookupErr := resumeTarget(ctx, store, sessions, *req.ResumeID)
 		if lookupErr != nil || current != nil {
@@ -209,7 +209,7 @@ func provision(ctx context.Context, store *state.Store, daemonCfg, requested con
 				return 0, nil, busyErr
 			}
 		}
-		run, err = session.Restore(ctx, store, saved.ID, req.ConfigPath)
+		run, err = restoreSessionRun(ctx, store, saved.ID, req.ConfigPath)
 	default:
 		return req.SessionID, sessions[req.SessionID], nil
 	}
@@ -221,7 +221,7 @@ func provision(ctx context.Context, store *state.Store, daemonCfg, requested con
 	current.workspace = run.Record.Workspace
 	current.onDone = onDone
 	sessions[current.id] = current
-	workers.Go(func() { current.run(ctx, run, req.Size) })
+	workers.Go(func() { startLiveSession(current, ctx, run, req.Size) })
 	return current.id, current, nil
 }
 
@@ -232,7 +232,7 @@ func resolveStaffConfig(daemonCfg, requested config.HostConfig) (config.HostConf
 	return loadInboxConfig(daemonCfg)
 }
 
-func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoot string, mu *sync.Mutex, sessions map[int64]*liveSession, workers *sync.WaitGroup, opts session.Options, idleTimeout time.Duration) (*liveSession, error) {
+func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoot string, mu *sync.Mutex, sessions map[int64]*liveSession, workers *sync.WaitGroup, opts session.Options) (*liveSession, error) {
 	if err := runCtx.Err(); err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoo
 		mu.Unlock()
 		return nil, err
 	}
-	run, err := session.New(runCtx, store, workspaceRoot, opts)
+	run, err := newSessionRun(runCtx, store, workspaceRoot, opts)
 	if err != nil {
 		mu.Unlock()
 		return nil, err
@@ -254,13 +254,11 @@ func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoo
 	current := newLiveSession()
 	current.id = run.Record.ID
 	current.workspace = run.Record.Workspace
-	if idleTimeout > 0 {
-		current.idleTimeout = idleTimeout
-	}
+	current.idleTimeout = automatedIdleTimeout
 	sessions[current.id] = current
 	mu.Unlock()
 
-	workers.Go(func() { current.run(runCtx, run, docker.TerminalSize{Rows: 24, Cols: 80}) })
+	workers.Go(func() { startLiveSession(current, runCtx, run, docker.TerminalSize{Rows: 24, Cols: 80}) })
 	return current, nil
 }
 
@@ -425,10 +423,21 @@ type liveSession struct {
 	shutdown        chan struct{}
 }
 
+const (
+	manualIdleTimeout    = 30 * time.Minute
+	automatedIdleTimeout = 3 * time.Second
+)
+
+var (
+	newSessionRun     = session.New
+	restoreSessionRun = session.Restore
+	startLiveSession  = (*liveSession).run
+)
+
 func newLiveSession() *liveSession {
 	return &liveSession{
 		input: make(chan []byte, 64), done: make(chan struct{}), shutdown: make(chan struct{}),
-		idleTimeout: 30 * time.Minute, shutdownTimeout: 20 * time.Second,
+		idleTimeout: manualIdleTimeout, shutdownTimeout: 20 * time.Second,
 	}
 }
 

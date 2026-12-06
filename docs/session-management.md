@@ -97,7 +97,10 @@ delegations and retries to their parent item). Each row has a `target`
 `pact` / `pact start` sessions do not touch `inbox_items`.
 
 When `inbox_scheduler.enabled` is set (`pact inbox enable`), the daemon runs
-independent per-target schedulers (at most one `running` item per target):
+independent per-target schedulers (at most one `running` item per target). All
+automated inbox sessions launched by these schedulers (`chief`, `worker`, and
+named `staff`) use a 3-second detached idle shutdown window once their turn
+settles so containers are removed and per-target queues advance promptly:
 
 1. **Chief scheduler (`target = "chief"`)**: When `chief` is configured in
    `config.json` (reloaded only when a claimable `chief` item is queued), claims
@@ -107,9 +110,8 @@ independent per-target schedulers (at most one `running` item per target):
    or `chief.workspace`). Each run receives the appended Chief system prompt
    (`--append-system-prompt` for Pi or combined `GEMINI.md` for Antigravity),
    the item text plus live staff roster (when `staff` is configured) and recent
-   inbox context, a short detached idle shutdown window, and a private
-   `pact_chief` MCP server on `/harness/pact_chief`. The Chief calls at most one
-   tool:
+   inbox context, and a private `pact_chief` MCP server on `/harness/pact_chief`.
+   The Chief calls at most one tool:
    - `dispatch`: validates and resolves target settings (`defaultHarness` or
      staff defaults plus optional `harness`, `model`, `effort`; overriding
      `harness` drops incompatible profile `model`/`effort`), atomically marks
@@ -162,11 +164,12 @@ independent per-target schedulers (at most one `running` item per target):
 
 ## Detached idle shutdown
 
-The daemon stops an execution after 30 continuous minutes both detached and
-semantically idle. Attachment, new work, pending host calls (including approvals),
-and unknown activity reset eligibility. A completed answer waiting for ordinary
-input is idle, whether or not the operator has read it. Terminal output and
-catalogue update times are not activity signals.
+The daemon stops manual and resumed executions after 30 continuous minutes both
+detached and semantically idle (3 seconds for automated inbox executions:
+`chief`, `worker`, and named `staff`). Attachment, new work, pending host calls
+(including approvals), and unknown activity reset eligibility. A completed
+answer waiting for ordinary input is idle, whether or not the operator has read
+it. Terminal output and catalogue update times are not activity signals.
 
 Each Pi and Antigravity execution has its own private `/harness/activity` handler.
 Ordered native reports carry a work revision, so a missed busy report still resets the interval
