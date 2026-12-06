@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -39,10 +41,59 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 		}
 	}
 	close(current.done)
+	// Before FinishExecution commits, resume and attach must reject the unowned run
+	// even while the finished liveSession remains in the in-memory registry.
+	if _, _, err := resumeTarget(t.Context(), store, sessions, saved.ID); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {
+		t.Fatalf("resume with unfinished execution = %v, want unconfirmed stop", err)
+	}
+	if _, live, err := provision(t.Context(), store, config.HostConfig{}, config.HostConfig{}, sessions, nil, request{SessionID: saved.ID}, nil); err != nil || live != nil {
+		t.Fatalf("attach with finished liveSession = (%p, %v), want (nil, nil)", live, err)
+	}
+	if err := closedSessionError(t.Context(), store, saved.ID); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {
+		t.Fatalf("attach with unfinished execution = %v, want unconfirmed stop", err)
+	}
+
+	if err := store.FinishExecution(t.Context(), saved.ExecutionID, state.Succeeded, 0, "", ""); err != nil {
+		t.Fatal(err)
+	}
 	for _, owned := range []map[int64]*liveSession{sessions, nil} {
 		selected, live, err := resumeTarget(t.Context(), store, owned, saved.ID)
 		if err != nil || selected.ID != saved.ID || live != nil {
 			t.Fatalf("completed or previously owned session cannot restore: %+v, %p, %v", selected, live, err)
+		}
+	}
+
+	// An older stopUnconfirmed execution behind a newer succeeded execution must
+	// still block both resume and attach, surface the blocking execution ID and
+	// error detail, and omit restart advice when runtime metadata is missing.
+	older, err := store.CreateSession(t.Context(), state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawDB, err := sql.Open("sqlite3", store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.ExecContext(t.Context(), "UPDATE executions SET docker_engine = NULL, status = 'stopUnconfirmed', error = 'legacy run' WHERE id = ?", older.ExecutionID); err != nil {
+		t.Fatal(err)
+	}
+	newerExec, err := store.CreateExecution(t.Context(), older.ID, older.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(t.Context(), newerExec, state.Succeeded, 0, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for name, checkErr := range map[string]error{
+		"resume": func() error { _, _, err := resumeTarget(t.Context(), store, nil, older.ID); return err }(),
+		"attach": closedSessionError(t.Context(), store, older.ID),
+	} {
+		if checkErr == nil || !strings.Contains(checkErr.Error(), "unconfirmed stop") ||
+			!strings.Contains(checkErr.Error(), fmt.Sprintf("execution %d", older.ExecutionID)) ||
+			!strings.Contains(checkErr.Error(), "legacy run") ||
+			strings.Contains(checkErr.Error(), "restarting the daemon") {
+			t.Fatalf("%s with older pre-tracking stopUnconfirmed = %v", name, checkErr)
 		}
 	}
 }
@@ -136,7 +187,17 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 
 func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	cfg := config.HostConfig{DatabasePath: filepath.Join(t.TempDir(), "catalogue.db")}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	if err := config.InitEmptyConfig(configPath); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := t.Context()
 	store, err := session.OpenStore(ctx, cfg.DatabasePath)
 	if err != nil {
@@ -156,6 +217,14 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unstartedID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+		Target: "bob",
+		Source: state.InboxSourceManual,
+		Text:   "Compare previous build timings.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	queuedID, err := store.AddManualSignal(ctx, "A second build was also slow.", "")
 	if err != nil {
 		t.Fatal(err)
@@ -169,23 +238,89 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	if _, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker); err != nil || !ok {
 		t.Fatalf("claim worker: %v, %v", ok, err)
 	}
+	if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
+		t.Fatalf("claim bob: %v, %v", ok, err)
+	}
+
+	// A launched worker and a run that never crossed the start boundary both
+	// look unfinished in the catalogue, but only the former may still be live.
+	workerSess, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, workerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordExecutionRuntime(ctx, workerSess.ExecutionID, "old-engine", strings.Repeat("a", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartExecution(ctx, workerSess.ExecutionID); err != nil {
+		t.Fatal(err)
+	}
+	unstartedSess, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, unstartedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetInboxEnabled(ctx, false); err != nil {
+		t.Fatal(err)
+	}
 
 	socket, stop := serveTestDaemon(t, cfg)
 
-	// Daemon startup marks previously running items interrupted and leaves queued items intact.
+	for id, want := range map[int64]state.ExecutionStatus{
+		workerSess.ID:    state.StopUnconfirmed,
+		unstartedSess.ID: state.Interrupted,
+	} {
+		run, err := store.Session(ctx, id)
+		if err != nil || run.Status != string(want) || run.Error == "" {
+			t.Fatalf("session %d after startup: %+v, %v", id, run, err)
+		}
+	}
+
+	// Both resume and attach over the daemon socket reject a stopUnconfirmed session.
+	send := func(req request) response {
+		t.Helper()
+		conn, err := net.Dial("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var reply response
+		if err := json.NewDecoder(conn).Decode(&reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	if reply := send(request{ResumeID: &workerSess.ID, ConfigPath: configPath, Detach: true}); !strings.Contains(reply.Error, "unconfirmed stop") {
+		t.Fatalf("resume of possibly live worker: %+v", reply)
+	}
+	if reply := send(request{SessionID: workerSess.ID}); !strings.Contains(reply.Error, "unconfirmed stop") {
+		t.Fatalf("attach of possibly live worker: %+v", reply)
+	}
+
+	// Unlinked and confirmed-stopped items become interrupted; the unverifiable
+	// worker stays running to keep its target queue blocked.
 	for id, want := range map[int64]string{
-		chiefID:  state.InboxStatusInterrupted,
-		workerID: state.InboxStatusInterrupted,
-		queuedID: state.InboxStatusQueued,
+		chiefID:     state.InboxStatusInterrupted,
+		workerID:    state.InboxStatusRunning,
+		unstartedID: state.InboxStatusInterrupted,
+		queuedID:    state.InboxStatusQueued,
 	} {
 		item, err := store.InboxItem(ctx, id)
 		if err != nil || item.Status != want {
 			t.Fatalf("after startup want %s: %+v, %v", want, item, err)
 		}
 	}
+	if _, err := store.RetryInbox(ctx, workerID); err == nil {
+		t.Fatal("unconfirmed running worker item must not be retryable")
+	}
 
-	// Claim a fresh item while the daemon owns the catalogue. A second daemon in
-	// another runtime directory must fail to lock and leave the active item untouched.
+	// Re-enable inbox and claim a fresh item while the daemon owns the catalogue.
+	// A second daemon in another runtime directory must fail to lock and leave it untouched.
+	if err := store.SetInboxEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
 	claimed, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
 	if err != nil || !ok || claimed.ID != queuedID {
 		t.Fatalf("claim queued chief item: %+v, %v, %v", claimed, ok, err)
@@ -202,9 +337,20 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 		t.Fatalf("second daemon changed an active item: %+v, %v", item, err)
 	}
 
+	// Confirming the old worker container stopped transitions the item to interrupted.
+	if err := store.RecoverExecution(ctx, workerSess.ExecutionID, true, "agent container is gone"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.InboxItem(ctx, workerID); err != nil || got.Status != state.InboxStatusInterrupted {
+		t.Fatalf("worker item after confirmed stop = (%+v, %v)", got, err)
+	}
+
 	// A killed daemon leaves its socket on disk without a listener; restarting
 	// cleans up the stale socket and recovers running items.
 	stop()
+	if err := store.SetInboxEnabled(ctx, false); err != nil {
+		t.Fatal(err)
+	}
 	old, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)

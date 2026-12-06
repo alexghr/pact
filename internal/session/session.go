@@ -283,10 +283,16 @@ func runAgentCommand(ctx context.Context, image string, nix Nix, configure func(
 }
 
 func (s *Session) runContainer(ctx context.Context, config docker.ContainerConfig, terminal Terminal) error {
-	var err error
+	engine, err := docker.EngineID(ctx)
+	if err != nil {
+		return err
+	}
 	s.containerID, err = docker.CreateContainer(ctx, config)
 	if err != nil {
 		return err
+	}
+	if err := s.store.RecordExecutionRuntime(ctx, s.Record.ExecutionID, engine, s.containerID); err != nil {
+		return fmt.Errorf("record agent container: %w", err)
 	}
 	s.started, err = docker.AttachTerminal(ctx, s.containerID, terminal.Streams, terminal.Size, func() error {
 		if err := s.store.StartExecution(ctx, s.Record.ExecutionID); err != nil {

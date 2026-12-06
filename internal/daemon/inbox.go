@@ -167,11 +167,23 @@ func (s *inboxScheduler) drainQueuedStaff(ctx context.Context) bool {
 			continue
 		}
 
-		// Serialize live-workspace check with ClaimInbox under the daemon
-		// registry lock so manual -w / resume cannot race onto the same
-		// staff workspace while an inbox item is being claimed.
+		// Serialize live-workspace and unconfirmed-stop checks with ClaimInbox
+		// under the daemon registry lock so manual -w / resume cannot race onto
+		// the same staff workspace while an inbox item is being claimed.
 		s.mu.Lock()
 		if activeWorkspaceSession(s.sessions, canonical) != 0 {
+			s.mu.Unlock()
+			continue
+		}
+		unconfirmedID, unconfirmedErr := s.store.UnconfirmedWorkspaceSession(ctx, canonical)
+		if unconfirmedErr != nil {
+			s.mu.Unlock()
+			if ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "staff unconfirmed workspace check %q: %v\n", target, unconfirmedErr)
+			}
+			continue
+		}
+		if unconfirmedID != 0 {
 			s.mu.Unlock()
 			continue
 		}
@@ -365,6 +377,13 @@ func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostCo
 				entry.ActiveSessionID = liveID
 				if sess, err := s.store.Session(ctx, liveID); err == nil {
 					entry.ActiveBrief = sess.Title
+				}
+			}
+			if !entry.Busy {
+				if unconfirmedID, err := s.store.UnconfirmedWorkspaceSession(ctx, canonical); err == nil && unconfirmedID != 0 {
+					entry.Busy = true
+					entry.ActiveSessionID = unconfirmedID
+					entry.ActiveBrief = "unconfirmed previous stop"
 				}
 			}
 		}

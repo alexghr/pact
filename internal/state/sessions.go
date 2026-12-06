@@ -69,7 +69,7 @@ func (s *Store) CreateSession(ctx context.Context, workspace Workspace, session 
 		return Session{}, fmt.Errorf("read session ID: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
-		"INSERT INTO executions(session_id, settings, status, created_at) VALUES(?, ?, 'starting', ?)",
+		"INSERT INTO executions(session_id, settings, status, created_at, docker_engine) VALUES(?, ?, 'starting', ?, '')",
 		session.ID, string(settings), now,
 	); err != nil {
 		return Session{}, fmt.Errorf("record execution: %w", err)
@@ -99,8 +99,8 @@ func (s *Store) CreateExecution(ctx context.Context, sessionID int64, settings S
 	if err != nil {
 		return 0, err
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO executions(session_id, settings, status, created_at)
-		VALUES (?, ?, 'starting', ?)`, sessionID, string(encoded), time.Now().UnixMilli())
+	result, err := s.db.ExecContext(ctx, `INSERT INTO executions(session_id, settings, status, created_at, docker_engine)
+		VALUES (?, ?, 'starting', ?, '')`, sessionID, string(encoded), time.Now().UnixMilli())
 	if err != nil {
 		return 0, fmt.Errorf("record execution: %w", err)
 	}
@@ -131,12 +131,25 @@ func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionS
 	}
 	// Worker and staff items follow execution exit directly; chief items
 	// transition through their MCP decision or the chief scheduler's post-turn check.
-	inboxStatus := InboxStatusFailed
+	// Keep any linked running item blocked when container removal is unconfirmed.
+	var inboxStatus string
 	switch status {
 	case Succeeded:
 		inboxStatus = InboxStatusCompleted
 	case Interrupted:
 		inboxStatus = InboxStatusInterrupted
+	case Failed, StartupFailed:
+		inboxStatus = InboxStatusFailed
+	case StopUnconfirmed:
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE inbox_items SET detail = ?
+			WHERE execution_id = ? AND status = 'running'
+		`, message, id); err != nil {
+			return err
+		}
+		return tx.Commit()
+	default:
+		inboxStatus = InboxStatusFailed
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE inbox_items SET status = ?, detail = ?

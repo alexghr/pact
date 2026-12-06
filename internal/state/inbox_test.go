@@ -347,6 +347,12 @@ func TestUpgradeMigratesInboxToTargetModel(t *testing.T) {
 	if err != nil || child.ParentID != 4 {
 		t.Fatalf("child after migration = %+v, %v", child, err)
 	}
+	// Pre-tracking execution 11 must have NULL docker_engine so startup
+	// recovery does not mistake it for an unstarted run.
+	unfinished, err := store.UnfinishedExecutions(ctx)
+	if err != nil || len(unfinished) != 1 || unfinished[0].ID != 11 || unfinished[0].Engine.Valid || unfinished[0].ContainerID != "" {
+		t.Fatalf("migrated unfinished executions = (%+v, %v)", unfinished, err)
+	}
 }
 
 func TestInboxNamedStaffTargets(t *testing.T) {
@@ -446,5 +452,152 @@ func TestInboxNamedStaffTargets(t *testing.T) {
 		active[0].ID != lexy1 || active[0].Status != InboxStatusQueued ||
 		active[1].ID != bob2 || active[1].Status != InboxStatusQueued {
 		t.Fatalf("ActiveStaffInboxItems after bob1 done = (%+v, %v)", active, err)
+	}
+}
+
+func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "store.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.SetInboxEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unlinked running chief item, launched unverifiable worker item,
+	//    unstarted staff item, and already-finished chief execution item.
+	unlinkedChief, err := store.AddManualSignal(ctx, "Unlinked chief", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimInbox(ctx, InboxTargetChief); err != nil || !ok {
+		t.Fatalf("claim chief: %v, %v", ok, err)
+	}
+
+	worker1, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: InboxTargetWorker, Text: "Worker 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker2, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: InboxTargetWorker, Text: "Worker 2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimInbox(ctx, InboxTargetWorker); err != nil || !ok {
+		t.Fatalf("claim worker1: %v, %v", ok, err)
+	}
+	workerWorkspace := t.TempDir()
+	workerSess, err := store.CreateSession(ctx, Workspace{Path: workerWorkspace, Status: "ready"}, Session{Backend: "pi"}, worker1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordExecutionRuntime(ctx, workerSess.ExecutionID, "engine-a", "container-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartExecution(ctx, workerSess.ExecutionID); err != nil {
+		t.Fatal(err)
+	}
+
+	bob1, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Text: "Bob 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob2, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Text: "Bob 2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
+		t.Fatalf("claim bob1: %v, %v", ok, err)
+	}
+	bobSess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "pi"}, bob1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unconfirmed recovery keeps worker1 running/blocked; confirmed stop interrupts bob1 and unblocks bob2.
+	if err := store.RecoverExecution(ctx, workerSess.ExecutionID, false, "container may still run"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecoverExecution(ctx, bobSess.ExecutionID, true, "daemon stopped before starting"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecoverInbox(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	gotChief, err := store.InboxItem(ctx, unlinkedChief)
+	if err != nil || gotChief.Status != InboxStatusInterrupted {
+		t.Fatalf("unlinked chief after RecoverInbox = (%+v, %v)", gotChief, err)
+	}
+	gotWorker1, err := store.InboxItem(ctx, worker1)
+	if err != nil || gotWorker1.Status != InboxStatusRunning || gotWorker1.Detail != "container may still run" {
+		t.Fatalf("unconfirmed worker1 after RecoverInbox = (%+v, %v)", gotWorker1, err)
+	}
+	if _, ok, err := store.ClaimInbox(ctx, InboxTargetWorker); err != nil || ok {
+		t.Fatalf("unconfirmed worker1 did not block worker2: ok=%v err=%v", ok, err)
+	}
+	if _, err := store.RetryInbox(ctx, worker1); err == nil {
+		t.Fatal("running unconfirmed worker1 must not be retryable")
+	}
+	if unconfirmedID, err := store.UnconfirmedWorkspaceSession(ctx, workerWorkspace); err != nil || unconfirmedID != workerSess.ID {
+		t.Fatalf("UnconfirmedWorkspaceSession = (%d, %v), want %d", unconfirmedID, err, workerSess.ID)
+	}
+
+	gotBob1, err := store.InboxItem(ctx, bob1)
+	if err != nil || gotBob1.Status != InboxStatusInterrupted || gotBob1.Detail != "daemon stopped before starting" {
+		t.Fatalf("confirmed stopped bob1 = (%+v, %v)", gotBob1, err)
+	}
+	if claimedBob2, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok || claimedBob2.ID != bob2 {
+		t.Fatalf("bob2 not unblocked after confirmed stop: (%+v, %v, %v)", claimedBob2, ok, err)
+	}
+
+	// Confirming worker1 later transitions both execution and inbox item to interrupted and unblocks worker2.
+	if err := store.RecoverExecution(ctx, workerSess.ExecutionID, true, "agent container is gone"); err != nil {
+		t.Fatal(err)
+	}
+	gotWorker1, err = store.InboxItem(ctx, worker1)
+	if err != nil || gotWorker1.Status != InboxStatusInterrupted || gotWorker1.Detail != "agent container is gone" {
+		t.Fatalf("worker1 after confirmed stop = (%+v, %v)", gotWorker1, err)
+	}
+	if unconfirmedID, err := store.UnconfirmedWorkspaceSession(ctx, workerWorkspace); err != nil || unconfirmedID != 0 {
+		t.Fatalf("UnconfirmedWorkspaceSession after confirm = (%d, %v), want 0", unconfirmedID, err)
+	}
+	if claimedWorker2, ok, err := store.ClaimInbox(ctx, InboxTargetWorker); err != nil || !ok || claimedWorker2.ID != worker2 {
+		t.Fatalf("worker2 not unblocked after worker1 confirmed stop: (%+v, %v, %v)", claimedWorker2, ok, err)
+	}
+
+	// 2. Live FinishExecution(StopUnconfirmed) keeps running inbox item blocked and resists FinishInboxItem.
+	worker2Sess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "pi"}, worker2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, worker2Sess.ExecutionID, StopUnconfirmed, 1, "docker rm failed", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishInboxItem(ctx, worker2, InboxStatusFailed, "should not overwrite"); err == nil {
+		t.Fatal("FinishInboxItem overwrote item linked to stopUnconfirmed execution")
+	}
+	gotWorker2, err := store.InboxItem(ctx, worker2)
+	if err != nil || gotWorker2.Status != InboxStatusRunning || gotWorker2.Detail != "docker rm failed" {
+		t.Fatalf("worker2 after StopUnconfirmed = (%+v, %v)", gotWorker2, err)
+	}
+
+	// 3. Older stopUnconfirmed execution behind a newer succeeded execution is still detected.
+	newerExec, err := store.CreateExecution(ctx, worker2Sess.ID, worker2Sess.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, newerExec, Succeeded, 0, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	unfinished, err := store.HasUnfinishedExecution(ctx, worker2Sess.ID)
+	if err != nil || !unfinished {
+		t.Fatalf("HasUnfinishedExecution with older stopUnconfirmed = (%v, %v), want true", unfinished, err)
+	}
+	blocking, ok, err := store.UnfinishedSessionExecution(ctx, worker2Sess.ID)
+	if err != nil || !ok || blocking.ID != worker2Sess.ExecutionID || blocking.Status != string(StopUnconfirmed) {
+		t.Fatalf("UnfinishedSessionExecution = (%+v, %v, %v), want exec %d", blocking, ok, err, worker2Sess.ExecutionID)
 	}
 }

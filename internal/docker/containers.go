@@ -26,6 +26,29 @@ type ContainerConfig struct {
 	Detach      bool
 }
 
+func EngineID(ctx context.Context) (string, error) {
+	id, err := output(ctx, "info", "--format", "{{.ID}}")
+	if err == nil && (id == "" || id == "<no value>") {
+		err = fmt.Errorf("engine ID missing from docker info")
+	}
+	return id, err
+}
+
+// ContainerStopped only accepts absence or a terminal state. In particular, a
+// created container might still receive a pending start from the old daemon.
+func ContainerStopped(ctx context.Context, id string) (bool, error) {
+	entry, err := output(ctx, "container", "ls", "--all", "--no-trunc", "--filter", "id="+id, "--format", "{{.ID}} {{.State}}")
+	if err != nil {
+		return false, err
+	}
+	switch entry {
+	case "", id + " exited", id + " dead":
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
 func CreateContainer(ctx context.Context, config ContainerConfig) (string, error) {
 	return output(ctx, append([]string{"create"}, config.args()...)...)
 }

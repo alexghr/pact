@@ -122,6 +122,12 @@ func showSession(ctx context.Context, args []string) (runErr error) {
 	if session.Error != "" {
 		fmt.Fprintln(os.Stdout, "Last error:", session.Error)
 	}
+	if blocking, ok, err := store.UnfinishedSessionExecution(ctx, session.ID); err == nil && ok && blocking.ID != session.ExecutionID {
+		fmt.Fprintf(os.Stdout, "Blocking execution: %d (%s)\n", blocking.ID, blocking.Status)
+		if blocking.Error != "" {
+			fmt.Fprintln(os.Stdout, "Blocking error:", blocking.Error)
+		}
+	}
 
 	return nil
 }

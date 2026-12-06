@@ -1097,6 +1097,9 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := store.FinishExecution(ctx, stoppedSessRecord.ExecutionID, state.Succeeded, 0, "", ""); err != nil {
+			t.Fatal(err)
+		}
 
 		// 1. Live session on bob's workspace blocks -w (including symlink) and cold resume of another session,
 		//    including when the client supplies a storage-compatible config lacking staff entries,
@@ -1189,6 +1192,124 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		stop()
 		if gotQueued.SessionID == 0 {
 			t.Fatalf("daemon runStaff did not launch queued staff item: %+v", gotQueued)
+		}
+	})
+
+	t.Run("stopUnconfirmed on staff workspace blocks dispatch, manual starts, and surfaces in roster", func(t *testing.T) {
+		ctx := t.Context()
+		bobWorkspace := filepath.Join(t.TempDir(), "bob-ws")
+		if err := os.MkdirAll(bobWorkspace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		bobCanonical, err := config.CanonicalPath(bobWorkspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		configPath, cfg, store := newInboxTestEnv(t, &config.Chief{})
+		cfg.Staff = map[string]config.Staff{
+			"bob": {Harness: "pi", Workspace: bobWorkspace},
+		}
+		writeHostConfig(t, configPath, cfg)
+		loadedCfg, err := config.Load(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetInboxEnabled(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. A manual session with an unconfirmed stop blocks checkStaffWorkspaceFree,
+		//    drainQueuedStaff, and surfaces as busy in Chief's roster until confirmed stopped.
+		manual, err := store.CreateSession(ctx, state.Workspace{Path: bobCanonical, Status: "ready"}, state.Session{Backend: "pi"}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordExecutionRuntime(ctx, manual.ExecutionID, "old-engine", strings.Repeat("b", 64)); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecoverExecution(ctx, manual.ExecutionID, false, "agent container may still run"); err != nil {
+			t.Fatal(err)
+		}
+
+		scheduler := newTestInboxScheduler(loadedCfg, store)
+		queuedID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Text: "Blocked by manual stopUnconfirmed"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := checkStaffWorkspaceFree(ctx, store, loadedCfg, scheduler.sessions, bobCanonical); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {
+			t.Fatalf("checkStaffWorkspaceFree(stopUnconfirmed) = %v", err)
+		}
+		if scheduler.drainQueuedStaff(ctx) {
+			t.Fatal("drainQueuedStaff claimed bob item while manual stopUnconfirmed exists")
+		}
+		if got, err := store.InboxItem(ctx, queuedID); err != nil || got.Status != state.InboxStatusQueued {
+			t.Fatalf("queued bob item changed while stopUnconfirmed: %+v, %v", got, err)
+		}
+		roster := scheduler.buildStaffRoster(ctx, loadedCfg, []string{"bob"}, "pi")
+		if len(roster) != 1 || !roster[0].Busy || roster[0].ActiveSessionID != manual.ID || roster[0].ActiveBrief != "unconfirmed previous stop" {
+			t.Fatalf("buildStaffRoster(stopUnconfirmed) = %+v", roster)
+		}
+
+		// Confirming the stop unblocks checkStaffWorkspaceFree and lets drainQueuedStaff launch bob.
+		if err := store.RecoverExecution(ctx, manual.ExecutionID, true, "agent container is gone"); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkStaffWorkspaceFree(ctx, store, loadedCfg, scheduler.sessions, bobCanonical); err != nil {
+			t.Fatalf("checkStaffWorkspaceFree(after confirm) = %v", err)
+		}
+		if !scheduler.drainQueuedStaff(ctx) {
+			t.Fatal("drainQueuedStaff did not claim bob item after confirmed stop")
+		}
+		scheduler.workers.Wait()
+		gotQueued := awaitInboxStatus(t, ctx, store, queuedID, state.InboxStatusFailed)
+		if gotQueued.SessionID == 0 {
+			t.Fatalf("bob item did not launch after confirmed stop: %+v", gotQueued)
+		}
+
+		// 2. A running staff inbox item whose execution becomes stopUnconfirmed stays running
+		//    across RecoverInbox, blocking queued bob work until confirmed stopped.
+		bob1, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Text: "Bob task 1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
+			t.Fatalf("ClaimInbox(bob1) = (%v, %v)", ok, err)
+		}
+		bob1Sess, err := store.CreateSession(ctx, state.Workspace{Path: bobCanonical, Status: "ready"}, state.Session{Backend: "pi"}, bob1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bob2, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Text: "Bob task 2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecoverExecution(ctx, bob1Sess.ExecutionID, false, "agent container may still run"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecoverInbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if scheduler.drainQueuedStaff(ctx) {
+			t.Fatal("drainQueuedStaff claimed bob2 while bob1 is stopUnconfirmed")
+		}
+		if got2, err := store.InboxItem(ctx, bob2); err != nil || got2.Status != state.InboxStatusQueued {
+			t.Fatalf("bob2 while bob1 stopUnconfirmed = (%+v, %v)", got2, err)
+		}
+
+		if err := store.RecoverExecution(ctx, bob1Sess.ExecutionID, true, "agent container is gone"); err != nil {
+			t.Fatal(err)
+		}
+		if got1, err := store.InboxItem(ctx, bob1); err != nil || got1.Status != state.InboxStatusInterrupted {
+			t.Fatalf("bob1 after confirmed stop = (%+v, %v)", got1, err)
+		}
+		if !scheduler.drainQueuedStaff(ctx) {
+			t.Fatal("drainQueuedStaff did not claim bob2 after bob1 confirmed stopped")
+		}
+		scheduler.workers.Wait()
+		got2 := awaitInboxStatus(t, ctx, store, bob2, state.InboxStatusFailed)
+		if got2.SessionID == 0 {
+			t.Fatalf("bob2 did not launch after bob1 confirmed stopped: %+v", got2)
 		}
 	})
 }

@@ -67,6 +67,9 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 		return err
 	}
 	defer lock.Close()
+	if err := session.RecoverExecutions(ctx, store); err != nil {
+		return fmt.Errorf("reconcile executions: %w", err)
+	}
 	if err := store.RecoverInbox(ctx); err != nil {
 		return fmt.Errorf("reconcile inbox items: %w", err)
 	}
@@ -136,23 +139,18 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 			id, current, err := provision(ctx, store, cfg, requested, sessions, &workers, req, onSessionDone)
 			mu.Unlock()
 			req.SessionID = id
-			if err == nil && current == nil {
-				saved, lookupErr := store.Session(ctx, req.SessionID)
-				switch {
-				case errors.Is(lookupErr, sql.ErrNoRows):
-					err = fmt.Errorf("unknown session %d", req.SessionID)
-				case lookupErr != nil:
-					err = lookupErr
-				case saved.Status == "starting" || saved.Status == "running":
-					err = fmt.Errorf("session %d is unavailable in this daemon; reopen it with pact resume %d", req.SessionID, req.SessionID)
-				default:
-					err = stoppedSession(req.SessionID)
-				}
-			}
-			if err == nil {
+			if err == nil && current != nil {
 				current.mu.Lock()
-				err = current.openError()
+				select {
+				case <-current.done:
+					current = nil
+				default:
+					err = current.openError()
+				}
 				current.mu.Unlock()
+			}
+			if err == nil && current == nil {
+				err = closedSessionError(ctx, store, req.SessionID)
 			}
 			if err != nil {
 				_ = encoder.Encode(response{Error: err.Error()})
@@ -211,7 +209,15 @@ func provision(ctx context.Context, store *state.Store, daemonCfg, requested con
 		}
 		run, err = restoreSessionRun(ctx, store, saved.ID, req.ConfigPath)
 	default:
-		return req.SessionID, sessions[req.SessionID], nil
+		current := sessions[req.SessionID]
+		if current != nil {
+			select {
+			case <-current.done:
+				current = nil
+			default:
+			}
+		}
+		return req.SessionID, current, nil
 	}
 	if err != nil {
 		return 0, nil, err
@@ -316,6 +322,13 @@ func checkStaffWorkspaceFree(ctx context.Context, store *state.Store, cfg config
 	if running {
 		return fmt.Errorf("staff %q has a running inbox item; wait for it to finish before starting another session on this workspace", name)
 	}
+	unconfirmedID, err := store.UnconfirmedWorkspaceSession(ctx, canonicalWorkspace)
+	if err != nil {
+		return err
+	}
+	if unconfirmedID != 0 {
+		return fmt.Errorf("staff %q workspace is blocked: %w", name, unconfirmedSession(ctx, store, unconfirmedID))
+	}
 	return nil
 }
 
@@ -392,7 +405,49 @@ func resumeTarget(ctx context.Context, store *state.Store, sessions map[int64]*l
 		default:
 		}
 	}
+	if current == nil {
+		unfinished, err := store.HasUnfinishedExecution(ctx, saved.ID)
+		if err != nil {
+			return state.Session{}, nil, err
+		}
+		if unfinished {
+			return saved, nil, unconfirmedSession(ctx, store, saved.ID)
+		}
+	}
 	return saved, current, nil
+}
+
+func closedSessionError(ctx context.Context, store *state.Store, id int64) error {
+	_, err := store.Session(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("unknown session %d", id)
+	}
+	if err != nil {
+		return err
+	}
+	unfinished, err := store.HasUnfinishedExecution(ctx, id)
+	if err != nil {
+		return err
+	}
+	if unfinished {
+		return unconfirmedSession(ctx, store, id)
+	}
+	return stoppedSession(id)
+}
+
+func unconfirmedSession(ctx context.Context, store *state.Store, id int64) error {
+	blocking, ok, err := store.UnfinishedSessionExecution(ctx, id)
+	if err != nil || !ok {
+		return fmt.Errorf("session %d has an unconfirmed stop; check pact sessions show %d", id, id)
+	}
+	detail := ""
+	if blocking.Error != "" {
+		detail = ": " + blocking.Error
+	}
+	if !blocking.Engine.Valid || blocking.ContainerID == "" {
+		return fmt.Errorf("session %d has an unconfirmed stop (execution %d%s); automatic restart recheck cannot clear a run without recorded Docker runtime metadata", id, blocking.ID, detail)
+	}
+	return fmt.Errorf("session %d has an unconfirmed stop (execution %d%s); check pact sessions show %d and resolve the old run on the original Docker engine before restarting the daemon", id, blocking.ID, detail, id)
 }
 
 type liveSession struct {

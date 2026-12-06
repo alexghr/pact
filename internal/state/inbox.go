@@ -369,19 +369,33 @@ func (s *Store) FinishInboxItem(ctx context.Context, id int64, status, detail st
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE inbox_items SET status = ?, detail = ?
 		WHERE id = ? AND status = 'running'
+		  AND NOT EXISTS (
+		    SELECT 1 FROM executions x
+		    WHERE x.id = inbox_items.execution_id AND x.status = 'stopUnconfirmed'
+		  )
 	`, status, detail, id)
 	return recordUpdate(result, err)
 }
 
 // RecoverInbox runs while the daemon holds exclusive catalogue ownership.
-// Running items from a prior daemon process become interrupted so schedulers
-// can advance and the operator can retry them explicitly.
+// Running items without an active or stopUnconfirmed execution become
+// interrupted so schedulers can advance and the operator can retry them
+// explicitly. Items whose execution stop is unconfirmed remain running to
+// keep their target queue blocked until reconciled.
 func (s *Store) RecoverInbox(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE inbox_items
 		SET status = 'interrupted',
 		    detail = 'daemon stopped while running; safe to retry'
 		WHERE status = 'running'
+		  AND (
+		    execution_id IS NULL
+		    OR NOT EXISTS (
+		      SELECT 1 FROM executions x
+		      WHERE x.id = inbox_items.execution_id
+		        AND x.status IN ('starting', 'running', 'stopUnconfirmed')
+		    )
+		  )
 	`)
 	return err
 }

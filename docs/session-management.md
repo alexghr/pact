@@ -52,10 +52,22 @@ It tolerates partial startup and repeated calls. Persistent workspace files,
 private agent state and the shared daemon remain available.
 
 `running` describes attached process startup. Outcomes are `succeeded`, `failed`,
-`startupFailed`, `interrupted`, or `stopUnconfirmed` if container removal failed. Cleanup and final bookkeeping have bounded
-contexts independent of cancellation. A hard crash leaves resources and possibly
-unfinished execution records for manual intervention. Pact does not journal
-session resources, recover live sessions, or replay prompts automatically.
+`startupFailed`, `interrupted`, or `stopUnconfirmed`. Cleanup and final
+bookkeeping have bounded contexts independent of cancellation.
+
+Before starting the agent container, Pact records its ID and Docker engine.
+At daemon startup, a `starting` run that never crossed this boundary, or an
+unfinished run whose recorded container is gone or terminal on that engine,
+becomes `interrupted`. This does not establish a successful exit or completed
+assignment. A live or unverifiable leftover becomes `stopUnconfirmed`, not
+`running`. See `pact sessions show ID` for details (including any older
+blocking execution). Pact blocks attach and resume while any execution of the
+session remains unfinished. For a tracked container, restore access to the
+original Docker engine, stop or remove any leftover container, then restart
+Pact to recheck. Unfinished runs from before runtime tracking lack
+engine/container evidence and cannot be cleared automatically on restart. Pact
+does not adopt live sessions, clean up leftover resources at startup, or replay
+prompts automatically.
 
 ## Daemon attachment
 
@@ -82,8 +94,12 @@ already live session.
 
 Only one daemon may own a catalogue, even across different runtime directories.
 Ordinary CLI commands can still read and write the catalogue. On restart, the
-daemon marks any leftover `running` inbox items `interrupted` so schedulers can
-advance and the operator can retry them explicitly. See the README for inbox
+daemon reconciles unfinished executions before recovering inbox items. Leftover
+`running` inbox items without a linked execution, or whose execution never
+started or is confirmed stopped, become `interrupted` so target schedulers can
+advance and the operator can retry them explicitly. Leftover `running` items
+whose execution becomes `stopUnconfirmed` remain `running` to keep their target
+queue blocked until the container stop is confirmed. See the README for inbox
 commands.
 
 ### Target-queued inbox and Chief of Staff triage
@@ -135,25 +151,28 @@ settles so containers are removed and per-target queues advance promptly:
    harness confirms initial prompt delivery (for Pi, a durable conversation
    whose first user message matches the startup brief; for Antigravity, the
    first `PreInvocation` hook on the bound conversation); `FinishExecution`
-   transitions the running item to `completed`, `interrupted`, or `failed`.
-   Resuming a worker session creates a new execution and never rewrites the
-   original item's `execution_id` or `delivered_at`.
+   transitions the running item to `completed`, `interrupted`, or `failed` (or
+   leaves it `running` with the error detail if container removal was
+   `stopUnconfirmed`). Resuming a worker session creates a new execution and
+   never rewrites the original item's `execution_id` or `delivered_at`.
 3. **Staff scheduler (`target = "<staff>"`)**: Polls `QueuedStaffTargets` before
    reloading `config.json` (skipping disk reads when idle). For each configured
-   staff member with queued items and no live session on their canonical
-   workspace, claims one queued item under the daemon registry lock and launches
-   it asynchronously in that staff member's persistent workspace
-   (`<workspaceRoot>/staff/<name>` by default, or `staff.<name>.workspace`) with
-   resolved `harness`/`model`/`effort` settings and `staff.<name>.prompt` as
-   `SystemPrompt`. Distinct staff execute concurrently; items for the same staff
-   member execute strictly FIFO one at a time, and queued items targeting a
-   staff member removed from `config.json` fail cleanly. The daemon's workspace
-   guard (`checkStaffWorkspaceFree`) coordinates live in-memory sessions and
-   `running` `inbox_items` rows under the registry lock so manual `-w` starts
-   and cold `pact resume` calls cannot collide with a busy staff workspace while
-   live reattachment (`pact resume ID` for the already-live session) continues
-   to work and any live manual or resumed session pauses inbox dispatch for that
-   staff member until it stops.
+   staff member with queued items, no live session on their canonical workspace,
+   and no `stopUnconfirmed` execution on that workspace, claims one queued item
+   under the daemon registry lock and launches it asynchronously in that staff
+   member's persistent workspace (`<workspaceRoot>/staff/<name>` by default, or
+   `staff.<name>.workspace`) with resolved `harness`/`model`/`effort` settings
+   and `staff.<name>.prompt` as `SystemPrompt`. Distinct staff execute
+   concurrently; items for the same staff member execute strictly FIFO one at a
+   time, and queued items targeting a staff member removed from `config.json`
+   fail cleanly. The daemon's workspace guard (`checkStaffWorkspaceFree`)
+   coordinates live in-memory sessions, `running` `inbox_items` rows, and
+   `stopUnconfirmed` workspace executions under the registry lock so manual `-w`
+   starts and cold `pact resume` calls cannot collide with a busy or unconfirmed
+   staff workspace while live reattachment (`pact resume ID` for the already-live
+   session) continues to work and any live or `stopUnconfirmed` session pauses
+   inbox dispatch (and surfaces as busy in Chief's staff roster) until stopped
+   and confirmed.
 
 `pact inbox retry ID` creates a new `queued` child item (`parent_id = ID`,
 `source = "retry"`, same `target`, `text`, and overrides) for any `failed`,

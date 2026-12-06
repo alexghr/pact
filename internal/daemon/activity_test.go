@@ -340,6 +340,11 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 	if err != nil || saved.BackendRef == "" {
 		t.Fatalf("lost saved conversation: %+v, %v", saved, err)
 	}
+	// This test runs Pi in a host PTY instead of Session.Cleanup. Persist
+	// the confirmed exit before asking the daemon to select a resume target.
+	if err := store.FinishExecution(ctx, saved.ExecutionID, state.Succeeded, 0, "", "detachedIdle"); err != nil {
+		t.Fatal(err)
+	}
 	_, target, err := resumeTarget(ctx, store, map[int64]*liveSession{saved.ID: current}, saved.ID)
 	if err != nil || target != nil {
 		t.Fatalf("stopped execution is not reopenable: %p, %v", target, err)
