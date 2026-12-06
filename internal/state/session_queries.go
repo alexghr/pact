@@ -4,7 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"time"
 )
+
+// SessionFilter restricts which sessions Store.Sessions returns.
+// Zero values apply no restriction for that field.
+type SessionFilter struct {
+	Workspace string
+	Statuses  []ExecutionStatus
+	Since     time.Time
+}
 
 // Session is a persisted session with its most recent execution.
 type Session struct {
@@ -68,14 +78,30 @@ func (s *Store) LastSession(ctx context.Context) (Session, error) {
 	return session, nil
 }
 
-// Sessions filters by the canonical host workspace; empty means all workspaces.
-func (s *Store) Sessions(ctx context.Context, workspace string) ([]Session, error) {
+// Sessions returns persisted sessions matching filter, newest first.
+func (s *Store) Sessions(ctx context.Context, filter SessionFilter) ([]Session, error) {
 	query := sessionQuery
+	var clauses []string
 	var args []any
-	if workspace != "" {
-		query += " WHERE w.path = ?"
-		args = append(args, workspace)
+
+	if filter.Workspace != "" {
+		clauses = append(clauses, "w.path = ?")
+		args = append(args, filter.Workspace)
 	}
+	if len(filter.Statuses) > 0 {
+		clauses = append(clauses, "COALESCE(x.status, '') IN ("+placeholders(len(filter.Statuses))+")")
+		for _, status := range filter.Statuses {
+			args = append(args, string(status))
+		}
+	}
+	if !filter.Since.IsZero() {
+		clauses = append(clauses, "MAX(s.created_at, COALESCE(x.finished_at, x.started_at, x.created_at, 0)) >= ?")
+		args = append(args, filter.Since.UnixMilli())
+	}
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+
 	rows, err := s.db.QueryContext(ctx, query+" ORDER BY updated_at DESC, s.id DESC", args...)
 	if err != nil {
 		return nil, err

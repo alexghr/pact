@@ -24,7 +24,7 @@ func TestManagedLaunchFailureCanResume(t *testing.T) {
 	if _, err := New(t.Context(), store, t.TempDir(), Options{Title: "Investigate deployment errors", Model: "saved", Capabilities: state.Capabilities{DIND: true, HostNetwork: true}}); err == nil {
 		t.Fatal("launch succeeded without Docker")
 	}
-	sessions, err := store.Sessions(t.Context(), "")
+	sessions, err := store.Sessions(t.Context(), state.SessionFilter{})
 	if err != nil || len(sessions) != 1 || sessions[0].Status != "startupFailed" || !sessions[0].WorkspaceManaged {
 		t.Fatalf("failed managed launch lost its session: %+v, %v", sessions, err)
 	}

@@ -88,6 +88,9 @@ pact inbox add --target worker "Investigate the slow build."
 pact inbox add --target bob "Fix the backend API timeout."
 pact inbox list
 pact inbox list --target human
+pact inbox list --since today
+pact inbox list --status interrupted
+pact inbox list -a
 pact inbox show 1
 ```
 
@@ -96,8 +99,12 @@ pact inbox show 1
 `--model`, and `--effort` override the target and execution settings). To retry
 a submission idempotently, pass `--request-key KEY` before the text: the same
 key and text return the original ID; changing the text for that key is an error.
-All inbox commands accept `--config PATH`; `list`, `show`, and `status` also
-accept `--json`.
+`list` shows active (`queued`, `running`) items by default; pass `-a`/`--all`
+for all statuses, `--status STATUS` (repeatable or comma-separated) to filter by
+status, or `-s`/`--since TIME` (`today`, `yesterday`, durations like `2h` or
+`7d`, `YYYY-MM-DD`, or RFC3339) to show items created since that time across all
+statuses. All inbox commands accept `--config PATH`; `list`, `show`, and
+`status` also accept `--json`.
 
 The inbox scheduler starts paused. Run `pact inbox enable` to let the daemon run
 its independent per-target schedulers (`chief`, `worker`, and configured `staff`
@@ -210,7 +217,8 @@ space is used efficiently.
 
 Each new session prints its Pact ID. Find sessions from any directory with
 `pact sessions list`, or inspect one with `pact sessions show 42`. Both show the session’s harness (`backend` in JSON) and accept
-`--config PATH` and `--json`; listing supports `--workspace PATH`.
+`--config PATH` and `--json`. `sessions list` shows active (`starting`, `running`, `stopUnconfirmed`) sessions by default; pass `-a`/`--all`
+for all sessions, `--status STATUS` (repeatable or comma-separated) to filter by status, `-s`/`--since TIME` (`today`, `yesterday`, durations like `2h` or `7d`, `YYYY-MM-DD`, or RFC3339) to show sessions updated since that time across all statuses, and `--workspace PATH` to filter by workspace.
 The catalogue defaults to `~/.local/state/pact/store.sqlite`; managed workspaces
 default to `~/.local/state/pact/workspaces/`. `XDG_STATE_HOME` overrides
 `~/.local/state`.

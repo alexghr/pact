@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/alexghr/pact/internal/inbox"
@@ -19,7 +20,7 @@ import (
 
 const (
 	addInboxUsage    = "inbox add [--config PATH] [--target TARGET] [--harness agy|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
-	listInboxUsage   = "inbox list [--config PATH] [--target TARGET] [--json]"
+	listInboxUsage   = "inbox list [--config PATH] [--target TARGET] [--status STATUS] [--since TIME] [--all] [--json]"
 	showInboxUsage   = "inbox show [--config PATH] [--json] ID"
 	statusInboxUsage = "inbox status [--config PATH] [--json]"
 	enableInboxUsage = "inbox enable [--config PATH]"
@@ -36,8 +37,9 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 
 	command := args[0]
 	flags := flag.NewFlagSet("pact inbox "+command, flag.ContinueOnError)
-	var configPath, requestKey, target, harness, model, effort, usage string
-	var asJSON bool
+	var configPath, requestKey, target, harness, model, effort, since, usage string
+	var statuses []string
+	var all, asJSON bool
 	addConfigPathFlag(flags, &configPath)
 	switch command {
 	case "add":
@@ -56,6 +58,21 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	case "list":
 		usage = listInboxUsage
 		flags.StringVar(&target, "target", "", "Filter items by target (chief, worker, human, or staff name)")
+		flags.BoolVar(&all, "all", false, "Show all items, including completed, dismissed, failed, and interrupted")
+		flags.BoolVar(&all, "a", false, "Alias for --all")
+		flags.Func("status", "Filter by `status` (repeatable or comma-separated: queued, running, completed, dismissed, failed, interrupted)", func(v string) error {
+			statuses = append(statuses, v)
+			return nil
+		})
+		setSince := func(v string) error {
+			if strings.TrimSpace(v) == "" {
+				return errors.New("since value must not be empty")
+			}
+			since = v
+			return nil
+		}
+		flags.Func("since", "Show items created since `time` (e.g. today, yesterday, 2h, 7d, YYYY-MM-DD, RFC3339)", setSince)
+		flags.Func("s", "Alias for --since", setSince)
 		flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
 	case "show":
 		usage = showInboxUsage
@@ -81,6 +98,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	}
 
 	var id int64
+	var listFilter state.InboxFilter
 	switch command {
 	case "add":
 		if flags.NArg() != 1 {
@@ -98,8 +116,10 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if flags.NArg() != 0 {
 			return fmt.Errorf("unexpected argument: %q", flags.Arg(0))
 		}
-		if target != "" && !state.IsValidInboxTarget(target) {
-			return fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", target)
+		var err error
+		listFilter, err = state.BuildInboxFilter(target, statuses, since, all, time.Now())
+		if err != nil {
+			return err
 		}
 	case "status", "enable", "pause":
 		if flags.NArg() != 0 {
@@ -140,18 +160,9 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		_, err = fmt.Fprintln(os.Stdout, id)
 		return err
 	case "list":
-		items, err := store.InboxItems(ctx)
+		items, err := store.InboxItems(ctx, listFilter)
 		if err != nil {
 			return err
-		}
-		if target != "" {
-			filtered := make([]state.InboxItem, 0, len(items))
-			for _, item := range items {
-				if item.Target == target {
-					filtered = append(filtered, item)
-				}
-			}
-			items = filtered
 		}
 		return inbox.WriteList(os.Stdout, items, asJSON)
 	case "show":

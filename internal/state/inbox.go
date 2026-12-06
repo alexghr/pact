@@ -48,6 +48,12 @@ type InboxItem struct {
 	DeliveredAt int64  `json:"deliveredAt,omitempty"`
 }
 
+type InboxFilter struct {
+	Target   string
+	Statuses []string
+	Since    time.Time
+}
+
 type InboxStatus struct {
 	Enabled bool `json:"enabled"`
 	Running int  `json:"running"`
@@ -168,8 +174,31 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 	return item, nil
 }
 
-func (s *Store) InboxItems(ctx context.Context) ([]InboxItem, error) {
-	rows, err := s.db.QueryContext(ctx, inboxQuery+" ORDER BY i.id")
+// InboxItems returns persisted inbox items matching filter, ordered by ID.
+func (s *Store) InboxItems(ctx context.Context, filter InboxFilter) ([]InboxItem, error) {
+	query := inboxQuery
+	var clauses []string
+	var args []any
+
+	if filter.Target != "" {
+		clauses = append(clauses, "i.target = ?")
+		args = append(args, filter.Target)
+	}
+	if len(filter.Statuses) > 0 {
+		clauses = append(clauses, "i.status IN ("+placeholders(len(filter.Statuses))+")")
+		for _, status := range filter.Statuses {
+			args = append(args, status)
+		}
+	}
+	if !filter.Since.IsZero() {
+		clauses = append(clauses, "i.created_at >= ?")
+		args = append(args, filter.Since.UnixMilli())
+	}
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY i.id", args...)
 	if err != nil {
 		return nil, fmt.Errorf("list inbox: %w", err)
 	}

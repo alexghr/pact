@@ -245,8 +245,8 @@ unavailable saved reference produces a backend error, rather than selecting
 another native conversation.
 
 `pact sessions list` shows Pact IDs, harnesses, initial titles, execution outcomes, and
-catalogue update times. `show ID` also exposes the saved reference. The JSON field for the harness is `backend`.
-`--json` supports automation; `--workspace PATH` filters listings. Native thread
+catalogue update times, defaulting to active (`starting`, `running`, `stopUnconfirmed`) sessions. `show ID` also exposes the saved reference. The JSON field for the harness is `backend`.
+`--json` supports automation; listing supports `--workspace PATH`, `--status STATUS`, `-s`/`--since TIME`, and `-a`/`--all`. Native thread
 listings, combined `ID:THREAD_ID` targeting, and native-title synchronization have
 been removed.
 

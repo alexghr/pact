@@ -29,6 +29,8 @@ type Storage struct {
 type ExecutionStatus string
 
 const (
+	Starting        ExecutionStatus = "starting"
+	Running         ExecutionStatus = "running"
 	Succeeded       ExecutionStatus = "succeeded"
 	Failed          ExecutionStatus = "failed"
 	StartupFailed   ExecutionStatus = "startupFailed"

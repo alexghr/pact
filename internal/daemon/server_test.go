@@ -534,7 +534,7 @@ func TestDaemonSetupValidationAndIsolation(t *testing.T) {
 	if reply.Error == "" || reply.SessionID != 0 {
 		t.Fatalf("expected Docker preparation error without session ID, got %+v", reply)
 	}
-	sessions, err := store.Sessions(ctx, "")
+	sessions, err := store.Sessions(ctx, state.SessionFilter{})
 	if err != nil || len(sessions) != 0 {
 		t.Fatalf("setup created persisted sessions: %+v, %v", sessions, err)
 	}

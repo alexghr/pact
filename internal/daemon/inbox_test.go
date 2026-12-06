@@ -101,7 +101,7 @@ func claimChiefInbox(t *testing.T, ctx context.Context, store *state.Store, text
 
 func findInboxChild(t *testing.T, ctx context.Context, store *state.Store, parentID int64) state.InboxItem {
 	t.Helper()
-	items, err := store.InboxItems(ctx)
+	items, err := store.InboxItems(ctx, state.InboxFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +653,7 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			items, err := store.InboxItems(t.Context())
+			items, err := store.InboxItems(t.Context(), state.InboxFilter{})
 			if err != nil {
 				t.Fatal(err)
 			}

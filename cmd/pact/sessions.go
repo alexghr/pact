@@ -15,11 +15,12 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/session"
+	"github.com/alexghr/pact/internal/state"
 )
 
 type listSessionsOptions struct {
 	configPath string
-	workspace  string
+	filter     state.SessionFilter
 	json       bool
 }
 
@@ -29,7 +30,7 @@ type showSessionOptions struct {
 	json       bool
 }
 
-var listSessionsUsage = "sessions list [--config PATH] [--workspace PATH] [--json]"
+var listSessionsUsage = "sessions list [--config PATH] [--workspace PATH] [--status STATUS] [--since TIME] [--all] [--json]"
 var showSessionsUsage = "sessions show ID [--config PATH] [--json]"
 
 func manageSessions(ctx context.Context, args []string) error {
@@ -65,7 +66,7 @@ func listSessions(ctx context.Context, args []string) (runErr error) {
 
 	defer func() { runErr = errors.Join(runErr, store.Close()) }()
 
-	sessions, err := store.Sessions(ctx, opts.workspace)
+	sessions, err := store.Sessions(ctx, opts.filter)
 	if err != nil {
 		return err
 	}
@@ -134,6 +135,9 @@ func showSession(ctx context.Context, args []string) (runErr error) {
 
 func parseListSessionsOptions(args []string, out io.Writer) (listSessionsOptions, error) {
 	var cfg listSessionsOptions
+	var workspace, since string
+	var statuses []string
+	var all bool
 
 	flags := flag.NewFlagSet("pact sessions list", flag.ContinueOnError)
 	flags.SetOutput(out)
@@ -144,7 +148,22 @@ func parseListSessionsOptions(args []string, out io.Writer) (listSessionsOptions
 
 	addConfigPathFlag(flags, &cfg.configPath)
 	flags.BoolVar(&cfg.json, "json", false, "Print machine-readable JSON")
-	flags.StringVar(&cfg.workspace, "workspace", "", "Filter by host workspace (default: all workspaces)")
+	flags.StringVar(&workspace, "workspace", "", "Filter by host workspace (default: all workspaces)")
+	flags.BoolVar(&all, "all", false, "Show all sessions, including finished ones")
+	flags.BoolVar(&all, "a", false, "Alias for --all")
+	flags.Func("status", "Filter by `status` (repeatable or comma-separated: starting, running, stopUnconfirmed, succeeded, failed, startupFailed, interrupted)", func(v string) error {
+		statuses = append(statuses, v)
+		return nil
+	})
+	setSince := func(v string) error {
+		if strings.TrimSpace(v) == "" {
+			return errors.New("since value must not be empty")
+		}
+		since = v
+		return nil
+	}
+	flags.Func("since", "Show sessions updated since `time` (e.g. today, yesterday, 2h, 7d, YYYY-MM-DD, RFC3339)", setSince)
+	flags.Func("s", "Alias for --since", setSince)
 
 	if err := flags.Parse(args); err != nil {
 		return cfg, err
@@ -154,18 +173,24 @@ func parseListSessionsOptions(args []string, out io.Writer) (listSessionsOptions
 		return cfg, fmt.Errorf("unexpected argument: %s", flags.Arg(0))
 	}
 
-	if cfg.workspace != "" {
+	if workspace != "" {
 		var err error
-		cfg.workspace, err = filepath.Abs(cfg.workspace)
+		workspace, err = filepath.Abs(workspace)
 		if err != nil {
 			return cfg, err
 		}
 
-		cfg.workspace, err = filepath.EvalSymlinks(cfg.workspace)
+		workspace, err = filepath.EvalSymlinks(workspace)
 		if err != nil {
 			return cfg, fmt.Errorf("resolve workspace: %w", err)
 		}
 	}
+
+	filter, err := state.BuildSessionFilter(workspace, statuses, since, all, time.Now())
+	if err != nil {
+		return cfg, err
+	}
+	cfg.filter = filter
 
 	return cfg, nil
 }

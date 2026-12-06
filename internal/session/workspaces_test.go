@@ -143,7 +143,7 @@ func TestManagedAllocationFailureIsRetained(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "needs recovery") {
 		t.Fatalf("allocation failure: %v", err)
 	}
-	sessions, err := store.Sessions(t.Context(), "")
+	sessions, err := store.Sessions(t.Context(), state.SessionFilter{})
 	if err != nil || len(sessions) != 1 || sessions[0].Status != "startupFailed" || !sessions[0].WorkspaceManaged || sessions[0].WorkspaceStatus != "allocating" {
 		t.Fatalf("failure lost allocation records: %+v, %v", sessions, err)
 	}

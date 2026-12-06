@@ -52,14 +52,14 @@ func TestSessionListing(t *testing.T) {
 		VALUES (?, '{"model":"continued","prompted":false}', 'running', 1)`, first.ID); err != nil {
 		t.Fatal(err)
 	}
-	sessions, err := store.Sessions(t.Context(), workspace)
+	sessions, err := store.Sessions(t.Context(), SessionFilter{Workspace: workspace})
 	if err != nil || len(sessions) != 1 {
 		t.Fatalf("workspace listing: %v, %v", sessions, err)
 	}
 	if sessions[0].ID != first.ID || sessions[0].Status != "running" || sessions[0].Error != "" || sessions[0].StopReason != "" || sessions[0].StoppedAt != 0 || sessions[0].Settings.Model != "continued" {
 		t.Fatalf("listing did not select latest execution: %+v", sessions[0])
 	}
-	all, err := store.Sessions(t.Context(), "")
+	all, err := store.Sessions(t.Context(), SessionFilter{})
 	if err != nil || len(all) != 2 || all[0].ID != other.ID {
 		t.Fatalf("all-workspaces listing: %v, %v", all, err)
 	}

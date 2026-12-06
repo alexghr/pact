@@ -38,7 +38,7 @@ func TestConcurrentFirstSubmissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	items, err := store.InboxItems(ctx)
+	items, err := store.InboxItems(ctx, InboxFilter{})
 	if err != nil || len(items) != 4 {
 		t.Fatalf("concurrent submissions: %+v, %v", items, err)
 	}
@@ -81,7 +81,7 @@ func TestManualInboxPersistsAndRetriesByKey(t *testing.T) {
 	if _, err := store.AddManualSignal(ctx, "A different content", "build-request"); err == nil {
 		t.Fatal("reused key accepted different input")
 	}
-	items, err := store.InboxItems(ctx)
+	items, err := store.InboxItems(ctx, InboxFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestManualInboxPersistsAndRetriesByKey(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(shown, items[0]) {
 		t.Fatalf("show = (%+v, %v), want (%+v, nil)", shown, err, items[0])
 	}
-	sessions, err := store.Sessions(ctx, "")
+	sessions, err := store.Sessions(ctx, SessionFilter{})
 	if err != nil || len(sessions) != 0 {
 		t.Fatalf("inbox operations created sessions: %+v, %v", sessions, err)
 	}

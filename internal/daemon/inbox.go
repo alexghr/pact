@@ -503,7 +503,7 @@ func finishWorkerItem(daemonCtx context.Context, store *state.Store, itemID int6
 }
 
 func recentInboxContext(ctx context.Context, store *state.Store, excludeID int64, limit int) []chief.RecentItem {
-	items, err := store.InboxItems(ctx)
+	items, err := store.InboxItems(ctx, state.InboxFilter{})
 	if err != nil {
 		if ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "read recent inbox context: %v\n", err)
