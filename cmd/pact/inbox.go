@@ -10,9 +10,9 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"text/tabwriter"
 	"time"
 
+	"github.com/alexghr/pact/internal/inbox"
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
 )
@@ -153,23 +153,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			}
 			items = filtered
 		}
-		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(items)
-		}
-		writer := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(writer, "ID\tPARENT\tTARGET\tSOURCE\tSTATUS\tSESSION\tTEXT")
-		for _, item := range items {
-			parent, sess := "-", "-"
-			if item.ParentID != 0 {
-				parent = strconv.FormatInt(item.ParentID, 10)
-			}
-			if item.SessionID != 0 {
-				sess = strconv.FormatInt(item.SessionID, 10)
-			}
-			fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%s\t%s\t%q\n",
-				item.ID, parent, item.Target, item.Source, item.Status, sess, item.Text)
-		}
-		return writer.Flush()
+		return inbox.WriteList(os.Stdout, items, asJSON)
 	case "show":
 		item, err := store.InboxItem(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
