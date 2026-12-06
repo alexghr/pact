@@ -119,7 +119,7 @@ named `staff`) use a 3-second detached idle shutdown window once their turn
 settles so containers are removed and per-target queues advance promptly:
 
 1. **Chief scheduler (`target = "chief"`)**: When `chief` is configured in
-   `config.json` (reloaded only when a claimable `chief` item is queued), claims
+   `config.yaml` (reloaded only when a claimable `chief` item is queued), claims
    the oldest `queued` `chief` item, resolves `chief` defaults (`cfg.Chief` with
    `defaultHarness` fallback) and item overrides, and launches a fresh Chief
    session on the persistent Chief workspace (`<workspaceRoot>/chief` by default,
@@ -156,7 +156,7 @@ settles so containers are removed and per-target queues advance promptly:
    `stopUnconfirmed`). Resuming a worker session creates a new execution and
    never rewrites the original item's `execution_id` or `delivered_at`.
 3. **Staff scheduler (`target = "<staff>"`)**: Polls `QueuedStaffTargets` before
-   reloading `config.json` (skipping disk reads when idle). For each configured
+   reloading `config.yaml` (skipping disk reads when idle). For each configured
    staff member with queued items, no live session on their canonical workspace,
    and no `stopUnconfirmed` execution on that workspace, claims one queued item
    under the daemon registry lock and launches it asynchronously in that staff
@@ -164,7 +164,7 @@ settles so containers are removed and per-target queues advance promptly:
    `staff.<name>.workspace`) with resolved `harness`/`model`/`effort` settings
    and `staff.<name>.prompt` as `SystemPrompt`. Distinct staff execute
    concurrently; items for the same staff member execute strictly FIFO one at a
-   time, and queued items targeting a staff member removed from `config.json`
+   time, and queued items targeting a staff member removed from `config.yaml`
    fail cleanly. The daemon's workspace guard (`checkStaffWorkspaceFree`)
    coordinates live in-memory sessions, `running` `inbox_items` rows, and
    `stopUnconfirmed` workspace executions under the registry lock so manual `-w`

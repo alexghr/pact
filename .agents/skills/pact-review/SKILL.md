@@ -45,7 +45,7 @@ real SSH, Docker, and Codex integrations have their documented prerequisites;
 report what was actually run. Use real components for any additional
 reproduction, following the testing guidance in `AGENTS.md`.
 
-`p-ci` covers dependencies, package layout, new cmd test files, config JSON
+`p-ci` covers dependencies, package layout, new cmd test files, config YAML
 naming, direct Docker commands, formatting, build, and tests. Keep those results
 in the check report; explain additional semantic concerns rather than repeating
 check diagnostics as inline findings.

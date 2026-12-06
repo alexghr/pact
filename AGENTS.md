@@ -140,7 +140,7 @@ Before adding a test:
 - Keep `cmd/` thin: process setup, delegation to `internal/`, and final error or
   exit handling. Put application logic in internal packages.
 - Reuse upstream Nix packaging instead of maintaining duplicate recipes.
-- Use camelCase JSON fields consistently. Keep configuration, errors,
+- Use camelCase YAML and JSON fields consistently. Keep configuration, errors,
   documentation, and examples aligned.
 - Preserve Pact's host/container boundary: Git keys and upstream MCP
   credentials stay on the host. Host broker code must not execute Git

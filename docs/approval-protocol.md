@@ -53,8 +53,8 @@ mkdir -p -m 700 ~/.config/pact
 pact approvals
 ```
 
-The command uses `approvals.socket` from `$XDG_CONFIG_HOME/pact/config.json`,
-defaulting to `~/.config/pact/config.json`. Relative socket paths resolve against
+The command uses `approvals.socket` from `$XDG_CONFIG_HOME/pact/config.yaml`,
+defaulting to `~/.config/pact/config.yaml`. Relative socket paths resolve against
 the config directory; `~/` uses your home directory. Use `--socket PATH` to
 override the socket or run without a config file.
 
@@ -72,21 +72,19 @@ and refuses to replace an existing path. Keep its parent directory private.
 
 ## Configuration
 
-```json
-{
-  "approvals": {
-    "socket": "~/.config/pact/approval.sock",
-    "timeoutSeconds": 60
-  },
-  "mcp": {
-    "forgejo": {
-      "url": "https://forge.example.com/mcp",
-      "tokenFile": "forgejo-token",
-      "allowedTools": ["^(get|list)_"],
-      "approvalTools": ["^(create|update|delete)_"]
-    }
-  }
-}
+```yaml
+approvals:
+  socket: ~/.config/pact/approval.sock
+  timeoutSeconds: 60
+
+mcp:
+  forgejo:
+    url: https://forge.example.com/mcp
+    tokenFile: forgejo-token
+    allowedTools:
+      - '^(get|list)_'
+    approvalTools:
+      - '^(create|update|delete)_'
 ```
 
 `approvalTools` uses the same Go regex syntax and tool names as `allowedTools`.

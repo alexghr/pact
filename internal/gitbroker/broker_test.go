@@ -20,6 +20,7 @@ import (
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/hostbridge"
 	"github.com/alexghr/pact/internal/images"
+	"go.yaml.in/yaml/v4"
 )
 
 func runCommand(t *testing.T, dir string, env []string, program string, args ...string) string {
@@ -44,7 +45,7 @@ func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 
 func writeConfig(t *testing.T, path string, cfg config.Git) {
 	t.Helper()
-	data, err := json.Marshal(config.HostConfig{Git: cfg})
+	data, err := yaml.Dump(config.HostConfig{Git: cfg})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +64,7 @@ func testBroker(t *testing.T, remotes ...string) (*Broker, config.Git, string) {
 	cfg := config.Git{Name: "Pact Agent", Email: "agent@example.test", SSHKey: key, AllowedRemotes: remotes}
 	cfg.KnownHosts = filepath.Join(host, "known_hosts")
 	writeFile(t, cfg.KnownHosts, "", 0600)
-	path := filepath.Join(host, "config.json")
+	path := filepath.Join(host, "config.yaml")
 	writeConfig(t, path, cfg)
 	b, err := New(path)
 	if err != nil {
@@ -119,18 +120,18 @@ func TestConfigReloadFailsClosed(t *testing.T) {
 	server := httptest.NewServer(b)
 	defer server.Close()
 	original := cfg
-	for _, scenario := range []string{"invalid JSON", "invalid remote", "missing Git config", "invalid identity", "missing key", "missing config"} {
+	for _, scenario := range []string{"invalid YAML", "invalid remote", "missing Git config", "invalid identity", "missing key", "missing config"} {
 		t.Run(scenario, func(t *testing.T) {
 			cfg = original
 			writeConfig(t, b.configPath, cfg)
 			switch scenario {
-			case "invalid JSON":
+			case "invalid YAML":
 				writeFile(t, b.configPath, "{", 0600)
 			case "invalid remote":
 				cfg.AllowedRemotes = append(cfg.AllowedRemotes, "https://forge.test/team/other")
 				writeConfig(t, b.configPath, cfg)
 			case "missing Git config":
-				writeFile(t, b.configPath, "{}", 0600)
+				writeFile(t, b.configPath, "", 0600)
 			case "invalid identity":
 				cfg.Name = "Invalid\nName"
 				writeConfig(t, b.configPath, cfg)
@@ -484,12 +485,12 @@ func TestKeyAddedAfterStartup(t *testing.T) {
 	for _, initialKey := range []string{"", "not-created-yet", "no Git section", "no config file"} {
 		t.Run("key="+initialKey, func(t *testing.T) {
 			host, workspace := t.TempDir(), t.TempDir()
-			path := filepath.Join(host, "config.json")
+			path := filepath.Join(host, "config.yaml")
 			cfg := config.Git{Name: "Pact \"Agent\" \\ team\tOne", Email: "agent@example.test", SSHKey: initialKey}
 			writeConfig(t, path, cfg)
 			switch initialKey {
 			case "no Git section":
-				writeFile(t, path, "{}", 0600)
+				writeFile(t, path, "", 0600)
 			case "no config file":
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)

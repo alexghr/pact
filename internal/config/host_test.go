@@ -1,11 +1,12 @@
 package config
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v4"
 )
 
 func TestWorkspaceRootLayout(t *testing.T) {
@@ -19,7 +20,7 @@ func TestWorkspaceRootLayout(t *testing.T) {
 	for _, link := range []struct{ path, target string }{
 		{"config-link", "config"},
 		{"database-link", "workspaces"},
-		{"config/linked.json", "workspaces/config.json"},
+		{"config/linked.yaml", "workspaces/config.yaml"},
 		{"dangling", "missing"},
 	} {
 		if err := os.Symlink(filepath.Join(base, link.target), filepath.Join(base, link.path)); err != nil {
@@ -30,19 +31,19 @@ func TestWorkspaceRootLayout(t *testing.T) {
 	for _, tt := range []struct {
 		name, workspaceRoot, databasePath, harnessStateRoot, defaultHarness, configFile, wantError string
 	}{
-		{"first launch", "../new/workspaces", "../state/store.sqlite", "../state/harness", "", "config.json", ""},
-		{"relative paths", "managed", "state/store.sqlite", "state/harness", "agy", "config.json", ""},
-		{"sibling with shared prefix", "../workspaces", "../workspaces-state/store.sqlite", "../workspaces-harness", "pi", "config.json", ""},
-		{"nested database", "../workspaces", "../workspaces/new/store.sqlite", "../state/harness", "", "config.json", "must not contain databasePath"},
-		{"database equals root", "../workspaces", "../workspaces", "../state/harness", "", "config.json", "must not contain databasePath"},
-		{"nested harness state", "../workspaces", "../state/store.sqlite", "../workspaces/harness", "", "config.json", "must not contain harnessStateRoot"},
-		{"harness state symlink", "../workspaces", "../state/store.sqlite", "../database-link/harness", "", "config.json", "must not contain harnessStateRoot"},
-		{"invalid default harness", "../new/workspaces", "../state/store.sqlite", "../state/harness", "codex", "config.json", "invalid defaultHarness"},
-		{"config directory", ".", "../state/store.sqlite", "../state/harness", "", "config.json", "must not contain config directory"},
-		{"root symlink", "../config-link", "../state/store.sqlite", "../state/harness", "", "config.json", "must not contain config directory"},
-		{"database parent symlink", "../workspaces", "../database-link/store.sqlite", "../state/harness", "", "config.json", "must not contain databasePath"},
-		{"config file symlink", "../workspaces", "../state/store.sqlite", "../state/harness", "", "linked.json", "must not contain config file"},
-		{"dangling root symlink", "../dangling", "../state/store.sqlite", "../state/harness", "", "config.json", "resolve workspaceRoot"},
+		{"first launch", "../new/workspaces", "../state/store.sqlite", "../state/harness", "", "config.yaml", ""},
+		{"relative paths", "managed", "state/store.sqlite", "state/harness", "agy", "config.yaml", ""},
+		{"sibling with shared prefix", "../workspaces", "../workspaces-state/store.sqlite", "../workspaces-harness", "pi", "config.yaml", ""},
+		{"nested database", "../workspaces", "../workspaces/new/store.sqlite", "../state/harness", "", "config.yaml", "must not contain databasePath"},
+		{"database equals root", "../workspaces", "../workspaces", "../state/harness", "", "config.yaml", "must not contain databasePath"},
+		{"nested harness state", "../workspaces", "../state/store.sqlite", "../workspaces/harness", "", "config.yaml", "must not contain harnessStateRoot"},
+		{"harness state symlink", "../workspaces", "../state/store.sqlite", "../database-link/harness", "", "config.yaml", "must not contain harnessStateRoot"},
+		{"invalid default harness", "../new/workspaces", "../state/store.sqlite", "../state/harness", "codex", "config.yaml", "invalid defaultHarness"},
+		{"config directory", ".", "../state/store.sqlite", "../state/harness", "", "config.yaml", "must not contain config directory"},
+		{"root symlink", "../config-link", "../state/store.sqlite", "../state/harness", "", "config.yaml", "must not contain config directory"},
+		{"database parent symlink", "../workspaces", "../database-link/store.sqlite", "../state/harness", "", "config.yaml", "must not contain databasePath"},
+		{"config file symlink", "../workspaces", "../state/store.sqlite", "../state/harness", "", "linked.yaml", "must not contain config file"},
+		{"dangling root symlink", "../dangling", "../state/store.sqlite", "../state/harness", "", "config.yaml", "resolve workspaceRoot"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := HostConfig{
@@ -51,7 +52,7 @@ func TestWorkspaceRootLayout(t *testing.T) {
 				HarnessStateRoot: tt.harnessStateRoot,
 				DefaultHarness:   tt.defaultHarness,
 			}
-			data, err := json.Marshal(cfg)
+			data, err := yaml.Dump(cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -82,8 +83,8 @@ func TestWorkspaceRootLayout(t *testing.T) {
 	t.Run("default harnessStateRoot", func(t *testing.T) {
 		stateHome := t.TempDir()
 		t.Setenv("XDG_STATE_HOME", stateHome)
-		path := filepath.Join(t.TempDir(), "config.json")
-		if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := InitEmptyConfig(path); err != nil {
 			t.Fatal(err)
 		}
 		loaded, err := Load(path)
@@ -179,11 +180,11 @@ func TestChiefConfigValidationAndPaths(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			data, err := json.Marshal(tt.cfg)
+			data, err := yaml.Dump(tt.cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			path := filepath.Join(configDir, "config.json")
+			path := filepath.Join(configDir, "config.yaml")
 			if err := os.WriteFile(path, data, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -410,11 +411,11 @@ func TestStaffConfigValidationAndPaths(t *testing.T) {
 		if cfg.HarnessStateRoot == "" {
 			cfg.HarnessStateRoot = "../state/harness"
 		}
-		data, err := json.Marshal(cfg)
+		data, err := yaml.Dump(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		path := filepath.Join(configDir, "config.json")
+		path := filepath.Join(configDir, "config.yaml")
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -460,8 +461,8 @@ func TestStaffConfigValidationAndPaths(t *testing.T) {
 	})
 
 	t.Run("empty staff map preserves anonymous mode", func(t *testing.T) {
-		path := filepath.Join(configDir, "config.json")
-		raw := `{"databasePath":"../state/store.sqlite","workspaceRoot":"../workspaces","harnessStateRoot":"../state/harness","staff":{}}`
+		path := filepath.Join(configDir, "config.yaml")
+		raw := "databasePath: ../state/store.sqlite\nworkspaceRoot: ../workspaces\nharnessStateRoot: ../state/harness\nstaff: {}\n"
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -554,6 +555,181 @@ func TestStaffConfigValidationAndPaths(t *testing.T) {
 			_, err := writeAndLoad(t, tt.cfg)
 			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
 				t.Fatalf("Load() error = %v, want %q", err, tt.wantError)
+			}
+		})
+	}
+}
+
+func TestLoadYAML(t *testing.T) {
+	t.Run("multiline block scalar prompts and comments", func(t *testing.T) {
+		stateHome := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", stateHome)
+
+		configDir := t.TempDir()
+		path := filepath.Join(configDir, "config.yaml")
+		raw := `# Host configuration
+defaultHarness: pi
+
+chief:
+  harness: agy
+  model: gemini-fast
+  effort: low
+  prompt: |-
+    Triage incoming items.
+
+    - Dispatch concrete tasks to staff.
+    - Ask the operator when requirements are ambiguous.
+
+staff:
+  bob:
+    description: Backend engineer
+    prompt: |
+      Keep diffs minimal.
+      Include targeted tests.
+
+mcp:
+  forgejo:
+    url: http://127.0.0.1:3000/mcp
+    tokenFile: forgejo-token
+    allowedTools:
+      - '^(get|list)_.*$'
+`
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantChiefPrompt := "Triage incoming items.\n\n- Dispatch concrete tasks to staff.\n- Ask the operator when requirements are ambiguous."
+		if loaded.Chief == nil || loaded.Chief.Prompt != wantChiefPrompt {
+			t.Fatalf("Chief.Prompt = %q, want %q", loaded.Chief.Prompt, wantChiefPrompt)
+		}
+		wantBobPrompt := "Keep diffs minimal.\nInclude targeted tests.\n"
+		if got := loaded.Staff["bob"].Prompt; got != wantBobPrompt {
+			t.Fatalf("Staff[bob].Prompt = %q, want %q", got, wantBobPrompt)
+		}
+		if got := loaded.MCP["forgejo"].AllowedTools; len(got) != 1 || got[0] != "^(get|list)_.*$" {
+			t.Fatalf("MCP[forgejo].AllowedTools = %q", got)
+		}
+		if got := loaded.MCP["forgejo"].TokenFile; got != filepath.Join(configDir, "forgejo-token") {
+			t.Fatalf("MCP[forgejo].TokenFile = %q", got)
+		}
+	})
+
+	t.Run("empty and comment-only files load defaults", func(t *testing.T) {
+		stateHome := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", stateHome)
+
+		for _, tt := range []struct {
+			name    string
+			content string
+		}{
+			{"empty", ""},
+			{"whitespace and comments", "# Pact configuration\n\n  # indented comment\n"},
+			{"explicit single document markers", "---\ndefaultHarness: pi\n...\n"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				if err := os.WriteFile(path, []byte(tt.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				loaded, err := Load(path)
+				if err != nil {
+					t.Fatalf("Load() error = %v", err)
+				}
+				if loaded.DatabasePath != filepath.Join(stateHome, "pact", "store.sqlite") {
+					t.Fatalf("DatabasePath = %q", loaded.DatabasePath)
+				}
+			})
+		}
+	})
+
+	t.Run("InitEmptyConfig preserves existing file", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := InitEmptyConfig(path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err != nil {
+			t.Fatalf("Load() after InitEmptyConfig: %v", err)
+		}
+		if err := os.WriteFile(path, []byte("defaultHarness: agy\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := InitEmptyConfig(path); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.DefaultHarness != "agy" {
+			t.Fatalf("DefaultHarness = %q, want agy", loaded.DefaultHarness)
+		}
+	})
+
+	for _, tt := range []struct {
+		name      string
+		content   string
+		wantError string
+	}{
+		{
+			name:      "unknown top-level key",
+			content:   "default_harness: pi\n",
+			wantError: "not found",
+		},
+		{
+			name:      "unknown nested chief key",
+			content:   "chief:\n  unknownField: true\n",
+			wantError: "not found",
+		},
+		{
+			name:      "unknown nested staff key",
+			content:   "staff:\n  bob:\n    unknownField: true\n",
+			wantError: "not found",
+		},
+		{
+			name:      "duplicate top-level key",
+			content:   "defaultHarness: pi\ndefaultHarness: agy\n",
+			wantError: "already defined",
+		},
+		{
+			name:      "duplicate nested map key",
+			content:   "mcp:\n  forgejo:\n    url: http://127.0.0.1:3000/mcp\n  forgejo:\n    url: http://127.0.0.1:4000/mcp\n",
+			wantError: "already defined",
+		},
+		{
+			name:      "multiple documents",
+			content:   "defaultHarness: pi\n---\ndefaultHarness: agy\n",
+			wantError: "multiple YAML documents",
+		},
+		{
+			name:      "trailing empty document",
+			content:   "defaultHarness: pi\n---\n",
+			wantError: "multiple YAML documents",
+		},
+		{
+			name:      "trailing invalid document",
+			content:   "defaultHarness: pi\n---\n[invalid\n",
+			wantError: "decode Pact config",
+		},
+		{
+			name:      "non-mapping root",
+			content:   "- pi\n- agy\n",
+			wantError: "decode Pact config",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tt.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("Load() error = %v, want substring %q", err, tt.wantError)
 			}
 		})
 	}

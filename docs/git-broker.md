@@ -39,20 +39,16 @@ are never involved in staging, hooks, filters, merges, or checking out files.
 
 ## Configuration
 
-```json
-{
-  "git": {
-    "name": "Pact Agent",
-    "email": "agent@example.com",
-    "sshKey": "~/.ssh/pact_ed25519",
-    "knownHosts": "~/.ssh/known_hosts",
-    "allowedRemotes": [
-      "ssh://forgejo@forge.example.com/team/project",
-      "git@github.com:team/library.git",
-      "ssh://git@forge.example.com:2222/team/another-project"
-    ]
-  }
-}
+```yaml
+git:
+  name: Pact Agent
+  email: agent@example.com
+  sshKey: ~/.ssh/pact_ed25519
+  knownHosts: ~/.ssh/known_hosts
+  allowedRemotes:
+    - ssh://forgejo@forge.example.com/team/project
+    - git@github.com:team/library.git
+    - ssh://git@forge.example.com:2222/team/another-project
 ```
 
 `sshKey` must be an unencrypted OpenSSH private key. The host needs `ssh` and

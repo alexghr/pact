@@ -42,13 +42,13 @@ func (c configCamelCase) Check(src *srcFiles, out io.Writer) (bool, error) {
 			if err != nil {
 				return fmt.Errorf("%s: %w", src.Position(field.Tag.Pos()), err)
 			}
-			jsonTag, ok := reflect.StructTag(tag).Lookup("json")
-			if !ok || jsonTag == "-" {
+			yamlTag, ok := reflect.StructTag(tag).Lookup("yaml")
+			if !ok || yamlTag == "-" {
 				continue
 			}
-			name, _, _ := strings.Cut(jsonTag, ",")
+			name, _, _ := strings.Cut(yamlTag, ",")
 			if !camelCase.MatchString(name) {
-				fmt.Fprintf(out, "%s: config JSON name must be camelCase: %q\n", src.Position(field.Tag.Pos()), name)
+				fmt.Fprintf(out, "%s: config YAML name must be camelCase: %q\n", src.Position(field.Tag.Pos()), name)
 				failed = true
 			}
 		}

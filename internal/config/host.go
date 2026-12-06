@@ -1,67 +1,70 @@
-// Package config loads the user's Pact settings without external dependencies.
+// Package config loads Pact host and agent settings.
 package config
 
 import (
-	"encoding/json"
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"go.yaml.in/yaml/v4"
 )
 
 type HostConfig struct {
-	Git              Git                  `json:"git,omitzero"`
-	MCP              map[string]MCPServer `json:"mcp,omitempty"`
-	Approvals        Approvals            `json:"approvals,omitzero"`
-	Chief            *Chief               `json:"chief,omitempty"`
-	Staff            map[string]Staff     `json:"staff,omitempty"`
-	DatabasePath     string               `json:"databasePath"`
-	WorkspaceRoot    string               `json:"workspaceRoot"`
-	HarnessStateRoot string               `json:"harnessStateRoot,omitempty"`
-	DefaultHarness   string               `json:"defaultHarness,omitempty"`
-	Path             string               `json:"-"`
+	Git              Git                  `yaml:"git,omitempty"`
+	MCP              map[string]MCPServer `yaml:"mcp,omitempty"`
+	Approvals        Approvals            `yaml:"approvals,omitempty"`
+	Chief            *Chief               `yaml:"chief,omitempty"`
+	Staff            map[string]Staff     `yaml:"staff,omitempty"`
+	DatabasePath     string               `yaml:"databasePath,omitempty"`
+	WorkspaceRoot    string               `yaml:"workspaceRoot,omitempty"`
+	HarnessStateRoot string               `yaml:"harnessStateRoot,omitempty"`
+	DefaultHarness   string               `yaml:"defaultHarness,omitempty"`
+	Path             string               `yaml:"-"`
 }
 
 type Chief struct {
-	Harness   string `json:"harness,omitempty"`
-	Model     string `json:"model,omitempty"`
-	Effort    string `json:"effort,omitempty"`
-	Prompt    string `json:"prompt,omitempty"`
-	Workspace string `json:"workspace,omitempty"`
+	Harness   string `yaml:"harness,omitempty"`
+	Model     string `yaml:"model,omitempty"`
+	Effort    string `yaml:"effort,omitempty"`
+	Prompt    string `yaml:"prompt,omitempty"`
+	Workspace string `yaml:"workspace,omitempty"`
 }
 
 type Staff struct {
-	Description string `json:"description,omitempty"`
-	Harness     string `json:"harness,omitempty"`
-	Model       string `json:"model,omitempty"`
-	Effort      string `json:"effort,omitempty"`
-	Prompt      string `json:"prompt,omitempty"`
-	Workspace   string `json:"workspace,omitempty"`
+	Description string `yaml:"description,omitempty"`
+	Harness     string `yaml:"harness,omitempty"`
+	Model       string `yaml:"model,omitempty"`
+	Effort      string `yaml:"effort,omitempty"`
+	Prompt      string `yaml:"prompt,omitempty"`
+	Workspace   string `yaml:"workspace,omitempty"`
 }
 
 type MCPServer struct {
-	URL           string   `json:"url"`
-	Token         string   `json:"token,omitempty"`
-	TokenFile     string   `json:"tokenFile,omitempty"`
-	AllowedTools  []string `json:"allowedTools,omitempty"`
-	ApprovalTools []string `json:"approvalTools,omitempty"`
+	URL           string   `yaml:"url"`
+	Token         string   `yaml:"token,omitempty"`
+	TokenFile     string   `yaml:"tokenFile,omitempty"`
+	AllowedTools  []string `yaml:"allowedTools,omitempty"`
+	ApprovalTools []string `yaml:"approvalTools,omitempty"`
 }
 
 type Approvals struct {
-	Socket         string `json:"socket"`
-	TimeoutSeconds int    `json:"timeoutSeconds,omitempty"`
+	Socket         string `yaml:"socket"`
+	TimeoutSeconds int    `yaml:"timeoutSeconds,omitempty"`
 }
 
 type Git struct {
-	Name           string   `json:"name"`
-	Email          string   `json:"email"`
-	SSHKey         string   `json:"sshKey"`
-	KnownHosts     string   `json:"knownHosts,omitempty"`
-	AllowedRemotes []string `json:"allowedRemotes,omitempty"`
+	Name           string   `yaml:"name"`
+	Email          string   `yaml:"email"`
+	SSHKey         string   `yaml:"sshKey"`
+	KnownHosts     string   `yaml:"knownHosts,omitempty"`
+	AllowedRemotes []string `yaml:"allowedRemotes,omitempty"`
 }
 
 // RuntimeDir selects Pact's per-user directory under XDG_RUNTIME_DIR, falling
@@ -79,12 +82,12 @@ func DefaultHostPath() string {
 	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "config.json"
+			return "config.yaml"
 		}
 		dir = filepath.Join(home, ".config")
 	}
 
-	return filepath.Join(dir, "pact", "config.json")
+	return filepath.Join(dir, "pact", "config.yaml")
 }
 
 func InitEmptyConfig(path string) error {
@@ -101,8 +104,7 @@ func InitEmptyConfig(path string) error {
 		return fmt.Errorf("create initial config: %w", err)
 	}
 	defer os.Remove(file.Name())
-	err = json.NewEncoder(file).Encode(HostConfig{})
-	if err := errors.Join(err, file.Close()); err != nil {
+	if err := file.Close(); err != nil {
 		return fmt.Errorf("write initial config: %w", err)
 	}
 
@@ -122,8 +124,8 @@ func Load(path string) (HostConfig, error) {
 	if err != nil {
 		return HostConfig{}, fmt.Errorf("open Pact config: %w", err)
 	}
-	var cfg HostConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	cfg, err := decodeHostConfig(data)
+	if err != nil {
 		return HostConfig{}, fmt.Errorf("decode Pact config %s: %w", path, err)
 	}
 	cfg.Path, err = filepath.Abs(path)
@@ -265,6 +267,31 @@ func Load(path string) (HostConfig, error) {
 		seenWorkspaces[canonical] = name
 		cfg.Staff[name] = member
 	}
+	return cfg, nil
+}
+
+func decodeHostConfig(data []byte) (HostConfig, error) {
+	loader, err := yaml.NewLoader(bytes.NewReader(data), yaml.WithKnownFields(), yaml.WithUniqueKeys())
+	if err != nil {
+		return HostConfig{}, err
+	}
+
+	var cfg HostConfig
+	if err := loader.Load(&cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return HostConfig{}, nil
+		}
+		return HostConfig{}, err
+	}
+
+	var extra yaml.Node
+	if err := loader.Load(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return HostConfig{}, err
+		}
+		return HostConfig{}, errors.New("multiple YAML documents are not supported")
+	}
+
 	return cfg, nil
 }
 

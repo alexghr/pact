@@ -12,7 +12,7 @@ Pact stores host-managed Antigravity credentials and defaults under
 and OS keyrings. `harnessStateRoot` defaults to `<stateDir>/harness`
 (`~/.local/state/pact/harness` or `$XDG_STATE_HOME/pact/harness`) and is
 validated so `workspaceRoot` cannot contain it. Set `defaultHarness` to `"agy"`
-or `"pi"` in `config.json` to change the default harness when `--harness` is
+or `"pi"` in `config.yaml` to change the default harness when `--harness` is
 omitted.
 
 ```text

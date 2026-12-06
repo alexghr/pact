@@ -6,18 +6,16 @@ API for adding an integration and how the bridge works.
 
 ## MCP configuration
 
-Add named Streamable HTTP MCP endpoints to your Pact `config.json`:
+Add named Streamable HTTP MCP endpoints to your Pact `config.yaml`:
 
-```json
-{
-  "mcp": {
-    "forgejo": {
-      "url": "http://127.0.0.1:3000/mcp",
-      "tokenFile": "forgejo-token",
-      "allowedTools": ["^get_.*$", "^list_.*$"]
-    }
-  }
-}
+```yaml
+mcp:
+  forgejo:
+    url: http://127.0.0.1:3000/mcp
+    tokenFile: forgejo-token
+    allowedTools:
+      - '^get_.*$'
+      - '^list_.*$'
 ```
 
 `url` is the complete MCP endpoint, rather than a web or REST API URL.
@@ -46,7 +44,7 @@ use `^` and `$` to match a whole name. For example, `^get_issue$` allows exactly
 
 Calls matching neither list are denied. Omitting both lists denies every tool
 call, including for existing server entries. To explicitly allow every tool,
-set `"allowedTools": [".*"]` and omit `approvalTools`.
+set `allowedTools: ['.*']` and omit `approvalTools`.
 Invalid regexes prevent session startup and identify the server and pattern index.
 Permissions are read when a session starts or resumes; restart the run to apply
 config edits. Token files continue to be read on every forwarded request.

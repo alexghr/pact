@@ -26,6 +26,7 @@ import (
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
 	"github.com/alexghr/pact/internal/unixhttp"
+	"go.yaml.in/yaml/v4"
 )
 
 func newInboxTestEnv(t *testing.T, chiefCfg *config.Chief) (string, config.HostConfig, *state.Store) {
@@ -35,7 +36,7 @@ func newInboxTestEnv(t *testing.T, chiefCfg *config.Chief) (string, config.HostC
 	t.Setenv("DOCKER_CONTEXT", "")
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
 
-	configPath := filepath.Join(t.TempDir(), "config.json")
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := config.InitEmptyConfig(configPath); err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +77,7 @@ func newTestInboxScheduler(cfg config.HostConfig, store *state.Store) *inboxSche
 
 func writeHostConfig(t *testing.T, path string, cfg config.HostConfig) {
 	t.Helper()
-	data, err := json.Marshal(cfg)
+	data, err := yaml.Dump(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +194,7 @@ func postChiefToolDirect(handler http.Handler, name string, args map[string]any)
 func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 	_, cfg, store := newInboxTestEnv(t, nil)
 
-	// A FIFO with no writer blocks any ReadFile attempt on config.json while idle.
+	// A FIFO with no writer blocks any ReadFile attempt on config.yaml while idle.
 	fifoPath := filepath.Join(t.TempDir(), "config.fifo")
 	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatal(err)
@@ -221,7 +222,7 @@ func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 			if f, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 				_ = f.Close()
 			}
-			t.Fatalf("idle %s scheduler blocked reading config.json", name)
+			t.Fatalf("idle %s scheduler blocked reading config.yaml", name)
 		}
 	}
 
@@ -230,7 +231,7 @@ func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 	sendWake("worker", scheduler.wakeWorker)
 	sendWake("staff", scheduler.wakeStaff)
 
-	// Disabled with queued items: still must not reload config.json.
+	// Disabled with queued items: still must not reload config.yaml.
 	if err := store.SetInboxEnabled(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +311,7 @@ func TestDaemonInboxLiveConfigReloadAndSessionLinking(t *testing.T) {
 		}
 	}
 
-	// Live-editing config.json to add chief triggers sequential FIFO triage without restart.
+	// Live-editing config.yaml to add chief triggers sequential FIFO triage without restart.
 	chiefWorkspace := filepath.Join(t.TempDir(), "chief-desk")
 	updated := cfg
 	updated.Chief = &config.Chief{
@@ -1104,7 +1105,7 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		// 1. Live session on bob's workspace blocks -w (including symlink) and cold resume of another session,
 		//    including when the client supplies a storage-compatible config lacking staff entries,
 		//    while resuming the already-live session reattaches.
-		clientConfigPath := filepath.Join(t.TempDir(), "client-config.json")
+		clientConfigPath := filepath.Join(t.TempDir(), "client-config.yaml")
 		clientOnlyCfg := loadedCfg
 		clientOnlyCfg.Staff = nil
 		writeHostConfig(t, clientConfigPath, clientOnlyCfg)
@@ -1113,7 +1114,7 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 			t.Fatal(err)
 		}
 		brokenDaemonCfg := loadedCfg
-		brokenDaemonCfg.Path = filepath.Join(base, "missing-daemon-config.json")
+		brokenDaemonCfg.Path = filepath.Join(base, "missing-daemon-config.yaml")
 
 		live := newLiveSession()
 		live.id = liveSessRecord.ID

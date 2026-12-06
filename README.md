@@ -108,17 +108,16 @@ the scheduler is enabled and how many items are running or queued. Manual
 staff workspace.
 
 To enable Chief of Staff triage for `target = "chief"` items, add a `chief`
-block to `config.json`:
+block to `config.yaml`:
 
-```json
-{
-  "chief": {
-    "harness": "agy",
-    "model": "gemini-...",
-    "effort": "low",
-    "prompt": "Prefer drafting a design doc or draft PR for actionable tasks; dismiss noisy alerts."
-  }
-}
+```yaml
+chief:
+  harness: agy
+  model: gemini-...
+  effort: low
+  prompt: |-
+    Prefer drafting a design doc or draft PR for actionable tasks;
+    dismiss noisy alerts.
 ```
 
 When `chief` is configured, the `chief` scheduler claims the oldest queued
@@ -143,30 +142,26 @@ or reopen a worker session.
 
 To route Chief dispatches (or direct `pact inbox add --target <name>` items) to
 named persistent worker profiles instead of anonymous fresh workspaces, add an
-optional `staff` map to `config.json`:
+optional `staff` map to `config.yaml`:
 
-```json
-{
-  "chief": {
-    "harness": "agy",
-    "model": "gemini-...",
-    "effort": "low"
-  },
-  "staff": {
-    "bob": {
-      "description": "Owns project Foo backend and API changes",
-      "harness": "pi",
-      "model": "gpt-...",
-      "effort": "high",
-      "prompt": "Keep changes small and include targeted tests."
-    },
-    "lexy": {
-      "description": "Owns QA, test suites, and release verification",
-      "harness": "agy",
-      "workspace": "~/workspaces/lexy"
-    }
-  }
-}
+```yaml
+chief:
+  harness: agy
+  model: gemini-...
+  effort: low
+
+staff:
+  bob:
+    description: Owns project Foo backend and API changes
+    harness: pi
+    model: gpt-...
+    effort: high
+    prompt: |-
+      Keep changes small and include targeted tests.
+  lexy:
+    description: Owns QA, test suites, and release verification
+    harness: agy
+    workspace: ~/workspaces/lexy
 ```
 
 Each staff entry supports `description`, optional `harness` (`"pi"` or `"agy"`,
@@ -220,17 +215,15 @@ The catalogue defaults to `~/.local/state/pact/store.sqlite`; managed workspaces
 default to `~/.local/state/pact/workspaces/`. `XDG_STATE_HOME` overrides
 `~/.local/state`.
 Set `databasePath`, `workspaceRoot`, `harnessStateRoot`, and optional
-`defaultHarness` (`"pi"` or `"agy"`) in `~/.config/pact/config.json`
+`defaultHarness` (`"pi"` or `"agy"`) in `~/.config/pact/config.yaml`
 (or the file selected by `pact --config PATH daemon`) to choose other locations
 and defaults:
 
-```json
-{
-  "databasePath": "~/.local/state/pact/store.sqlite",
-  "workspaceRoot": "~/.local/state/pact/workspaces",
-  "harnessStateRoot": "~/.local/state/pact/harness",
-  "defaultHarness": "pi"
-}
+```yaml
+databasePath: ~/.local/state/pact/store.sqlite
+workspaceRoot: ~/.local/state/pact/workspaces
+harnessStateRoot: ~/.local/state/pact/harness
+defaultHarness: pi
 ```
 
 Relative paths resolve against the config directory. The managed workspace root
@@ -301,19 +294,17 @@ See [code review](docs/code-review.md) for policy setup and review behavior.
 
 ## Git
 
-Configure a Git identity in `~/.config/pact/config.json`. Pact keeps the private
+Configure a Git identity in `~/.config/pact/config.yaml`. Pact keeps the private
 SSH key on the host and brokers Git transport and signing; the agent uses normal
 `git clone`, `git commit`, `git fetch`, and `git push` commands.
 
-```json
-{
-  "git": {
-    "name": "Pact Agent",
-    "email": "agent@example.com",
-    "sshKey": "~/.ssh/pact_ed25519",
-    "allowedRemotes": ["ssh://forgejo@forge.example.com/team/project"]
-  }
-}
+```yaml
+git:
+  name: Pact Agent
+  email: agent@example.com
+  sshKey: ~/.ssh/pact_ed25519
+  allowedRemotes:
+    - ssh://forgejo@forge.example.com/team/project
 ```
 
 Add the server's verified host key to the host's `~/.ssh/known_hosts` before use.

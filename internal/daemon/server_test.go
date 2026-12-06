@@ -20,6 +20,7 @@ import (
 	"github.com/alexghr/pact/internal/docker"
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
+	"go.yaml.in/yaml/v4"
 )
 
 func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
@@ -101,8 +102,8 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 func TestDaemonSocketLifecycle(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	configPath := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(configPath, []byte("{}"), 0600); err != nil {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.InitEmptyConfig(configPath); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := config.Load(configPath)
@@ -140,11 +141,11 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 			t.Fatalf("resume %d without a saved session: %+v", id, result)
 		}
 	}
-	otherPath := filepath.Join(t.TempDir(), "config.json")
+	otherPath := filepath.Join(t.TempDir(), "config.yaml")
 	other := cfg
 	other.DatabasePath = filepath.Join(t.TempDir(), "other.db")
 	other.WorkspaceRoot = filepath.Join(t.TempDir(), "workspaces")
-	data, err := json.Marshal(other)
+	data, err := yaml.Dump(other)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +191,7 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("DOCKER_CONTEXT", "")
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
-	configPath := filepath.Join(t.TempDir(), "config.json")
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := config.InitEmptyConfig(configPath); err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +439,7 @@ func TestDaemonSetupValidationAndIsolation(t *testing.T) {
 	t.Setenv("DOCKER_CONTEXT", "")
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
 
-	configPath := filepath.Join(t.TempDir(), "config.json")
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := config.InitEmptyConfig(configPath); err != nil {
 		t.Fatal(err)
 	}
@@ -452,11 +453,11 @@ func TestDaemonSetupValidationAndIsolation(t *testing.T) {
 	}
 	defer store.Close()
 
-	otherPath := filepath.Join(t.TempDir(), "other.json")
+	otherPath := filepath.Join(t.TempDir(), "other.yaml")
 	other := cfg
 	other.DatabasePath = filepath.Join(t.TempDir(), "other.db")
 	other.WorkspaceRoot = filepath.Join(t.TempDir(), "other-workspaces")
-	otherBytes, err := json.Marshal(other)
+	otherBytes, err := yaml.Dump(other)
 	if err != nil {
 		t.Fatal(err)
 	}
