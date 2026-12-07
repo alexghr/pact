@@ -515,7 +515,7 @@ func TestIdleShutdownHostCallsAndEscalation(t *testing.T) {
 		t.Fatal("new work did not start a fresh idle interval")
 	}
 	report("stopping")
-	response, err := http.Post(service.URL, "application/json", strings.NewReader("{}"))
+	response, err := http.Post(service.URL+"/mcp/forgejo", "application/json", strings.NewReader(callBody))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,6 +541,193 @@ func TestIdleShutdownHostCallsAndEscalation(t *testing.T) {
 	cause := context.Cause(forceCtx)
 	if err == nil || cause == nil || !strings.Contains(cause.Error(), "native idle shutdown") {
 		t.Fatalf("unresponsive native shutdown was not escalated with a visible reason: %v", err)
+	}
+}
+
+func TestIdleShutdownIgnoresPassiveMCPRequests(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	var logs bytes.Buffer
+	current := newLiveSession()
+	current.id = 86
+	current.logWriter = &logs
+	current.idleTimeout, current.shutdownTimeout = time.Nanosecond, 10*time.Millisecond
+	var sequence uint64
+	report := func(rev uint64, state harness.ActivityState, detail string) harness.Control {
+		t.Helper()
+		sequence++
+		control, err := current.report(harness.Activity{
+			Sequence: sequence,
+			Revision: rev,
+			State:    state,
+			Detail:   detail,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return control
+	}
+
+	serviceCtx, stopService := context.WithCancel(ctx)
+	defer stopService()
+
+	type inflight struct {
+		path    string
+		body    string
+		release chan struct{}
+	}
+	held := make(chan inflight, 8)
+	var completed atomic.Int32
+	terminal := session.Terminal{BeginCall: current.beginCall}
+	service := httptest.NewServer(terminal.Service(serviceCtx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Header.Get("X-Hold") == "1" {
+			release := make(chan struct{})
+			held <- inflight{path: r.URL.Path, body: string(body), release: release}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+		completed.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	})))
+	defer service.Close()
+
+	startHeld := func(path, body string) (inflight, <-chan error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, service.URL+path, strings.NewReader(body))
+			if err != nil {
+				done <- err
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Hold", "1")
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			done <- err
+		}()
+		select {
+		case req := <-held:
+			if req.body != body {
+				t.Fatalf("forwarded body for %s = %q, want %q", path, req.body, body)
+			}
+			return req, done
+		case <-ctx.Done():
+			t.Fatalf("held request %s did not arrive", path)
+			return inflight{}, done
+		}
+	}
+
+	// Open a long-lived MCP subscriptions/listen POST stream that stays open
+	// across the entire session until execution teardown.
+	const listenBody = `{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true}}}`
+	_, listenDone := startHeld("/mcp/example", listenBody)
+
+	// Start genuinely active calls while subscriptions/listen is open.
+	report(2, harness.ActivityWorking, "PreInvocation")
+	const readBody = `{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"example://doc/1"}}`
+	readCall, readDone := startHeld("/mcp/example", readBody)
+	const promptBody = `{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"triage"}}`
+	promptCall, promptDone := startHeld("/mcp/example", promptBody)
+
+	// Active calls must block idle shutdown even after Stop(fullyIdle=true),
+	// and subscriptions/listen must not appear in pendingCalls.
+	if report(42, harness.ActivityIdle, "Stop(fullyIdle=true, reason=NO_TOOL_CALL)").Shutdown {
+		t.Fatal("active resources/read and prompts/get did not block idle shutdown")
+	}
+	if summary := current.activitySummary(); !strings.Contains(summary, "/mcp/example resources/read") ||
+		!strings.Contains(summary, "/mcp/example prompts/get") ||
+		strings.Contains(summary, "subscriptions/listen") {
+		t.Fatalf("unexpected activitySummary while active calls in flight: %s", summary)
+	}
+	if got := logs.String(); !strings.Contains(got, "idle shutdown blocked") ||
+		!strings.Contains(got, "/mcp/example resources/read") ||
+		!strings.Contains(got, "/mcp/example prompts/get") ||
+		strings.Contains(got, "subscriptions/listen") {
+		t.Fatalf("unexpected blocked diagnostics log: %q", got)
+	}
+
+	// Finish active calls while leaving subscriptions/listen open.
+	close(readCall.release)
+	close(promptCall.release)
+	if err := <-readDone; err != nil {
+		t.Fatalf("resources/read failed: %v", err)
+	}
+	if err := <-promptDone; err != nil {
+		t.Fatalf("prompts/get failed: %v", err)
+	}
+
+	// First idle report after active calls drain starts idleSince.
+	if report(42, harness.ActivityIdle, "Stop(fullyIdle=true, reason=NO_TOOL_CALL)").Shutdown {
+		t.Fatal("first idle heartbeat after active calls drained should start idle interval, not shut down immediately")
+	}
+
+	// Passive/background MCP POSTs arriving while idle must reach the handler
+	// intact and must not reset idleSince or block shutdown.
+	passiveRequests := []struct {
+		path string
+		body string
+	}{
+		{"/mcp/example", `{"jsonrpc":"2.0","id":4,"method":"ping"}`},
+		{"/mcp/example", `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`},
+		{"/mcp/example", `{"jsonrpc":"2.0","id":6,"method":"resources/list"}`},
+		{"/mcp/example", `{"jsonrpc":"2.0","id":7,"method":"server/discover"}`},
+		{"/mcp/example", `{"jsonrpc":"2.0","id":8,"method":"initialize","params":{}}`},
+		{"/mcp/example", `{"jsonrpc":"2.0","method":"notifications/initialized"}`},
+		{"/mcp/example", `{"jsonrpc":"2.0","id":"srv-1","result":{"roots":[]}}`},
+		{"/harness/pact_chief", `{"jsonrpc":"2.0","id":9,"method":"ping"}`},
+	}
+	for _, tc := range passiveRequests {
+		resp, err := http.Post(service.URL+tc.path, "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("passive POST %s failed: %v", tc.path, err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(got) != tc.body {
+			t.Fatalf("passive POST %s = %d %q, want 200 %q", tc.path, resp.StatusCode, got, tc.body)
+		}
+	}
+
+	// Next idle heartbeat must request shutdown promptly despite the open
+	// subscriptions/listen stream and intervening passive POSTs.
+	if !report(42, harness.ActivityIdle, "Stop(fullyIdle=true, reason=NO_TOOL_CALL)").Shutdown {
+		t.Fatalf("idle shutdown did not trigger with only subscriptions/listen open (%s)", current.activitySummary())
+	}
+
+	// Once stopping is acknowledged, new active calls must be rejected.
+	report(42, harness.ActivityStopping, "")
+	before := completed.Load()
+	for _, body := range []string{
+		readBody,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_issue"}}`,
+	} {
+		resp, err := http.Post(service.URL+"/mcp/example", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("stopping POST failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusConflict {
+			t.Fatalf("stopping execution admitted active call %s: status %d", body, resp.StatusCode)
+		}
+	}
+	if completed.Load() != before {
+		t.Fatal("rejected active call reached downstream handler")
+	}
+
+	// Execution teardown must still cancel the untracked subscriptions/listen stream.
+	stopService()
+	select {
+	case <-listenDone:
+	case <-ctx.Done():
+		t.Fatal("execution teardown did not cancel open subscriptions/listen stream")
 	}
 }
 

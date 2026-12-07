@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/alexghr/pact/internal/harness"
 )
@@ -41,10 +42,12 @@ func (t Terminal) ServeActivity(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(control)
 }
 
-// Service counts blocking host POST calls, including approvals that outlive a
-// native turn's cancellation. Notification streams and JSON-RPC notifications
-// are not work. Execution teardown cancels all in-flight requests before bridge
-// cleanup.
+// Service tracks active MCP work POSTs that should block detached idle shutdown
+// (including approvals that outlive a native turn's cancellation) and rejects
+// new tracked calls once shutdown is reserved. Passive listeners (such as GET
+// event streams and POST subscriptions/listen), notifications, keepalives, and
+// discovery/list requests are not tracked, while execution teardown still
+// cancels every in-flight request before bridge cleanup.
 func (t Terminal) Service(ctx context.Context, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && t.BeginCall != nil {
@@ -79,12 +82,8 @@ type readCloser struct {
 }
 
 func inspectPostCall(r *http.Request) (string, bool, error) {
-	path := r.URL.Path
-	if path == "" {
-		path = "/"
-	}
 	if r.Body == nil || r.Body == http.NoBody {
-		return path, true, nil
+		return "", false, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxInspectPostBytes+1))
 	if err != nil {
@@ -95,34 +94,35 @@ func inspectPostCall(r *http.Request) (string, bool, error) {
 			Reader: io.MultiReader(bytes.NewReader(data), r.Body),
 			Closer: r.Body,
 		}
-		return path, true, nil
+		return "", false, nil
 	}
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(data))
 
 	var msg struct {
-		ID     json.RawMessage `json:"id"`
-		Method string          `json:"method"`
-		Params struct {
-			Name string `json:"name"`
-		} `json:"params"`
+		Method string         `json:"method"`
+		Params jsontext.Value `json:"params"`
 	}
-	if json.Unmarshal(data, &msg) != nil {
-		return path, true, nil
-	}
-	if strings.HasPrefix(msg.Method, "notifications/") && isEmptyJSONID(msg.ID) {
+	if jsonv2.Unmarshal(data, &msg) != nil {
 		return "", false, nil
 	}
-	if msg.Method == "tools/call" && msg.Params.Name != "" {
-		return path + " tools/call:" + msg.Params.Name, true, nil
-	}
-	if msg.Method != "" {
-		return path + " " + msg.Method, true, nil
-	}
-	return path, true, nil
-}
 
-func isEmptyJSONID(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) == 0 || string(trimmed) == "null"
+	path := r.URL.Path
+	if path == "" {
+		path = "/"
+	}
+	switch msg.Method {
+	case "tools/call":
+		var params struct {
+			Name string `json:"name"`
+		}
+		if len(msg.Params) > 0 && jsonv2.Unmarshal(msg.Params, &params) == nil && params.Name != "" {
+			return path + " tools/call:" + params.Name, true, nil
+		}
+		return path + " tools/call", true, nil
+	case "resources/read", "prompts/get", "completion/complete", "tasks/result", "tasks/update", "tasks/cancel":
+		return path + " " + msg.Method, true, nil
+	default:
+		return "", false, nil
+	}
 }
