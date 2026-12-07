@@ -29,12 +29,12 @@ func allocateWorkspace(ctx context.Context, store *state.Store, w state.Workspac
 	if err := os.Mkdir(w.Path, 0700); err != nil {
 		return err
 	}
-	w.Status = "ready"
+	w.Status = state.WorkspaceReady
 	return store.UpdateWorkspace(ctx, w)
 }
 
 func checkWorkspace(w state.Workspace) error {
-	if w.Status != "ready" {
+	if w.Status != state.WorkspaceReady {
 		return fmt.Errorf("workspace %s is %s; inspect the session and recover it explicitly", w.Path, w.Status)
 	}
 	path, err := resolveWorkspace(w.Path)

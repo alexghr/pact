@@ -270,7 +270,7 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 		unstartedSess.ID: state.Interrupted,
 	} {
 		run, err := store.Session(ctx, id)
-		if err != nil || run.Status != string(want) || run.Error == "" {
+		if err != nil || run.Status != want || run.Error == "" {
 			t.Fatalf("session %d after startup: %+v, %v", id, run, err)
 		}
 	}
@@ -302,7 +302,7 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 
 	// Unlinked and confirmed-stopped items become interrupted; the unverifiable
 	// worker stays running to keep its target queue blocked.
-	for id, want := range map[int64]string{
+	for id, want := range map[int64]state.InboxStatus{
 		chiefID:     state.InboxStatusInterrupted,
 		workerID:    state.InboxStatusRunning,
 		unstartedID: state.InboxStatusInterrupted,

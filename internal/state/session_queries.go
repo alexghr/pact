@@ -20,23 +20,23 @@ type SessionFilter struct {
 
 // Session is a persisted session with its most recent execution.
 type Session struct {
-	ID               int64        `json:"id"`
-	Title            string       `json:"title"`
-	UpdatedAt        int64        `json:"updatedAt"`
-	Workspace        string       `json:"workspace"`
-	WorkspaceManaged bool         `json:"workspaceManaged"`
-	WorkspaceStatus  string       `json:"workspaceStatus"`
-	BackendRef       string       `json:"backendRef,omitempty"`
-	Backend          harness.Name `json:"backend"`
-	CreatedAt        int64        `json:"createdAt"`
-	Status           string       `json:"status"`
-	Error            string       `json:"error,omitempty"`
-	StopReason       string       `json:"stopReason,omitempty"`
-	StoppedAt        int64        `json:"stoppedAt,omitempty"`
-	Settings         Settings     `json:"settings"`
-	ExecutionID      int64        `json:"-"`
-	WorkspaceID      int64        `json:"-"`
-	Storage          Storage      `json:"-"`
+	ID               int64           `json:"id"`
+	Title            string          `json:"title"`
+	UpdatedAt        int64           `json:"updatedAt"`
+	Workspace        string          `json:"workspace"`
+	WorkspaceManaged bool            `json:"workspaceManaged"`
+	WorkspaceStatus  WorkspaceStatus `json:"workspaceStatus"`
+	BackendRef       string          `json:"backendRef,omitempty"`
+	Backend          harness.Name    `json:"backend"`
+	CreatedAt        int64           `json:"createdAt"`
+	Status           ExecutionStatus `json:"status"`
+	Error            string          `json:"error,omitempty"`
+	StopReason       StopReason      `json:"stopReason,omitempty"`
+	StoppedAt        int64           `json:"stoppedAt,omitempty"`
+	Settings         Settings        `json:"settings"`
+	ExecutionID      int64           `json:"-"`
+	WorkspaceID      int64           `json:"-"`
+	Storage          Storage         `json:"-"`
 }
 
 const sessionQuery = `

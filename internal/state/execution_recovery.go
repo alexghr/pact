@@ -9,7 +9,7 @@ import (
 
 type UnfinishedExecution struct {
 	ID, SessionID int64
-	Status        string
+	Status        ExecutionStatus
 	Engine        sql.NullString
 	ContainerID   string
 	Error         string

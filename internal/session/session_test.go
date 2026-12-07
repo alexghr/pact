@@ -105,13 +105,13 @@ func TestRecoverExecutionsOutcomes(t *testing.T) {
 	cases := []struct {
 		name       string
 		sessionID  int64
-		wantStatus string
+		wantStatus state.ExecutionStatus
 		wantError  string
 	}{
-		{"unstarted", unstarted.ID, string(state.Interrupted), "before starting the agent container"},
-		{"tracked unreachable", tracked.ID, string(state.StopUnconfirmed), "cannot verify agent container"},
-		{"pre-tracking", preTracking.ID, string(state.StopUnconfirmed), "previous Pact version did not record"},
-		{"missing metadata", missingMeta.ID, string(state.StopUnconfirmed), "agent container identity is missing"},
+		{"unstarted", unstarted.ID, state.Interrupted, "before starting the agent container"},
+		{"tracked unreachable", tracked.ID, state.StopUnconfirmed, "cannot verify agent container"},
+		{"pre-tracking", preTracking.ID, state.StopUnconfirmed, "previous Pact version did not record"},
+		{"missing metadata", missingMeta.ID, state.StopUnconfirmed, "agent container identity is missing"},
 	}
 	for _, tc := range cases {
 		got, err := store.Session(ctx, tc.sessionID)

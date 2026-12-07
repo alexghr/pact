@@ -307,7 +307,7 @@ func (s *Session) runContainer(ctx context.Context, config docker.ContainerConfi
 // Cleanup releases temporary resources and records the outcome. Persistent
 // workspace files, agent state, and the shared service are retained. The caller
 // supplies the run outcome and any requested stop reason.
-func (s *Session) Cleanup(runErr error, stopReason string) error {
+func (s *Session) Cleanup(runErr error, stopReason state.StopReason) error {
 	if s.closed {
 		return s.cleanupErr
 	}

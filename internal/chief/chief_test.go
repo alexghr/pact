@@ -258,7 +258,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			}
 		}
 
-		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_inbox","arguments":{"target":"bob","status":"queued","parentId":7,"limit":10}}}`))
+		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_inbox","arguments":{"target":"bob","status":" QUEUED ","parentId":7,"limit":10}}}`))
 		if resp.Result.IsError || h.Decided() || gotQuery != (InboxListQuery{Target: "bob", Status: "queued", ParentID: 7, Limit: 10}) {
 			t.Fatalf("list_inbox = %+v query=%+v decided=%v", resp, gotQuery, h.Decided())
 		}
@@ -519,8 +519,13 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		tasksSchema := listed.Result.Tools[0].InputSchema.Properties["tasks"]
 		if tasksSchema.MaxItems != DefaultMaxDispatchesPerTurn ||
 			strings.Join(tasksSchema.Items.Required, ",") != "staff,brief" ||
-			strings.Join(tasksSchema.Items.Properties["staff"].Enum, ",") != "bob,lexy" {
+			strings.Join(tasksSchema.Items.Properties["staff"].Enum, ",") != "bob,lexy" ||
+			strings.Join(tasksSchema.Items.Properties["harness"].Enum, ",") != "pi,agy" {
 			t.Fatalf("dispatch tasks schema = %+v", tasksSchema)
+		}
+		humanSchema := listed.Result.Tools[0].InputSchema.Properties["humanMessages"]
+		if strings.Join(humanSchema.Items.Properties["kind"].Enum, ",") != "note,question" {
+			t.Fatalf("dispatch humanMessages schema = %+v", humanSchema)
 		}
 
 		for _, args := range []string{

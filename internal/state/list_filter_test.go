@@ -200,12 +200,12 @@ func TestInboxListFilters(t *testing.T) {
 	loc := time.FixedZone("UTC-5", -5*3600)
 	now := time.Date(2026, 12, 6, 10, 0, 0, 0, loc)
 
-	insertItem := func(target, status string, ts time.Time) int64 {
+	insertItem := func(target string, status InboxStatus, ts time.Time) int64 {
 		t.Helper()
 		id, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
 			Target: target,
 			Source: InboxSourceManual,
-			Text:   target + " " + status,
+			Text:   target + " " + string(status),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -216,13 +216,13 @@ func TestInboxListFilters(t *testing.T) {
 		return id
 	}
 
-	insertChild := func(parentID int64, target, status string, ts time.Time) int64 {
+	insertChild := func(parentID int64, target string, status InboxStatus, ts time.Time) int64 {
 		t.Helper()
 		id, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
 			ParentID: parentID,
 			Target:   target,
 			Source:   InboxSourceChief,
-			Text:     target + " child " + status,
+			Text:     target + " child " + string(status),
 		})
 		if err != nil {
 			t.Fatal(err)

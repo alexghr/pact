@@ -2,12 +2,30 @@ package state
 
 import "context"
 
+// WorkspaceStatus records the allocation lifecycle of a workspace directory.
+type WorkspaceStatus string
+
+const (
+	WorkspaceAllocating WorkspaceStatus = "allocating"
+	WorkspaceReady      WorkspaceStatus = "ready"
+)
+
+// Valid reports whether s is a valid workspace status.
+func (s WorkspaceStatus) Valid() bool {
+	switch s {
+	case WorkspaceAllocating, WorkspaceReady:
+		return true
+	default:
+		return false
+	}
+}
+
 type Workspace struct {
 	ID      int64
 	Path    string
 	Owner   string
 	Managed bool
-	Status  string
+	Status  WorkspaceStatus
 }
 
 func (s *Store) Workspace(ctx context.Context, id int64) (Workspace, error) {

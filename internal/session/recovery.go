@@ -23,7 +23,7 @@ func RecoverExecutions(ctx context.Context, store *state.Store) error {
 	var engine string
 	var engineErr error
 	for _, execution := range executions {
-		notStarted := execution.Status == "starting" && execution.Engine.Valid && execution.Engine.String == "" && execution.ContainerID == ""
+		notStarted := execution.Status == state.Starting && execution.Engine.Valid && execution.Engine.String == "" && execution.ContainerID == ""
 		stopped := notStarted
 		var detail string
 		switch {

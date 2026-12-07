@@ -13,33 +13,130 @@ import (
 	"github.com/alexghr/pact/internal/harness"
 )
 
+// InboxSource identifies what created an inbox item.
+type InboxSource string
+
+// InboxStatus records an inbox item's lifecycle state.
+type InboxStatus string
+
 const (
 	InboxTargetChief  = "chief"
 	InboxTargetWorker = "worker"
 	InboxTargetHuman  = "human"
 
-	InboxSourceManual = "manual"
-	InboxSourceChief  = "chief"
-	InboxSourceRetry  = "retry"
+	InboxSourceManual InboxSource = "manual"
+	InboxSourceChief  InboxSource = "chief"
+	InboxSourceRetry  InboxSource = "retry"
 
-	InboxStatusQueued      = "queued"
-	InboxStatusRunning     = "running"
-	InboxStatusCompleted   = "completed"
-	InboxStatusDismissed   = "dismissed"
-	InboxStatusFailed      = "failed"
-	InboxStatusInterrupted = "interrupted"
+	InboxStatusQueued      InboxStatus = "queued"
+	InboxStatusRunning     InboxStatus = "running"
+	InboxStatusCompleted   InboxStatus = "completed"
+	InboxStatusDismissed   InboxStatus = "dismissed"
+	InboxStatusFailed      InboxStatus = "failed"
+	InboxStatusInterrupted InboxStatus = "interrupted"
 )
+
+// InboxSources returns all valid inbox item sources in canonical order.
+func InboxSources() []InboxSource {
+	return []InboxSource{InboxSourceManual, InboxSourceChief, InboxSourceRetry}
+}
+
+// Valid reports whether s is a valid inbox item source.
+func (s InboxSource) Valid() bool {
+	switch s {
+	case InboxSourceManual, InboxSourceChief, InboxSourceRetry:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseInboxSource trims whitespace and matches a raw inbox source case-insensitively.
+func ParseInboxSource(raw string) (InboxSource, error) {
+	switch InboxSource(strings.ToLower(strings.TrimSpace(raw))) {
+	case InboxSourceManual:
+		return InboxSourceManual, nil
+	case InboxSourceChief:
+		return InboxSourceChief, nil
+	case InboxSourceRetry:
+		return InboxSourceRetry, nil
+	default:
+		return "", fmt.Errorf("invalid inbox source %q (expected one of: %s)", raw, joinEnumValues(InboxSources()))
+	}
+}
+
+// InboxStatuses returns all valid inbox item statuses in canonical order.
+func InboxStatuses() []InboxStatus {
+	return []InboxStatus{
+		InboxStatusQueued,
+		InboxStatusRunning,
+		InboxStatusCompleted,
+		InboxStatusDismissed,
+		InboxStatusFailed,
+		InboxStatusInterrupted,
+	}
+}
+
+// Valid reports whether s is a valid inbox item status.
+func (s InboxStatus) Valid() bool {
+	switch s {
+	case InboxStatusQueued, InboxStatusRunning, InboxStatusCompleted, InboxStatusDismissed, InboxStatusFailed, InboxStatusInterrupted:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminal reports whether s is a terminal inbox item status.
+func (s InboxStatus) IsTerminal() bool {
+	switch s {
+	case InboxStatusCompleted, InboxStatusDismissed, InboxStatusFailed, InboxStatusInterrupted:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsRetryable reports whether an inbox item in status s can be retried.
+func (s InboxStatus) IsRetryable() bool {
+	switch s {
+	case InboxStatusFailed, InboxStatusInterrupted, InboxStatusDismissed:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseInboxStatus trims whitespace and matches a raw inbox status case-insensitively.
+func ParseInboxStatus(raw string) (InboxStatus, error) {
+	switch InboxStatus(strings.ToLower(strings.TrimSpace(raw))) {
+	case InboxStatusQueued:
+		return InboxStatusQueued, nil
+	case InboxStatusRunning:
+		return InboxStatusRunning, nil
+	case InboxStatusCompleted:
+		return InboxStatusCompleted, nil
+	case InboxStatusDismissed:
+		return InboxStatusDismissed, nil
+	case InboxStatusFailed:
+		return InboxStatusFailed, nil
+	case InboxStatusInterrupted:
+		return InboxStatusInterrupted, nil
+	default:
+		return "", fmt.Errorf("invalid inbox status %q (expected one of: %s)", raw, joinEnumValues(InboxStatuses()))
+	}
+}
 
 type InboxItem struct {
 	ID          int64        `json:"id"`
 	ParentID    int64        `json:"parentId,omitempty"`
 	Target      string       `json:"target"`
-	Source      string       `json:"source"`
+	Source      InboxSource  `json:"source"`
 	Text        string       `json:"text"`
 	Harness     harness.Name `json:"harness,omitempty"`
 	Model       string       `json:"model,omitempty"`
 	Effort      string       `json:"effort,omitempty"`
-	Status      string       `json:"status"`
+	Status      InboxStatus  `json:"status"`
 	Detail      string       `json:"detail,omitempty"`
 	SessionID   int64        `json:"sessionId,omitempty"`
 	ExecutionID int64        `json:"-"`
@@ -52,12 +149,12 @@ type InboxItem struct {
 type InboxFilter struct {
 	Target   string
 	ParentID int64
-	Statuses []string
+	Statuses []InboxStatus
 	Since    time.Time
 	Limit    int
 }
 
-type InboxStatus struct {
+type InboxSchedulerStatus struct {
 	Enabled bool `json:"enabled"`
 	Running int  `json:"running"`
 	Queued  int  `json:"queued"`
@@ -66,7 +163,7 @@ type InboxStatus struct {
 type EnqueueInboxItem struct {
 	ParentID   int64
 	Target     string
-	Source     string
+	Source     InboxSource
 	Text       string
 	RequestKey string
 	Harness    harness.Name
@@ -170,6 +267,12 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 	}
 	if item.Source == "" {
 		item.Source = InboxSourceManual
+	} else {
+		source, err := ParseInboxSource(string(item.Source))
+		if err != nil {
+			return EnqueueInboxItem{}, err
+		}
+		item.Source = source
 	}
 	if rawHarness := strings.TrimSpace(string(item.Harness)); rawHarness != "" {
 		parsed, err := harness.ParseName(rawHarness)
@@ -258,8 +361,8 @@ func (s *Store) InboxChildren(ctx context.Context, parentID int64) ([]InboxItem,
 	return items, rows.Err()
 }
 
-func (s *Store) InboxStatus(ctx context.Context) (InboxStatus, error) {
-	var status InboxStatus
+func (s *Store) InboxStatus(ctx context.Context) (InboxSchedulerStatus, error) {
+	var status InboxSchedulerStatus
 	err := s.db.QueryRowContext(ctx, `
 		SELECT enabled,
 		       (SELECT COUNT(*) FROM inbox_items WHERE status = 'running'),
@@ -446,10 +549,8 @@ func (s *Store) CompleteInboxAndEnqueueMany(ctx context.Context, parentID int64,
 }
 
 // FinishInboxItem transitions a running inbox item to a terminal status.
-func (s *Store) FinishInboxItem(ctx context.Context, id int64, status, detail string) error {
-	switch status {
-	case InboxStatusCompleted, InboxStatusDismissed, InboxStatusFailed, InboxStatusInterrupted:
-	default:
+func (s *Store) FinishInboxItem(ctx context.Context, id int64, status InboxStatus, detail string) error {
+	if !status.IsTerminal() {
 		return fmt.Errorf("invalid terminal inbox status %q", status)
 	}
 	result, err := s.db.ExecContext(ctx, `
@@ -495,20 +596,19 @@ func (s *Store) RetryInbox(ctx context.Context, itemID int64) (InboxItem, error)
 	}
 	defer tx.Rollback()
 
-	var target, text, harness, model, effort, status string
+	var target, text, harnessName, model, effort string
+	var status InboxStatus
 	err = tx.QueryRowContext(ctx, `
 		SELECT target, text, harness, model, effort, status
 		FROM inbox_items WHERE id = ?
-	`, itemID).Scan(&target, &text, &harness, &model, &effort, &status)
+	`, itemID).Scan(&target, &text, &harnessName, &model, &effort, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return InboxItem{}, fmt.Errorf("inbox item %d not found: %w", itemID, sql.ErrNoRows)
 	}
 	if err != nil {
 		return InboxItem{}, fmt.Errorf("read inbox item %d: %w", itemID, err)
 	}
-	switch status {
-	case InboxStatusFailed, InboxStatusInterrupted, InboxStatusDismissed:
-	default:
+	if !status.IsRetryable() {
 		return InboxItem{}, fmt.Errorf("inbox item %d with status %q is not retryable", itemID, status)
 	}
 
@@ -520,7 +620,7 @@ func (s *Store) RetryInbox(ctx context.Context, itemID int64) (InboxItem, error)
 		RETURNING id, COALESCE(parent_id, 0), target, source, text,
 		          harness, model, effort, status, detail,
 		          0, COALESCE(execution_id, 0), created_at, 0, 0, COALESCE(delivered_at, 0)
-	`, itemID, target, text, harness, model, effort, time.Now().UnixMilli()))
+	`, itemID, target, text, harnessName, model, effort, time.Now().UnixMilli()))
 	if err != nil {
 		return InboxItem{}, fmt.Errorf("retry inbox item %d: %w", itemID, err)
 	}

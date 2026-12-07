@@ -17,7 +17,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/alexghr/pact/internal/harness"
+	"github.com/alexghr/pact/internal/state"
 )
+
+// HumanMessageKind classifies an operator message queued alongside dispatch tasks.
+type HumanMessageKind string
+
+// StaffStatus reports live availability for a configured staff member.
+type StaffStatus string
 
 const (
 	MCPServerName = "pact_chief"
@@ -28,14 +35,55 @@ const (
 	DefaultListInboxLimit = 20
 	MaxListInboxLimit     = 50
 
-	HumanMessageKindNote     = "note"
-	HumanMessageKindQuestion = "question"
+	HumanMessageKindNote     HumanMessageKind = "note"
+	HumanMessageKindQuestion HumanMessageKind = "question"
+
+	StaffStatusIdle        StaffStatus = "idle"
+	StaffStatusBusy        StaffStatus = "busy"
+	StaffStatusUnconfirmed StaffStatus = "unconfirmed"
 
 	maxBriefBytes        = 64 * 1024
 	maxHumanMessageBytes = 16 * 1024
 	maxSummaryBytes      = 4 * 1024
 	readPreviewRunes     = 240
 )
+
+// HumanMessageKinds returns all valid operator message kinds in canonical order.
+func HumanMessageKinds() []HumanMessageKind {
+	return []HumanMessageKind{HumanMessageKindNote, HumanMessageKindQuestion}
+}
+
+// Valid reports whether k is a valid operator message kind.
+func (k HumanMessageKind) Valid() bool {
+	switch k {
+	case HumanMessageKindNote, HumanMessageKindQuestion:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseHumanMessageKind trims whitespace and matches a raw operator message kind case-insensitively.
+func ParseHumanMessageKind(raw string) (HumanMessageKind, error) {
+	switch HumanMessageKind(strings.ToLower(strings.TrimSpace(raw))) {
+	case HumanMessageKindNote:
+		return HumanMessageKindNote, nil
+	case HumanMessageKindQuestion:
+		return HumanMessageKindQuestion, nil
+	default:
+		return "", fmt.Errorf("invalid kind %q (expected %q or %q)", raw, HumanMessageKindNote, HumanMessageKindQuestion)
+	}
+}
+
+// Valid reports whether s is a valid staff availability status.
+func (s StaffStatus) Valid() bool {
+	switch s {
+	case StaffStatusIdle, StaffStatusBusy, StaffStatusUnconfirmed:
+		return true
+	default:
+		return false
+	}
+}
 
 type DispatchTask struct {
 	Staff   string       `json:"staff,omitempty"`
@@ -46,8 +94,8 @@ type DispatchTask struct {
 }
 
 type HumanMessage struct {
-	Kind string `json:"kind"`
-	Text string `json:"text"`
+	Kind HumanMessageKind `json:"kind"`
+	Text string           `json:"text"`
 }
 
 type DispatchRequest struct {
@@ -59,7 +107,7 @@ type DispatchRequest struct {
 type CreatedItem struct {
 	ID     int64
 	Target string
-	Kind   string
+	Kind   HumanMessageKind
 }
 
 type StaffMember struct {
@@ -75,10 +123,22 @@ type StaffMember struct {
 	QueuedCount     int
 }
 
+// Status derives the staff member's live availability status.
+func (m StaffMember) Status() StaffStatus {
+	switch {
+	case m.Unconfirmed:
+		return StaffStatusUnconfirmed
+	case m.Busy:
+		return StaffStatusBusy
+	default:
+		return StaffStatusIdle
+	}
+}
+
 type Signal struct {
 	ID        int64
 	ParentID  int64
-	Source    string
+	Source    state.InboxSource
 	Text      string
 	CreatedAt int64
 }
@@ -87,8 +147,8 @@ type RecentItem struct {
 	ID        int64
 	ParentID  int64
 	Target    string
-	Source    string
-	Status    string
+	Source    state.InboxSource
+	Status    state.InboxStatus
 	SessionID int64
 	Detail    string
 	Text      string
@@ -96,7 +156,7 @@ type RecentItem struct {
 
 type InboxListQuery struct {
 	Target   string
-	Status   string
+	Status   state.InboxStatus
 	ParentID int64
 	Limit    int
 }
@@ -105,8 +165,8 @@ type InboxItemSummary struct {
 	ID        int64
 	ParentID  int64
 	Target    string
-	Source    string
-	Status    string
+	Source    state.InboxSource
+	Status    state.InboxStatus
 	SessionID int64
 	Harness   harness.Name
 	Model     string
@@ -192,9 +252,9 @@ func (h *Handler) Close() {
 
 // FormatHumanMessage prefixes a human inbox item body with its kind tag
 // ("[note]" or "[question]") unless the text already begins with that tag.
-func FormatHumanMessage(kind, text string) string {
+func FormatHumanMessage(kind HumanMessageKind, text string) string {
 	text = strings.TrimSpace(text)
-	prefix := "[" + kind + "]"
+	prefix := "[" + string(kind) + "]"
 	if len(text) >= len(prefix) && strings.EqualFold(text[:len(prefix)], prefix) {
 		return text
 	}
@@ -463,7 +523,7 @@ func (h *Handler) parseDispatchArgs(args jsontext.Value) (DispatchRequest, error
 				return DispatchRequest{}, fmt.Errorf("task %d: dispatch requires staff (available: %s)", i+1, strings.Join(h.actions.Staff, ", "))
 			}
 			task.Staff = strings.TrimSpace(*item.Staff)
-			if strings.EqualFold(task.Staff, "chief") {
+			if strings.EqualFold(task.Staff, state.InboxTargetChief) {
 				return DispatchRequest{}, fmt.Errorf("task %d: target %q is forbidden (no recursive fan-out)", i+1, task.Staff)
 			}
 			if !slices.Contains(h.actions.Staff, task.Staff) {
@@ -484,14 +544,13 @@ func (h *Handler) parseDispatchArgs(args jsontext.Value) (DispatchRequest, error
 		messages = make([]HumanMessage, 0, len(raw.HumanMessages))
 	}
 	for i, item := range raw.HumanMessages {
-		kind := strings.ToLower(strings.TrimSpace(item.Kind))
-		if kind == "" {
-			kind = HumanMessageKindNote
-		}
-		switch kind {
-		case HumanMessageKindNote, HumanMessageKindQuestion:
-		default:
-			return DispatchRequest{}, fmt.Errorf("humanMessages[%d]: invalid kind %q (expected %q or %q)", i+1, item.Kind, HumanMessageKindNote, HumanMessageKindQuestion)
+		kind := HumanMessageKindNote
+		if strings.TrimSpace(item.Kind) != "" {
+			var err error
+			kind, err = ParseHumanMessageKind(item.Kind)
+			if err != nil {
+				return DispatchRequest{}, fmt.Errorf("humanMessages[%d]: %w", i+1, err)
+			}
 		}
 		text := strings.TrimSpace(item.Text)
 		if text == "" || !utf8.ValidString(text) {
@@ -515,13 +574,13 @@ func formatDispatchReply(created []CreatedItem) string {
 	fmt.Fprintf(&b, "Committed %d inbox item(s):", len(created))
 	for _, item := range created {
 		switch item.Target {
-		case "human":
+		case state.InboxTargetHuman:
 			if item.Kind != "" {
 				fmt.Fprintf(&b, "\n- #%d -> human (%s)", item.ID, item.Kind)
 			} else {
 				fmt.Fprintf(&b, "\n- #%d -> human", item.ID)
 			}
-		case "worker":
+		case state.InboxTargetWorker:
 			fmt.Fprintf(&b, "\n- #%d -> worker", item.ID)
 		default:
 			fmt.Fprintf(&b, "\n- #%d -> staff %q", item.ID, item.Target)
@@ -552,27 +611,20 @@ func (h *Handler) handleListStaff(w http.ResponseWriter, r *http.Request, id, ar
 			Harness         harness.Name `json:"harness,omitempty"`
 			Model           string       `json:"model,omitempty"`
 			Effort          string       `json:"effort,omitempty"`
-			Status          string       `json:"status"`
+			Status          StaffStatus  `json:"status"`
 			ActiveSessionID int64        `json:"activeSessionId,omitempty"`
 			ActiveBrief     string       `json:"activeBrief,omitempty"`
 			QueuedCount     int          `json:"queuedCount"`
 		}
 		views := make([]staffView, 0, len(staff))
 		for _, member := range staff {
-			status := "idle"
-			switch {
-			case member.Unconfirmed:
-				status = "unconfirmed"
-			case member.Busy:
-				status = "busy"
-			}
 			views = append(views, staffView{
 				Name:            member.Name,
 				Description:     strings.Join(strings.Fields(member.Description), " "),
 				Harness:         member.Harness,
 				Model:           member.Model,
 				Effort:          member.Effort,
-				Status:          status,
+				Status:          member.Status(),
 				ActiveSessionID: member.ActiveSessionID,
 				ActiveBrief:     truncateSummary(member.ActiveBrief, readPreviewRunes),
 				QueuedCount:     member.QueuedCount,
@@ -609,12 +661,12 @@ func (h *Handler) handleListInbox(w http.ResponseWriter, r *http.Request, id, ar
 		}
 		parentID = *raw.ParentID
 	}
-	status := strings.ToLower(strings.TrimSpace(raw.Status))
-	if status != "" {
-		switch status {
-		case "queued", "running", "completed", "dismissed", "failed", "interrupted":
-		default:
-			writeToolResult(w, id, fmt.Sprintf("invalid status %q (expected queued, running, completed, dismissed, failed, or interrupted)", raw.Status), true)
+	var status state.InboxStatus
+	if strings.TrimSpace(raw.Status) != "" {
+		var err error
+		status, err = state.ParseInboxStatus(raw.Status)
+		if err != nil {
+			writeToolResult(w, id, err.Error(), true)
 			return
 		}
 	}
@@ -673,8 +725,8 @@ func (h *Handler) handleGetInboxItem(w http.ResponseWriter, r *http.Request, id,
 			ID        int64              `json:"id"`
 			ParentID  int64              `json:"parentId,omitempty"`
 			Target    string             `json:"target"`
-			Source    string             `json:"source"`
-			Status    string             `json:"status"`
+			Source    state.InboxSource  `json:"source"`
+			Status    state.InboxStatus  `json:"status"`
 			SessionID int64              `json:"sessionId,omitempty"`
 			Harness   harness.Name       `json:"harness,omitempty"`
 			Model     string             `json:"model,omitempty"`
@@ -703,18 +755,18 @@ func (h *Handler) handleGetInboxItem(w http.ResponseWriter, r *http.Request, id,
 }
 
 type inboxSummaryView struct {
-	ID          int64        `json:"id"`
-	ParentID    int64        `json:"parentId,omitempty"`
-	Target      string       `json:"target"`
-	Source      string       `json:"source"`
-	Status      string       `json:"status"`
-	SessionID   int64        `json:"sessionId,omitempty"`
-	Harness     harness.Name `json:"harness,omitempty"`
-	Model       string       `json:"model,omitempty"`
-	Effort      string       `json:"effort,omitempty"`
-	CreatedAt   string       `json:"createdAt,omitempty"`
-	Detail      string       `json:"detail,omitempty"`
-	TextPreview string       `json:"textPreview"`
+	ID          int64             `json:"id"`
+	ParentID    int64             `json:"parentId,omitempty"`
+	Target      string            `json:"target"`
+	Source      state.InboxSource `json:"source"`
+	Status      state.InboxStatus `json:"status"`
+	SessionID   int64             `json:"sessionId,omitempty"`
+	Harness     harness.Name      `json:"harness,omitempty"`
+	Model       string            `json:"model,omitempty"`
+	Effort      string            `json:"effort,omitempty"`
+	CreatedAt   string            `json:"createdAt,omitempty"`
+	Detail      string            `json:"detail,omitempty"`
+	TextPreview string            `json:"textPreview"`
 }
 
 func toInboxSummaryView(item InboxItemSummary) inboxSummaryView {
@@ -927,10 +979,10 @@ func writeStaffLine(b *strings.Builder, member StaffMember) {
 		fmt.Fprintf(b, " (defaults: %s)", strings.Join(defaults, ", "))
 	}
 
-	status := "idle"
+	status := StaffStatusIdle
 	var details []string
 	if member.Busy {
-		status = "busy"
+		status = StaffStatusBusy
 		brief := truncateSummary(member.ActiveBrief, 140)
 		switch {
 		case member.ActiveSessionID != 0 && brief != "":
@@ -1033,7 +1085,7 @@ func toolDefinitions(staff []string, maxDispatches, maxHumanMessages int) []map[
 							"properties": map[string]any{
 								"kind": map[string]any{
 									"type":        "string",
-									"enum":        []string{HumanMessageKindNote, HumanMessageKindQuestion},
+									"enum":        HumanMessageKinds(),
 									"description": "Message kind: \"note\" (default, non-blocking breakdown/caveat) or \"question\" (blocking operator input).",
 								},
 								"text": map[string]any{
@@ -1106,7 +1158,7 @@ func toolDefinitions(staff []string, maxDispatches, maxHumanMessages int) []map[
 					},
 					"status": map[string]any{
 						"type":        "string",
-						"enum":        []string{"queued", "running", "completed", "dismissed", "failed", "interrupted"},
+						"enum":        state.InboxStatuses(),
 						"description": "Optional status filter.",
 					},
 					"parentId": map[string]any{

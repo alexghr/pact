@@ -115,7 +115,7 @@ func findInboxChild(t *testing.T, ctx context.Context, store *state.Store, paren
 	return state.InboxItem{}
 }
 
-func awaitInboxStatus(t *testing.T, ctx context.Context, store *state.Store, id int64, want string) state.InboxItem {
+func awaitInboxStatus(t *testing.T, ctx context.Context, store *state.Store, id int64, want state.InboxStatus) state.InboxItem {
 	t.Helper()
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -738,7 +738,7 @@ func TestInboxClaimErrorAndWorkerOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		text   string
 		runErr error
-		want   string
+		want   state.InboxStatus
 		detail string
 	}{
 		{text: "Complete worker", want: state.InboxStatusCompleted},
@@ -1413,9 +1413,9 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 		case <-runCtx.Done():
 		}
 		s.mu.Lock()
-		stopReason := ""
+		var stopReason state.StopReason
 		if s.stopping {
-			stopReason = "detachedIdle"
+			stopReason = state.StopReasonDetachedIdle
 		}
 		if s.checkTimer != nil {
 			s.checkTimer.Stop()

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -602,7 +603,7 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 		t.Fatalf("HasUnfinishedExecution with older stopUnconfirmed = (%v, %v), want true", unfinished, err)
 	}
 	blocking, ok, err := store.UnfinishedSessionExecution(ctx, worker2Sess.ID)
-	if err != nil || !ok || blocking.ID != worker2Sess.ExecutionID || blocking.Status != string(StopUnconfirmed) {
+	if err != nil || !ok || blocking.ID != worker2Sess.ExecutionID || blocking.Status != StopUnconfirmed {
 		t.Fatalf("UnfinishedSessionExecution = (%+v, %v, %v), want exec %d", blocking, ok, err, worker2Sess.ExecutionID)
 	}
 }
@@ -701,5 +702,58 @@ func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
 	retried, err := store.RetryInbox(ctx, childIDs[0])
 	if err != nil || retried.ParentID != childIDs[0] || retried.Target != "bob" || retried.Source != InboxSourceRetry {
 		t.Fatalf("RetryInbox(child) = (%+v, %v)", retried, err)
+	}
+}
+
+func TestEnumParsingAndStoreBoundaries(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "store.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	for _, want := range ExecutionStatuses() {
+		if !want.Valid() {
+			t.Errorf("ExecutionStatus(%q).Valid() = false", want)
+		}
+		got, err := ParseExecutionStatus(" " + strings.ToUpper(string(want)) + " ")
+		if err != nil || got != want {
+			t.Errorf("ParseExecutionStatus(%q) = (%q, %v), want (%q, nil)", want, got, err, want)
+		}
+	}
+	if _, err := ParseExecutionStatus("queued"); err == nil {
+		t.Error("ParseExecutionStatus(queued) succeeded, want error")
+	}
+
+	for _, want := range InboxStatuses() {
+		if !want.Valid() {
+			t.Errorf("InboxStatus(%q).Valid() = false", want)
+		}
+		got, err := ParseInboxStatus(" " + strings.ToUpper(string(want)) + " ")
+		if err != nil || got != want {
+			t.Errorf("ParseInboxStatus(%q) = (%q, %v), want (%q, nil)", want, got, err, want)
+		}
+	}
+	if _, err := ParseInboxStatus("succeeded"); err == nil {
+		t.Error("ParseInboxStatus(succeeded) succeeded, want error")
+	}
+
+	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: InboxTargetWorker, Source: "webhook", Text: "bad source"}); err == nil {
+		t.Error("EnqueueInbox accepted invalid source")
+	}
+	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: InboxTargetWorker, Source: InboxSourceManual, Harness: "codex", Text: "bad harness"}); err == nil {
+		t.Error("EnqueueInbox accepted invalid harness")
+	}
+
+	sess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Owner: "uid:1", Status: WorkspaceReady}, Session{Backend: "pi"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, sess.ExecutionID, "bogus", 1, "", ""); err == nil {
+		t.Error("FinishExecution accepted invalid execution status")
+	}
+	if err := store.FinishExecution(ctx, sess.ExecutionID, Succeeded, 0, "", "bogusReason"); err == nil {
+		t.Error("FinishExecution accepted invalid stop reason")
 	}
 }

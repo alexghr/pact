@@ -432,7 +432,7 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 				Limit:    query.Limit,
 			}
 			if query.Status != "" {
-				filter.Statuses = []string{query.Status}
+				filter.Statuses = []state.InboxStatus{query.Status}
 			}
 			items, err := s.store.InboxItems(callCtx, filter)
 			if err != nil {

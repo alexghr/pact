@@ -510,9 +510,9 @@ func (s *liveSession) run(ctx context.Context, run *session.Session, size docker
 	close(exited)
 	<-shutdownDone
 	s.mu.Lock()
-	stopReason := ""
+	var stopReason state.StopReason
 	if s.checking {
-		stopReason = "detachedIdle"
+		stopReason = state.StopReasonDetachedIdle
 		if !s.stopping {
 			err = errors.Join(err, errors.New("native idle shutdown exited without acknowledgement"))
 		}

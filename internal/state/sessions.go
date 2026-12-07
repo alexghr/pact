@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -37,6 +38,68 @@ const (
 	Interrupted     ExecutionStatus = "interrupted"
 	StopUnconfirmed ExecutionStatus = "stopUnconfirmed"
 )
+
+// ExecutionStatuses returns all valid execution statuses in canonical order.
+func ExecutionStatuses() []ExecutionStatus {
+	return []ExecutionStatus{
+		Starting,
+		Running,
+		StopUnconfirmed,
+		Succeeded,
+		Failed,
+		StartupFailed,
+		Interrupted,
+	}
+}
+
+// Valid reports whether s is a valid execution status.
+func (s ExecutionStatus) Valid() bool {
+	switch s {
+	case Starting, Running, Succeeded, Failed, StartupFailed, Interrupted, StopUnconfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseExecutionStatus trims whitespace and matches a raw execution status case-insensitively.
+func ParseExecutionStatus(raw string) (ExecutionStatus, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "starting":
+		return Starting, nil
+	case "running":
+		return Running, nil
+	case "stopunconfirmed":
+		return StopUnconfirmed, nil
+	case "succeeded":
+		return Succeeded, nil
+	case "failed":
+		return Failed, nil
+	case "startupfailed":
+		return StartupFailed, nil
+	case "interrupted":
+		return Interrupted, nil
+	default:
+		return "", fmt.Errorf("invalid session status %q (expected one of: %s)", raw, joinEnumValues(ExecutionStatuses()))
+	}
+}
+
+// StopReason identifies why Pact intentionally stopped a session execution.
+type StopReason string
+
+const (
+	StopReasonDetachedIdle StopReason = "detachedIdle"
+)
+
+// Valid reports whether r is a valid non-empty stop reason.
+func (r StopReason) Valid() bool {
+	switch r {
+	case StopReasonDetachedIdle:
+		return true
+	default:
+		return false
+	}
+}
 
 // CreateSession records a workspace, session, and initial execution atomically.
 // When inboxItemID is nonzero, it also links the execution to that running inbox item.
@@ -118,7 +181,13 @@ func (s *Store) StartExecution(ctx context.Context, id int64) error {
 	return recordUpdate(result, err)
 }
 
-func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionStatus, exitCode int, message, stopReason string) error {
+func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionStatus, exitCode int, message string, stopReason StopReason) error {
+	if !status.Valid() {
+		return fmt.Errorf("invalid execution status %q", status)
+	}
+	if stopReason != "" && !stopReason.Valid() {
+		return fmt.Errorf("invalid stop reason %q", stopReason)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -134,7 +203,7 @@ func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionS
 	// Worker and staff items follow execution exit directly; chief items
 	// transition through their MCP decision or the chief scheduler's post-turn check.
 	// Keep any linked running item blocked when container removal is unconfirmed.
-	var inboxStatus string
+	var inboxStatus InboxStatus
 	switch status {
 	case Succeeded:
 		inboxStatus = InboxStatusCompleted

@@ -31,11 +31,11 @@ func createRecord(ctx context.Context, store *state.Store, workspaceRoot string,
 	if err := ValidateBackend(options.Backend); err != nil {
 		return state.Session{}, err
 	}
-	workspace := state.Workspace{Owner: "uid:" + strconv.Itoa(os.Getuid()), Managed: options.Workspace == "", Status: "ready"}
+	workspace := state.Workspace{Owner: "uid:" + strconv.Itoa(os.Getuid()), Managed: options.Workspace == "", Status: state.WorkspaceReady}
 	var err error
 	if workspace.Managed {
 		workspace.Path, err = newWorkspacePath(workspaceRoot)
-		workspace.Status = "allocating"
+		workspace.Status = state.WorkspaceAllocating
 	} else {
 		workspace.Path, err = resolveWorkspace(options.Workspace)
 		if err == nil {
@@ -68,7 +68,7 @@ func createRecord(ctx context.Context, store *state.Store, workspaceRoot string,
 			defer cancel()
 			return state.Session{}, errors.Join(failure, store.FinishExecution(finishCtx, record.ExecutionID, state.StartupFailed, 1, failure.Error(), ""))
 		}
-		record.WorkspaceStatus = "ready"
+		record.WorkspaceStatus = state.WorkspaceReady
 	}
 	return record, nil
 }
@@ -92,6 +92,6 @@ func restoreRecord(ctx context.Context, store *state.Store, id int64) (state.Ses
 	if err != nil {
 		return state.Session{}, err
 	}
-	record.Status, record.Error, record.UpdatedAt = "starting", "", time.Now().UnixMilli()
+	record.Status, record.Error, record.UpdatedAt = state.Starting, "", time.Now().UnixMilli()
 	return record, nil
 }

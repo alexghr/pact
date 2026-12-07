@@ -10,23 +10,18 @@ import (
 	"time"
 )
 
-const (
-	validSessionStatusesHint = "starting, running, stopUnconfirmed, succeeded, failed, startupFailed, interrupted"
-	validInboxStatusesHint   = "queued, running, completed, dismissed, failed, interrupted"
-)
-
 var (
 	// activeSessionStatuses matches unfinished executions that are live or need
 	// operator attention, mirroring UnfinishedExecutions.
 	activeSessionStatuses = []ExecutionStatus{Starting, Running, StopUnconfirmed}
-	activeInboxStatuses   = []string{InboxStatusQueued, InboxStatusRunning}
+	activeInboxStatuses   = []InboxStatus{InboxStatusQueued, InboxStatusRunning}
 )
 
 // BuildSessionFilter resolves list flags into a SessionFilter.
 // When none of all, statuses, or since is set, it defaults to active sessions
 // (starting, running, stopUnconfirmed).
 func BuildSessionFilter(workspace string, statuses []string, since string, all bool, now time.Time) (SessionFilter, error) {
-	parsedStatuses, err := parseStatusList(statuses, parseSessionStatus, "session", validSessionStatusesHint)
+	parsedStatuses, err := parseStatusList(statuses, ParseExecutionStatus)
 	if err != nil {
 		return SessionFilter{}, err
 	}
@@ -61,7 +56,7 @@ func BuildInboxFilter(target string, parentID int64, statuses []string, since st
 		return InboxFilter{}, fmt.Errorf("invalid parent ID %d (must be positive)", parentID)
 	}
 
-	parsedStatuses, err := parseStatusList(statuses, parseInboxStatus, "inbox", validInboxStatusesHint)
+	parsedStatuses, err := parseStatusList(statuses, ParseInboxStatus)
 	if err != nil {
 		return InboxFilter{}, err
 	}
@@ -192,7 +187,7 @@ func parseSinceDuration(s string) (time.Duration, bool) {
 	return total, true
 }
 
-func parseStatusList[T comparable](raw []string, parse func(string) (T, bool), kind, validHint string) ([]T, error) {
+func parseStatusList[T comparable](raw []string, parse func(string) (T, error)) ([]T, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -201,9 +196,9 @@ func parseStatusList[T comparable](raw []string, parse func(string) (T, bool), k
 	for _, entry := range raw {
 		for token := range strings.SplitSeq(entry, ",") {
 			token = strings.TrimSpace(token)
-			status, ok := parse(token)
-			if !ok {
-				return nil, fmt.Errorf("invalid %s status %q (expected one of: %s)", kind, token, validHint)
+			status, err := parse(token)
+			if err != nil {
+				return nil, err
 			}
 			if !slices.Contains(parsed, status) {
 				parsed = append(parsed, status)
@@ -213,48 +208,12 @@ func parseStatusList[T comparable](raw []string, parse func(string) (T, bool), k
 	return parsed, nil
 }
 
-func parseSessionStatus(raw string) (ExecutionStatus, bool) {
-	var status ExecutionStatus
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "starting":
-		status = Starting
-	case "running":
-		status = Running
-	case "stopunconfirmed":
-		status = StopUnconfirmed
-	case "succeeded":
-		status = Succeeded
-	case "failed":
-		status = Failed
-	case "startupfailed":
-		status = StartupFailed
-	case "interrupted":
-		status = Interrupted
-	default:
-		return "", false
+func joinEnumValues[T ~string](values []T) string {
+	parts := make([]string, len(values))
+	for i, v := range values {
+		parts[i] = string(v)
 	}
-	return status, true
-}
-
-func parseInboxStatus(raw string) (string, bool) {
-	var status string
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case InboxStatusQueued:
-		status = InboxStatusQueued
-	case InboxStatusRunning:
-		status = InboxStatusRunning
-	case InboxStatusCompleted:
-		status = InboxStatusCompleted
-	case InboxStatusDismissed:
-		status = InboxStatusDismissed
-	case InboxStatusFailed:
-		status = InboxStatusFailed
-	case InboxStatusInterrupted:
-		status = InboxStatusInterrupted
-	default:
-		return "", false
-	}
-	return status, true
+	return strings.Join(parts, ", ")
 }
 
 func placeholders(n int) string {
