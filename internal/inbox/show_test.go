@@ -26,7 +26,7 @@ func TestWriteShowSingleAndMultiline(t *testing.T) {
 		}
 
 		var buf bytes.Buffer
-		if err := WriteShow(&buf, item, false); err != nil {
+		if err := WriteShow(&buf, item, nil, false); err != nil {
 			t.Fatalf("WriteShow: %v", err)
 		}
 
@@ -63,7 +63,7 @@ func TestWriteShowSingleAndMultiline(t *testing.T) {
 		}
 
 		var buf bytes.Buffer
-		if err := WriteShow(&buf, item, false); err != nil {
+		if err := WriteShow(&buf, item, nil, false); err != nil {
 			t.Fatalf("WriteShow: %v", err)
 		}
 
@@ -109,7 +109,7 @@ func TestWriteShowSingleAndMultiline(t *testing.T) {
 		}
 
 		var buf bytes.Buffer
-		if err := WriteShow(&buf, item, false); err != nil {
+		if err := WriteShow(&buf, item, nil, false); err != nil {
 			t.Fatalf("WriteShow: %v", err)
 		}
 
@@ -146,7 +146,7 @@ func TestWriteShowJSONPreservesRawFields(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := WriteShow(&buf, item, true); err != nil {
+	if err := WriteShow(&buf, item, nil, true); err != nil {
 		t.Fatalf("WriteShow JSON: %v", err)
 	}
 
@@ -156,5 +156,61 @@ func TestWriteShowJSONPreservesRawFields(t *testing.T) {
 	}
 	if !reflect.DeepEqual(decoded, item) {
 		t.Fatalf("decoded JSON = %+v, want %+v", decoded, item)
+	}
+	if strings.Contains(buf.String(), `"children"`) {
+		t.Fatalf("empty children unexpectedly serialized in JSON: %s", buf.String())
+	}
+}
+
+func TestWriteShowChildrenTextAndJSON(t *testing.T) {
+	created := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC).UnixMilli()
+	parent := state.InboxItem{
+		ID:        10,
+		Target:    state.InboxTargetChief,
+		Source:    state.InboxSourceManual,
+		Status:    state.InboxStatusCompleted,
+		CreatedAt: created,
+		Text:      "Split backend and QA work",
+		Detail:    "dispatched 2 tasks + 1 human note",
+	}
+	children := []state.InboxItem{
+		{ID: 11, ParentID: 10, Target: "bob", Source: state.InboxSourceChief, Status: state.InboxStatusRunning, SessionID: 4, CreatedAt: created, Text: "Fix backend\nwith tests"},
+		{ID: 12, ParentID: 10, Target: state.InboxTargetHuman, Source: state.InboxSourceChief, Status: state.InboxStatusQueued, CreatedAt: created, Text: "[note] Split into #11 and #12\x1b[31m"},
+	}
+
+	var textBuf bytes.Buffer
+	if err := WriteShow(&textBuf, parent, children, false); err != nil {
+		t.Fatalf("WriteShow text: %v", err)
+	}
+	gotText := textBuf.String()
+	for _, want := range []string{
+		"Item: 10",
+		"Detail: dispatched 2 tasks + 1 human note",
+		"Children:",
+		"ID", "TARGET", "SOURCE", "STATUS", "SESSION", "TEXT",
+		"11", "bob", "running", "4", `"Fix backend with tests"`,
+		"12", "human", "queued", "-", `"[note] Split into #11 and #12\x1b[31m"`,
+	} {
+		if !strings.Contains(gotText, want) {
+			t.Fatalf("WriteShow text missing %q:\n%s", want, gotText)
+		}
+	}
+	if strings.Contains(gotText, "\x1b") {
+		t.Fatalf("WriteShow text leaked raw escape sequence:\n%q", gotText)
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := WriteShow(&jsonBuf, parent, children, true); err != nil {
+		t.Fatalf("WriteShow JSON: %v", err)
+	}
+	var decoded struct {
+		state.InboxItem
+		Children []state.InboxItem `json:"children"`
+	}
+	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode JSON: %v (%s)", err, jsonBuf.String())
+	}
+	if !reflect.DeepEqual(decoded.InboxItem, parent) || !reflect.DeepEqual(decoded.Children, children) {
+		t.Fatalf("decoded JSON = %+v, want parent=%+v children=%+v", decoded, parent, children)
 	}
 }

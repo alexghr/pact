@@ -50,8 +50,10 @@ type InboxItem struct {
 
 type InboxFilter struct {
 	Target   string
+	ParentID int64
 	Statuses []string
 	Since    time.Time
+	Limit    int
 }
 
 type InboxStatus struct {
@@ -184,6 +186,10 @@ func (s *Store) InboxItems(ctx context.Context, filter InboxFilter) ([]InboxItem
 		clauses = append(clauses, "i.target = ?")
 		args = append(args, filter.Target)
 	}
+	if filter.ParentID > 0 {
+		clauses = append(clauses, "i.parent_id = ?")
+		args = append(args, filter.ParentID)
+	}
 	if len(filter.Statuses) > 0 {
 		clauses = append(clauses, "i.status IN ("+placeholders(len(filter.Statuses))+")")
 		for _, status := range filter.Statuses {
@@ -197,8 +203,13 @@ func (s *Store) InboxItems(ctx context.Context, filter InboxFilter) ([]InboxItem
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
 	}
+	query += " ORDER BY i.created_at DESC, i.id DESC"
+	if filter.Limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, filter.Limit)
+	}
 
-	rows, err := s.db.QueryContext(ctx, query+" ORDER BY i.created_at DESC, i.id DESC", args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list inbox: %w", err)
 	}
@@ -217,6 +228,25 @@ func (s *Store) InboxItems(ctx context.Context, filter InboxFilter) ([]InboxItem
 
 func (s *Store) InboxItem(ctx context.Context, id int64) (InboxItem, error) {
 	return scanInboxItem(s.db.QueryRowContext(ctx, inboxQuery+" WHERE i.id = ?", id))
+}
+
+// InboxChildren returns direct child inbox items of parentID in creation order.
+func (s *Store) InboxChildren(ctx context.Context, parentID int64) ([]InboxItem, error) {
+	rows, err := s.db.QueryContext(ctx, inboxQuery+" WHERE i.parent_id = ? ORDER BY i.id ASC", parentID)
+	if err != nil {
+		return nil, fmt.Errorf("list inbox children for %d: %w", parentID, err)
+	}
+	defer rows.Close()
+
+	items := []InboxItem{}
+	for rows.Next() {
+		item, err := scanInboxItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
 }
 
 func (s *Store) InboxStatus(ctx context.Context) (InboxStatus, error) {
@@ -346,46 +376,64 @@ func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool,
 	return item, true, nil
 }
 
-// CompleteInboxAndEnqueue atomically marks a running parent item completed and
-// inserts a queued child item linked via parent_id.
-func (s *Store) CompleteInboxAndEnqueue(ctx context.Context, parentID int64, child EnqueueInboxItem) (int64, error) {
-	child.ParentID = parentID
-	child.RequestKey = ""
-	child, err := normalizeEnqueueItem(child)
-	if err != nil {
-		return 0, err
+// CompleteInboxAndEnqueueMany atomically marks a running parent item completed
+// with detail and inserts all queued child items linked via parent_id in order.
+func (s *Store) CompleteInboxAndEnqueueMany(ctx context.Context, parentID int64, detail string, children []EnqueueInboxItem) ([]int64, error) {
+	if len(children) == 0 {
+		return nil, errors.New("at least one child inbox item is required")
+	}
+
+	normalized := make([]EnqueueInboxItem, len(children))
+	for i, child := range children {
+		child.ParentID = parentID
+		child.RequestKey = ""
+		var err error
+		child, err = normalizeEnqueueItem(child)
+		if err != nil {
+			return nil, fmt.Errorf("child %d: %w", i+1, err)
+		}
+		if child.Target == InboxTargetChief {
+			return nil, fmt.Errorf("child %d: cannot enqueue target %q from completion", i+1, InboxTargetChief)
+		}
+		normalized[i] = child
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer tx.Rollback()
 
 	result, err := tx.ExecContext(ctx, `
-		UPDATE inbox_items SET status = 'completed'
+		UPDATE inbox_items SET status = 'completed', detail = ?
 		WHERE id = ? AND status = 'running'
-	`, parentID)
+	`, strings.TrimSpace(detail), parentID)
 	if err := recordUpdate(result, err); err != nil {
-		return 0, fmt.Errorf("complete inbox item %d: %w", parentID, err)
+		return nil, fmt.Errorf("complete inbox item %d: %w", parentID, err)
 	}
 
-	var childID int64
-	err = tx.QueryRowContext(ctx, `
-		INSERT INTO inbox_items(
-			parent_id, target, source, text, request_key,
-			harness, model, effort, status, created_at
-		) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'queued', ?)
-		RETURNING id
-	`, parentID, child.Target, child.Source, child.Text,
-		child.Harness, child.Model, child.Effort, time.Now().UnixMilli()).Scan(&childID)
-	if err != nil {
-		return 0, fmt.Errorf("enqueue child inbox item: %w", err)
+	now := time.Now().UnixMilli()
+	childIDs := make([]int64, 0, len(normalized))
+	for i, child := range normalized {
+		var childID int64
+		err = tx.QueryRowContext(ctx, `
+			INSERT INTO inbox_items(
+				parent_id, target, source, text, request_key,
+				harness, model, effort, status, created_at
+			) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'queued', ?)
+			RETURNING id
+		`, parentID, child.Target, child.Source, child.Text,
+			child.Harness, child.Model, child.Effort, now).Scan(&childID)
+		if err != nil {
+			return nil, fmt.Errorf("enqueue child inbox item %d: %w", i+1, err)
+		}
+		childIDs = append(childIDs, childID)
 	}
+
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit inbox completion: %w", err)
+		return nil, fmt.Errorf("commit inbox completion: %w", err)
 	}
-	return childID, nil
+	return childIDs, nil
 }
 
 // FinishInboxItem transitions a running inbox item to a terminal status.

@@ -216,6 +216,23 @@ func TestInboxListFilters(t *testing.T) {
 		return id
 	}
 
+	insertChild := func(parentID int64, target, status string, ts time.Time) int64 {
+		t.Helper()
+		id, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
+			ParentID: parentID,
+			Target:   target,
+			Source:   InboxSourceChief,
+			Text:     target + " child " + status,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.ExecContext(ctx, `UPDATE inbox_items SET status = ?, created_at = ? WHERE id = ?`, status, ts.UnixMilli(), id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
 	midnight := time.Date(2026, 12, 6, 0, 0, 0, 0, loc)
 	idQueuedOld := insertItem(InboxTargetHuman, InboxStatusQueued, now.Add(-3*24*time.Hour))
 	idRunningRecent := insertItem("bob", InboxStatusRunning, now.Add(-30*time.Minute))
@@ -224,10 +241,12 @@ func TestInboxListFilters(t *testing.T) {
 	idFailedRecent := insertItem("bob", InboxStatusFailed, now.Add(-2*time.Hour))
 	idFailedRecentTie := insertItem("bob", InboxStatusFailed, now.Add(-2*time.Hour))
 	idInterruptedOld := insertItem(InboxTargetWorker, InboxStatusInterrupted, now.Add(-48*time.Hour))
+	idChildCompleted := insertChild(idCompletedMidnight, "bob", InboxStatusCompleted, now.Add(-45*time.Minute))
+	idChildQueued := insertChild(idCompletedMidnight, "lexy", InboxStatusQueued, now.Add(-40*time.Minute))
 
-	queryIDs := func(target string, statuses []string, since string, all bool) []int64 {
+	queryIDs := func(target string, parentID int64, statuses []string, since string, all bool) []int64 {
 		t.Helper()
-		filter, err := BuildInboxFilter(target, statuses, since, all, now)
+		filter, err := BuildInboxFilter(target, parentID, statuses, since, all, now)
 		if err != nil {
 			t.Fatalf("BuildInboxFilter: %v", err)
 		}
@@ -243,41 +262,55 @@ func TestInboxListFilters(t *testing.T) {
 	}
 
 	// Default shows only active items (queued, running), newest first.
-	wantDefault := []int64{idRunningRecent, idQueuedOld}
-	if got := queryIDs("", nil, "", false); !slices.Equal(got, wantDefault) {
+	wantDefault := []int64{idRunningRecent, idChildQueued, idQueuedOld}
+	if got := queryIDs("", 0, nil, "", false); !slices.Equal(got, wantDefault) {
 		t.Errorf("default inbox = %v, want %v", got, wantDefault)
 	}
 
 	// Target filter with default active statuses still shows queued human items regardless of age.
-	if got := queryIDs(InboxTargetHuman, nil, "", false); !slices.Equal(got, []int64{idQueuedOld}) {
+	if got := queryIDs(InboxTargetHuman, 0, nil, "", false); !slices.Equal(got, []int64{idQueuedOld}) {
 		t.Errorf("default human inbox = %v, want [%d]", got, idQueuedOld)
 	}
 
 	// -a / --all returns every item, newest first with id DESC tie-breaking.
-	wantAll := []int64{idRunningRecent, idFailedRecentTie, idFailedRecent, idCompletedMidnight, idDismissedBeforeMidnight, idInterruptedOld, idQueuedOld}
-	if got := queryIDs("", nil, "", true); !slices.Equal(got, wantAll) {
+	wantAll := []int64{idRunningRecent, idChildQueued, idChildCompleted, idFailedRecentTie, idFailedRecent, idCompletedMidnight, idDismissedBeforeMidnight, idInterruptedOld, idQueuedOld}
+	if got := queryIDs("", 0, nil, "", true); !slices.Equal(got, wantAll) {
 		t.Errorf("all inbox = %v, want %v", got, wantAll)
+	}
+
+	// --parent disables active-only default to show all children of that parent, and combines with --status.
+	if got := queryIDs("", idCompletedMidnight, nil, "", false); !slices.Equal(got, []int64{idChildQueued, idChildCompleted}) {
+		t.Errorf("parent filter = %v, want [%d %d]", got, idChildQueued, idChildCompleted)
+	}
+	if got := queryIDs("", idCompletedMidnight, []string{"completed"}, "", false); !slices.Equal(got, []int64{idChildCompleted}) {
+		t.Errorf("parent + status filter = %v, want [%d]", got, idChildCompleted)
+	}
+
+	// Limit bounds result count newest-first.
+	limited, err := store.InboxItems(ctx, InboxFilter{Limit: 2})
+	if err != nil || len(limited) != 2 || limited[0].ID != idRunningRecent || limited[1].ID != idChildQueued {
+		t.Errorf("limited inbox = (%+v, %v), want [%d %d]", limited, err, idRunningRecent, idChildQueued)
 	}
 
 	// --status overrides default active filter and supports comma-separated + repeated values.
 	wantStatus := []int64{idFailedRecentTie, idFailedRecent, idInterruptedOld}
-	if got := queryIDs("", []string{"failed,INTERRUPTED", "failed"}, "", false); !slices.Equal(got, wantStatus) {
+	if got := queryIDs("", 0, []string{"failed,INTERRUPTED", "failed"}, "", false); !slices.Equal(got, wantStatus) {
 		t.Errorf("status filter = %v, want %v", got, wantStatus)
 	}
 
 	// --since today disables active-only default and checks exact midnight boundary.
-	wantToday := []int64{idRunningRecent, idFailedRecentTie, idFailedRecent, idCompletedMidnight}
-	if got := queryIDs("", nil, "today", false); !slices.Equal(got, wantToday) {
+	wantToday := []int64{idRunningRecent, idChildQueued, idChildCompleted, idFailedRecentTie, idFailedRecent, idCompletedMidnight}
+	if got := queryIDs("", 0, nil, "today", false); !slices.Equal(got, wantToday) {
 		t.Errorf("since today = %v, want %v", got, wantToday)
 	}
 
 	// Combined --target + --status + --since.
-	if got := queryIDs("bob", []string{"failed"}, "3h", false); !slices.Equal(got, []int64{idFailedRecentTie, idFailedRecent}) {
+	if got := queryIDs("bob", 0, []string{"failed"}, "3h", false); !slices.Equal(got, []int64{idFailedRecentTie, idFailedRecent}) {
 		t.Errorf("combined filter = %v, want [%d %d]", got, idFailedRecentTie, idFailedRecent)
 	}
 
 	// Empty result encodes as JSON [].
-	emptyFilter, err := BuildInboxFilter("bob", []string{"dismissed"}, "", false, now)
+	emptyFilter, err := BuildInboxFilter("bob", 0, []string{"dismissed"}, "", false, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,16 +323,19 @@ func TestInboxListFilters(t *testing.T) {
 		t.Errorf("empty JSON = (%q, %v), want []", encoded, err)
 	}
 
-	// Invalid target, status, and since are rejected.
-	if _, err := BuildInboxFilter("bad target!", nil, "", false, now); err == nil {
+	// Invalid target, parent ID, status, and since are rejected.
+	if _, err := BuildInboxFilter("bad target!", 0, nil, "", false, now); err == nil {
 		t.Error("BuildInboxFilter with bad target succeeded, want error")
 	}
+	if _, err := BuildInboxFilter("", -1, nil, "", false, now); err == nil {
+		t.Error("BuildInboxFilter with negative parentID succeeded, want error")
+	}
 	for _, bad := range [][]string{{""}, {"queued,"}, {"succeeded"}} {
-		if _, err := BuildInboxFilter("", bad, "", false, now); err == nil {
+		if _, err := BuildInboxFilter("", 0, bad, "", false, now); err == nil {
 			t.Errorf("BuildInboxFilter(%v) succeeded, want error", bad)
 		}
 	}
-	if _, err := BuildInboxFilter("", nil, "0m", false, now); err == nil {
+	if _, err := BuildInboxFilter("", 0, nil, "0m", false, now); err == nil {
 		t.Error("BuildInboxFilter with zero duration succeeded, want error")
 	}
 }

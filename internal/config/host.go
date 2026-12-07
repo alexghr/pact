@@ -29,12 +29,33 @@ type HostConfig struct {
 	Path             string               `yaml:"-"`
 }
 
+const (
+	DefaultChiefMaxDispatchesPerTurn    = 3
+	DefaultChiefMaxHumanMessagesPerTurn = 1
+)
+
 type Chief struct {
-	Harness   string `yaml:"harness,omitempty"`
-	Model     string `yaml:"model,omitempty"`
-	Effort    string `yaml:"effort,omitempty"`
-	Prompt    string `yaml:"prompt,omitempty"`
-	Workspace string `yaml:"workspace,omitempty"`
+	Harness                 string `yaml:"harness,omitempty"`
+	Model                   string `yaml:"model,omitempty"`
+	Effort                  string `yaml:"effort,omitempty"`
+	Prompt                  string `yaml:"prompt,omitempty"`
+	Workspace               string `yaml:"workspace,omitempty"`
+	MaxDispatchesPerTurn    *int   `yaml:"maxDispatchesPerTurn,omitempty"`
+	MaxHumanMessagesPerTurn *int   `yaml:"maxHumanMessagesPerTurn,omitempty"`
+}
+
+func (c *Chief) EffectiveMaxDispatchesPerTurn() int {
+	if c == nil || c.MaxDispatchesPerTurn == nil {
+		return DefaultChiefMaxDispatchesPerTurn
+	}
+	return *c.MaxDispatchesPerTurn
+}
+
+func (c *Chief) EffectiveMaxHumanMessagesPerTurn() int {
+	if c == nil || c.MaxHumanMessagesPerTurn == nil {
+		return DefaultChiefMaxHumanMessagesPerTurn
+	}
+	return *c.MaxHumanMessagesPerTurn
 }
 
 type Staff struct {
@@ -174,6 +195,12 @@ func Load(path string) (HostConfig, error) {
 		case "", "pi", "agy":
 		default:
 			return HostConfig{}, fmt.Errorf("invalid chief.harness %q (expected agy or pi)", cfg.Chief.Harness)
+		}
+		if cfg.Chief.MaxDispatchesPerTurn != nil && *cfg.Chief.MaxDispatchesPerTurn < 1 {
+			return HostConfig{}, fmt.Errorf("invalid chief.maxDispatchesPerTurn %d (must be at least 1)", *cfg.Chief.MaxDispatchesPerTurn)
+		}
+		if cfg.Chief.MaxHumanMessagesPerTurn != nil && *cfg.Chief.MaxHumanMessagesPerTurn < 1 {
+			return HostConfig{}, fmt.Errorf("invalid chief.maxHumanMessagesPerTurn %d (must be at least 1)", *cfg.Chief.MaxHumanMessagesPerTurn)
 		}
 	}
 

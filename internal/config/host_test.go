@@ -169,6 +169,39 @@ func TestChiefConfigValidationAndPaths(t *testing.T) {
 			wantError: "invalid chief.harness",
 		},
 		{
+			name: "zero chief maxDispatchesPerTurn rejected",
+			cfg: HostConfig{
+				DatabasePath:     "../state/store.sqlite",
+				WorkspaceRoot:    "../workspaces",
+				HarnessStateRoot: "../state/harness",
+				Chief:            &Chief{MaxDispatchesPerTurn: new(0)},
+			},
+			wantError: "invalid chief.maxDispatchesPerTurn",
+		},
+		{
+			name: "negative chief maxHumanMessagesPerTurn rejected",
+			cfg: HostConfig{
+				DatabasePath:     "../state/store.sqlite",
+				WorkspaceRoot:    "../workspaces",
+				HarnessStateRoot: "../state/harness",
+				Chief:            &Chief{MaxHumanMessagesPerTurn: new(-1)},
+			},
+			wantError: "invalid chief.maxHumanMessagesPerTurn",
+		},
+		{
+			name: "custom chief per-turn caps",
+			cfg: HostConfig{
+				DatabasePath:     "../state/store.sqlite",
+				WorkspaceRoot:    "../workspaces",
+				HarnessStateRoot: "../state/harness",
+				Chief: &Chief{
+					MaxDispatchesPerTurn:    new(5),
+					MaxHumanMessagesPerTurn: new(2),
+				},
+			},
+			wantWorkspace: filepath.Join(base, "workspaces", "chief"),
+		},
+		{
 			name: "reserved pact_chief mcp server",
 			cfg: HostConfig{
 				DatabasePath:     "../state/store.sqlite",
@@ -200,6 +233,20 @@ func TestChiefConfigValidationAndPaths(t *testing.T) {
 			}
 			if loaded.Chief == nil || loaded.Chief.Workspace != tt.wantWorkspace {
 				t.Fatalf("Chief = %+v, want workspace %q", loaded.Chief, tt.wantWorkspace)
+			}
+			wantMaxDispatches := DefaultChiefMaxDispatchesPerTurn
+			if tt.cfg.Chief != nil && tt.cfg.Chief.MaxDispatchesPerTurn != nil {
+				wantMaxDispatches = *tt.cfg.Chief.MaxDispatchesPerTurn
+			}
+			wantMaxHuman := DefaultChiefMaxHumanMessagesPerTurn
+			if tt.cfg.Chief != nil && tt.cfg.Chief.MaxHumanMessagesPerTurn != nil {
+				wantMaxHuman = *tt.cfg.Chief.MaxHumanMessagesPerTurn
+			}
+			if loaded.Chief.EffectiveMaxDispatchesPerTurn() != wantMaxDispatches ||
+				loaded.Chief.EffectiveMaxHumanMessagesPerTurn() != wantMaxHuman {
+				t.Fatalf("Chief caps = (%d, %d), want (%d, %d)",
+					loaded.Chief.EffectiveMaxDispatchesPerTurn(), loaded.Chief.EffectiveMaxHumanMessagesPerTurn(),
+					wantMaxDispatches, wantMaxHuman)
 			}
 			if loaded.Path != path {
 				t.Fatalf("Path = %q, want %q", loaded.Path, path)

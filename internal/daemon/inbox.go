@@ -272,19 +272,19 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			if err != nil {
 				return 0, err
 			}
-			childID, err := s.store.CompleteInboxAndEnqueue(ctx, item.ID, state.EnqueueInboxItem{
+			childIDs, err := s.store.CompleteInboxAndEnqueueMany(ctx, item.ID, "", []state.EnqueueInboxItem{{
 				Target:  target,
 				Source:  state.InboxSourceChief,
 				Text:    req.Brief,
 				Harness: backend,
 				Model:   model,
 				Effort:  effort,
-			})
+			}})
 			if err != nil {
 				return 0, err
 			}
 			signalWake(wake)
-			return childID, nil
+			return childIDs[0], nil
 		},
 		Dismiss: func(callCtx context.Context, reason string) error {
 			if err := ctx.Err(); err != nil {
@@ -302,11 +302,15 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			if err := callCtx.Err(); err != nil {
 				return 0, err
 			}
-			return s.store.CompleteInboxAndEnqueue(ctx, item.ID, state.EnqueueInboxItem{
+			childIDs, err := s.store.CompleteInboxAndEnqueueMany(ctx, item.ID, "", []state.EnqueueInboxItem{{
 				Target: state.InboxTargetHuman,
 				Source: state.InboxSourceChief,
 				Text:   reason,
-			})
+			}})
+			if err != nil {
+				return 0, err
+			}
+			return childIDs[0], nil
 		},
 	})
 
@@ -503,7 +507,7 @@ func finishWorkerItem(daemonCtx context.Context, store *state.Store, itemID int6
 }
 
 func recentInboxContext(ctx context.Context, store *state.Store, excludeID int64, limit int) []chief.RecentItem {
-	items, err := store.InboxItems(ctx, state.InboxFilter{})
+	items, err := store.InboxItems(ctx, state.InboxFilter{Limit: limit + 1})
 	if err != nil {
 		if ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "read recent inbox context: %v\n", err)

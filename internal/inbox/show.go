@@ -7,6 +7,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -14,12 +15,20 @@ import (
 	"github.com/alexghr/pact/internal/state"
 )
 
-// WriteShow writes one inbox item as either machine-readable JSON or a
-// human-readable view. Multi-line text and detail values render with actual
-// newlines as indented blocks while escaping non-printable control characters.
-func WriteShow(out io.Writer, item state.InboxItem, asJSON bool) error {
+// WriteShow writes one inbox item (and any direct children) as either
+// machine-readable JSON or a human-readable view. Multi-line text and detail
+// values render with actual newlines as indented blocks while escaping
+// non-printable control characters.
+func WriteShow(out io.Writer, item state.InboxItem, children []state.InboxItem, asJSON bool) error {
 	if asJSON {
-		return json.NewEncoder(out).Encode(item)
+		type showItem struct {
+			state.InboxItem
+			Children []state.InboxItem `json:"children,omitempty"`
+		}
+		return json.NewEncoder(out).Encode(showItem{
+			InboxItem: item,
+			Children:  children,
+		})
 	}
 
 	writer := bufio.NewWriter(out)
@@ -45,6 +54,22 @@ func WriteShow(out io.Writer, item state.InboxItem, asJSON bool) error {
 	}
 	if item.Detail != "" {
 		writeShowField(writer, "Detail", item.Detail)
+	}
+	if len(children) > 0 {
+		fmt.Fprintln(writer, "Children:")
+		tw := tabwriter.NewWriter(writer, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "  ID\tTARGET\tSOURCE\tSTATUS\tSESSION\tTEXT")
+		for _, child := range children {
+			sess := "-"
+			if child.SessionID != 0 {
+				sess = strconv.FormatInt(child.SessionID, 10)
+			}
+			fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\t%q\n",
+				child.ID, child.Target, child.Source, child.Status, sess, previewPrompt(child.Text, listPromptMaxRunes))
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
 	}
 	return writer.Flush()
 }

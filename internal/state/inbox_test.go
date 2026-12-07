@@ -173,16 +173,20 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 	}
 
 	// Completing chief item with a worker child unlocks the chief queue and populates the worker queue.
-	workerItemID, err := store.CompleteInboxAndEnqueue(ctx, ids[0], EnqueueInboxItem{
+	workerItemIDs, err := store.CompleteInboxAndEnqueueMany(ctx, ids[0], "routed to worker", []EnqueueInboxItem{{
 		Target:  InboxTargetWorker,
 		Source:  InboxSourceChief,
 		Text:    "Draft a PR for signal 1",
 		Harness: "agy",
 		Model:   "gpt-6.2-sol",
 		Effort:  "high",
-	})
-	if err != nil {
-		t.Fatal(err)
+	}})
+	if err != nil || len(workerItemIDs) != 1 {
+		t.Fatalf("CompleteInboxAndEnqueueMany = (%v, %v)", workerItemIDs, err)
+	}
+	workerItemID := workerItemIDs[0]
+	if parent, err := store.InboxItem(ctx, ids[0]); err != nil || parent.Status != InboxStatusCompleted || parent.Detail != "routed to worker" {
+		t.Fatalf("completed chief parent = (%+v, %v)", parent, err)
 	}
 
 	// Both chief and worker targets can run concurrently (1 each).
@@ -222,14 +226,15 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 	}
 
 	// Chief item 2 enqueues a human inbox item; human items are never claimed.
-	humanItemID, err := store.CompleteInboxAndEnqueue(ctx, ids[1], EnqueueInboxItem{
+	humanItemIDs, err := store.CompleteInboxAndEnqueueMany(ctx, ids[1], "asked operator", []EnqueueInboxItem{{
 		Target: InboxTargetHuman,
 		Source: InboxSourceChief,
 		Text:   "Which environment should we deploy to?",
-	})
-	if err != nil {
-		t.Fatal(err)
+	}})
+	if err != nil || len(humanItemIDs) != 1 {
+		t.Fatalf("CompleteInboxAndEnqueueMany(human) = (%v, %v)", humanItemIDs, err)
 	}
+	humanItemID := humanItemIDs[0]
 	humanItem, err := store.InboxItem(ctx, humanItemID)
 	if err != nil || humanItem.ParentID != ids[1] || humanItem.Target != InboxTargetHuman ||
 		humanItem.Source != InboxSourceChief || humanItem.Status != InboxStatusQueued {
@@ -599,5 +604,102 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 	blocking, ok, err := store.UnfinishedSessionExecution(ctx, worker2Sess.ID)
 	if err != nil || !ok || blocking.ID != worker2Sess.ExecutionID || blocking.Status != string(StopUnconfirmed) {
 		t.Fatalf("UnfinishedSessionExecution = (%+v, %v, %v), want exec %d", blocking, ok, err, worker2Sess.ExecutionID)
+	}
+}
+
+func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.sqlite")
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.SetInboxEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	parentID, err := store.AddManualSignal(ctx, "Ship multi-part change", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimInbox(ctx, InboxTargetChief); err != nil || !ok {
+		t.Fatalf("ClaimInbox = (%v, %v)", ok, err)
+	}
+
+	// Rejects empty child list and recursive chief target without altering parent.
+	if _, err := store.CompleteInboxAndEnqueueMany(ctx, parentID, "empty", nil); err == nil {
+		t.Fatal("CompleteInboxAndEnqueueMany(nil) succeeded, want error")
+	}
+	if _, err := store.CompleteInboxAndEnqueueMany(ctx, parentID, "recursive", []EnqueueInboxItem{
+		{Target: InboxTargetChief, Source: InboxSourceChief, Text: "loop"},
+	}); err == nil {
+		t.Fatal("CompleteInboxAndEnqueueMany(chief) succeeded, want error")
+	}
+
+	// Failure mid-batch rolls back both parent status update and earlier child inserts.
+	if _, err := store.db.ExecContext(ctx, `
+		CREATE TRIGGER fail_second_child BEFORE INSERT ON inbox_items
+		WHEN NEW.target = 'lexy'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated insert failure');
+		END
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CompleteInboxAndEnqueueMany(ctx, parentID, "partial batch", []EnqueueInboxItem{
+		{Target: "bob", Source: InboxSourceChief, Text: "Task 1"},
+		{Target: "lexy", Source: InboxSourceChief, Text: "Task 2"},
+	}); err == nil {
+		t.Fatal("CompleteInboxAndEnqueueMany succeeded despite trigger failure")
+	}
+	if parent, err := store.InboxItem(ctx, parentID); err != nil || parent.Status != InboxStatusRunning || parent.Detail != "" {
+		t.Fatalf("parent after rollback = (%+v, %v), want running with empty detail", parent, err)
+	}
+	if children, err := store.InboxChildren(ctx, parentID); err != nil || len(children) != 0 {
+		t.Fatalf("children after rollback = (%+v, %v), want empty", children, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER fail_second_child`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Atomic multi-child commit persists parent detail and all children in order.
+	childIDs, err := store.CompleteInboxAndEnqueueMany(ctx, parentID, "split across bob and lexy", []EnqueueInboxItem{
+		{Target: "bob", Source: InboxSourceChief, Text: "Backend task", Harness: "pi", Model: "gpt-5", Effort: "high"},
+		{Target: "lexy", Source: InboxSourceChief, Text: "QA task", Harness: "agy"},
+		{Target: InboxTargetHuman, Source: InboxSourceChief, Text: "[note] Split into backend and QA."},
+	})
+	if err != nil || len(childIDs) != 3 {
+		t.Fatalf("CompleteInboxAndEnqueueMany = (%v, %v), want 3 child IDs", childIDs, err)
+	}
+	parent, err := store.InboxItem(ctx, parentID)
+	if err != nil || parent.Status != InboxStatusCompleted || parent.Detail != "split across bob and lexy" {
+		t.Fatalf("completed parent = (%+v, %v)", parent, err)
+	}
+	if _, err := store.RetryInbox(ctx, parentID); err == nil {
+		t.Fatal("completed parent must not be retryable after atomic commit")
+	}
+
+	children, err := store.InboxChildren(ctx, parentID)
+	if err != nil || len(children) != 3 {
+		t.Fatalf("InboxChildren = (%+v, %v), want 3 items", children, err)
+	}
+	wantTargets := []string{"bob", "lexy", InboxTargetHuman}
+	for i, child := range children {
+		if child.ID != childIDs[i] || child.ParentID != parentID || child.Target != wantTargets[i] || child.Status != InboxStatusQueued {
+			t.Fatalf("child[%d] = %+v, want id=%d parent=%d target=%s queued", i, child, childIDs[i], parentID, wantTargets[i])
+		}
+	}
+
+	// Failing and retrying one child independently does not affect siblings.
+	if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
+		t.Fatalf("ClaimInbox(bob) = (%v, %v)", ok, err)
+	}
+	if err := store.FinishInboxItem(ctx, childIDs[0], InboxStatusFailed, "boom"); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := store.RetryInbox(ctx, childIDs[0])
+	if err != nil || retried.ParentID != childIDs[0] || retried.Target != "bob" || retried.Source != InboxSourceRetry {
+		t.Fatalf("RetryInbox(child) = (%+v, %v)", retried, err)
 	}
 }

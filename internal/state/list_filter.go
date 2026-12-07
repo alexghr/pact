@@ -51,11 +51,14 @@ func BuildSessionFilter(workspace string, statuses []string, since string, all b
 }
 
 // BuildInboxFilter resolves list flags into an InboxFilter.
-// When none of all, statuses, or since is set, it defaults to active items
-// (queued, running).
-func BuildInboxFilter(target string, statuses []string, since string, all bool, now time.Time) (InboxFilter, error) {
+// When none of all, statuses, since, or parentID is set, it defaults to active
+// items (queued, running).
+func BuildInboxFilter(target string, parentID int64, statuses []string, since string, all bool, now time.Time) (InboxFilter, error) {
 	if target != "" && !IsValidInboxTarget(target) {
 		return InboxFilter{}, fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", target)
+	}
+	if parentID < 0 {
+		return InboxFilter{}, fmt.Errorf("invalid parent ID %d (must be positive)", parentID)
 	}
 
 	parsedStatuses, err := parseStatusList(statuses, parseInboxStatus, "inbox", validInboxStatusesHint)
@@ -71,12 +74,13 @@ func BuildInboxFilter(target string, statuses []string, since string, all bool, 
 		}
 	}
 
-	if len(parsedStatuses) == 0 && !all && since == "" {
+	if len(parsedStatuses) == 0 && !all && since == "" && parentID == 0 {
 		parsedStatuses = slices.Clone(activeInboxStatuses)
 	}
 
 	return InboxFilter{
 		Target:   target,
+		ParentID: parentID,
 		Statuses: parsedStatuses,
 		Since:    sinceTime,
 	}, nil

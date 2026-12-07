@@ -19,7 +19,7 @@ import (
 
 const (
 	addInboxUsage    = "inbox add [--config PATH] [--target TARGET] [--harness agy|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
-	listInboxUsage   = "inbox list [--config PATH] [--target TARGET] [--status STATUS] [--since TIME] [--all] [--json]"
+	listInboxUsage   = "inbox list [--config PATH] [--target TARGET] [--parent ID] [--status STATUS] [--since TIME] [--all] [--json]"
 	showInboxUsage   = "inbox show [--config PATH] [--json] ID"
 	statusInboxUsage = "inbox status [--config PATH] [--json]"
 	enableInboxUsage = "inbox enable [--config PATH]"
@@ -37,6 +37,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	command := args[0]
 	flags := flag.NewFlagSet("pact inbox "+command, flag.ContinueOnError)
 	var configPath, requestKey, target, harness, model, effort, since, usage string
+	var parentID int64
 	var statuses []string
 	var all, asJSON bool
 	addConfigPathFlag(flags, &configPath)
@@ -57,6 +58,14 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	case "list":
 		usage = listInboxUsage
 		flags.StringVar(&target, "target", "", "Filter items by target (chief, worker, human, or staff name)")
+		flags.Func("parent", "Filter items by parent inbox item `ID`", func(v string) error {
+			parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil || parsed <= 0 {
+				return errors.New("parent must be a positive inbox item ID")
+			}
+			parentID = parsed
+			return nil
+		})
 		flags.BoolVar(&all, "all", false, "Show all items, including completed, dismissed, failed, and interrupted")
 		flags.BoolVar(&all, "a", false, "Alias for --all")
 		flags.Func("status", "Filter by `status` (repeatable or comma-separated: queued, running, completed, dismissed, failed, interrupted)", func(v string) error {
@@ -116,7 +125,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			return fmt.Errorf("unexpected argument: %q", flags.Arg(0))
 		}
 		var err error
-		listFilter, err = state.BuildInboxFilter(target, statuses, since, all, time.Now())
+		listFilter, err = state.BuildInboxFilter(target, parentID, statuses, since, all, time.Now())
 		if err != nil {
 			return err
 		}
@@ -172,7 +181,11 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if err != nil {
 			return err
 		}
-		return inbox.WriteShow(os.Stdout, item, asJSON)
+		children, err := store.InboxChildren(ctx, id)
+		if err != nil {
+			return err
+		}
+		return inbox.WriteShow(os.Stdout, item, children, asJSON)
 	case "status":
 		status, err := store.InboxStatus(ctx)
 		if err != nil {
