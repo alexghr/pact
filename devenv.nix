@@ -24,6 +24,7 @@
           pkgs.gopls
           pkgs.docker-client
           pkgs.git
+          pkgs.sqlite
           agents.pi
         ];
         env.GOTOOLCHAIN = "local";
