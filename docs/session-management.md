@@ -139,6 +139,10 @@ settles so containers are removed and per-target queues advance promptly:
      item summaries with truncated `textPreview` and `detail`.
    - `get_inbox_item` (required `id` >= 1): returns the full item (`text`,
      `detail`, metadata) and its direct `children` summaries.
+   - `complete` (required `summary`): mutually exclusive with `dispatch`,
+     `needs_human_input`, and `dismiss`; marks the `chief` item `completed` and
+     stores the summary in `detail` when Chief handles a small, non-code task
+     directly without queueing follow-up.
    - `dispatch`: takes `tasks` (`1..chief.maxDispatchesPerTurn`, default 3; each
      item has `brief`, required `staff` when `staff` is configured and rejected
      otherwise, plus optional `harness`/`model`/`effort`), optional
@@ -171,9 +175,9 @@ settles so containers are removed and per-target queues advance promptly:
      marks the `chief` item `completed` with `detail` and inserts a `queued`
      `[question]` child item with `target = "human"`, `parent_id =
      chiefItem.ID`, and `source = "chief"`. No scheduler claims `human` items.
-   - `dismiss` (required `reason`): mutually exclusive with `dispatch` and
-     `needs_human_input`; marks the `chief` item `dismissed` and stores the
-     reason in `detail`.
+   - `dismiss` (required `reason`): mutually exclusive with `complete`,
+     `dispatch`, and `needs_human_input`; marks the `chief` item `dismissed`
+     and stores the reason in `detail`.
    - Exiting or timing out without recording a decision marks the `chief` item
      `failed` (or `interrupted` on daemon shutdown) with zero partial children.
 2. **Worker scheduler (`target = "worker"`)**: Independently claims the oldest

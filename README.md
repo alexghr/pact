@@ -137,6 +137,9 @@ When `chief` is configured, the `chief` scheduler claims the oldest queued
 `pact_chief` MCP server (`mcp.pact_chief` is reserved). On each turn, Chief may
 inspect live staff and inbox state and records one outcome:
 
+- **Complete directly**: marks the `chief` item `completed` with a summary in
+  `detail` after Chief handles a small, non-code task directly without queueing
+  follow-up.
 - **Dispatch**: atomically completes the `chief` item and inserts
   `1..maxDispatchesPerTurn` queued child items (`parent_id` set to the `chief`
   item, `source = "chief"`) for `target = "worker"` or configured `staff` names

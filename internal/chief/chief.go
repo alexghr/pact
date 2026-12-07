@@ -186,6 +186,7 @@ type Actions struct {
 	MaxDispatchesPerTurn    int
 	MaxHumanMessagesPerTurn int
 	Dispatch                func(ctx context.Context, req DispatchRequest) ([]CreatedItem, error)
+	Complete                func(ctx context.Context, summary string) error
 	Dismiss                 func(ctx context.Context, reason string) error
 	NeedsHumanInput         func(ctx context.Context, reason, summary string) (int64, error)
 	ListStaff               func(ctx context.Context) ([]StaffMember, error)
@@ -203,7 +204,7 @@ const (
 
 // Handler serves Streamable HTTP MCP for one Chief of Staff triage run.
 // Read-only inspection tools may be called any number of times before or after
-// the single atomic write commit (dispatch, needs_human_input, or dismiss).
+// the single atomic write commit (complete, dispatch, needs_human_input, or dismiss).
 type Handler struct {
 	actions          Actions
 	maxDispatches    int
@@ -360,7 +361,7 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 	}
 
 	switch params.Name {
-	case "dispatch", "dismiss", "needs_human_input":
+	case "dispatch", "complete", "dismiss", "needs_human_input":
 		h.mu.Lock()
 		stateErr := h.writeStateErrorLocked()
 		h.mu.Unlock()
@@ -388,6 +389,33 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 				return "", err
 			}
 			return formatDispatchReply(created), nil
+		}
+	case "complete":
+		var input struct {
+			Summary string `json:"summary"`
+		}
+		if err := json.Unmarshal(args, &input, json.RejectUnknownMembers(true)); err != nil {
+			writeToolResult(w, id, fmt.Sprintf("invalid complete arguments: %v", err), true)
+			return
+		}
+		summary := strings.TrimSpace(input.Summary)
+		if summary == "" || !utf8.ValidString(summary) {
+			writeToolResult(w, id, "complete requires a nonempty UTF-8 summary", true)
+			return
+		}
+		if len(summary) > maxSummaryBytes {
+			writeToolResult(w, id, fmt.Sprintf("complete summary exceeds maximum length of %d bytes", maxSummaryBytes), true)
+			return
+		}
+		if h.actions.Complete == nil {
+			writeToolResult(w, id, "complete action is unavailable", true)
+			return
+		}
+		run = func(ctx context.Context) (string, error) {
+			if err := h.actions.Complete(ctx, summary); err != nil {
+				return "", err
+			}
+			return "Completed inbox item. You may now finish your turn.", nil
 		}
 	case "dismiss":
 		var input struct {
@@ -890,23 +918,27 @@ func SystemPrompt(customPrompt string, defaultHarness harness.Name, hasStaff boo
 
 	var b strings.Builder
 	b.WriteString("# Chief of Staff\n\n")
-	b.WriteString("You are Pact's Chief of Staff. Your job is to quickly triage one incoming inbox item and decide whether to dispatch work to agent(s) (optionally with an operator note or question), escalate to the human operator, or dismiss it.\n\n")
+	b.WriteString("You are Pact's Chief of Staff. Your job is to quickly triage one incoming inbox item: handle small, non-code tasks directly when cheap and safe, or decide whether to dispatch work to agent(s) (optionally with an operator note or question), escalate to the human operator, or dismiss it.\n\n")
 	b.WriteString("## Persistent desk\n\n")
-	b.WriteString("`/home/pact/workspace` persists across triage runs. Check existing notes there when relevant to recall operator preferences, active projects, or routing patterns, and keep brief, organized notes (including created child item IDs returned by your decision tool) when something is worth remembering.\n\n")
+	b.WriteString("`/home/pact/workspace` persists across triage runs. Check existing notes there when relevant to recall operator preferences, active projects, or routing patterns, and keep brief, organized notes (including created child item IDs returned by your decision tool) when something is worth remembering. Keep this desk clean: use a temporary directory (for example under `/tmp`) for any ephemeral git clone or rebase rather than cloning repositories into `/home/pact/workspace`.\n\n")
+	b.WriteString("## Direct handling vs. dispatch\n\n")
+	b.WriteString("You may handle a task directly without dispatching another agent only when it involves no code changes, requires minimal research, and can be completed in roughly one command or action (for example: creating an issue, rebasing a clean PR, updating issue/PR metadata, or answering a brief lookup).\n\n")
+	b.WriteString("Dispatch instead whenever the task involves code changes, non-trivial research, or multi-step engineering—or if a quick task hits surprises (such as rebase conflicts, failing checks, or broader investigation). If a direct attempt hits a surprise, stop and dispatch it with what you learned (or ask the human operator if a decision is needed).\n\n")
 	b.WriteString("## Read-only inspection tools\n\n")
 	b.WriteString("Before or after recording your decision, you may call these read-only `pact_chief` tools as many times as needed:\n")
 	b.WriteString("- `list_staff`: Refresh live staff availability (`idle`, `busy`, or `unconfirmed`), active session ID and brief, queued counts, and defaults.\n")
 	b.WriteString("- `list_inbox`: Inspect recent or filtered inbox items by `target`, `status`, `parentId`, and `limit` (default 20, max 50).\n")
 	b.WriteString("- `get_inbox_item`: Read the full text, detail, linked session ID, and children of a specific inbox item.\n\n")
 	b.WriteString("## Decision contract\n\n")
-	b.WriteString("Do not implement the task yourself. Before finishing your turn, commit **exactly one** write decision from `pact_chief` (`dispatch`, `needs_human_input`, or `dismiss`):\n")
+	b.WriteString("Before finishing your turn, commit **exactly one** write decision from `pact_chief` (`complete`, `dispatch`, `needs_human_input`, or `dismiss`):\n")
+	b.WriteString("- `complete`: Mark the item completed after handling an eligible small task directly. Supply a concise `summary` of what was done or found (including any created IDs, URLs, or answers).\n")
 	if hasStaff {
 		fmt.Fprintf(&b, "- `dispatch`: Atomically completes this item and queues `1` to `%d` tasks in `tasks` for configured `staff` members, plus up to `%d` optional operator message(s) in `humanMessages` (`kind: \"note\"` for non-blocking breakdowns/caveats or `kind: \"question\"` when some groundwork can start while one decision needs operator input), and an optional triage `summary`. Tasks assigned to **distinct staff members run in parallel**, while multiple tasks assigned to the **same staff member serialize FIFO** on that member's persistent workspace; spread independent work across distinct idle staff when parallelism is desired. Each task requires `staff` and a clear, self-contained `brief` (workers have their own role prompt and persistent workspace, but do not see your Chief desk notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`), `model`, and `effort` (omitting them uses that staff member's defaults, then `%s`).\n", maxDispatches, maxHumanMessages, defaultHarness)
 	} else {
 		fmt.Fprintf(&b, "- `dispatch`: Atomically completes this item and queues `1` to `%d` tasks in `tasks` for the `worker` target in fresh managed workspaces (anonymous `worker` items run sequentially FIFO), plus up to `%d` optional operator message(s) in `humanMessages` (`kind: \"note\"` or `\"question\"`), and an optional triage `summary`. Each task requires a clear, self-contained `brief` (workers do not see your workspace notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`, default `%s`), `model`, and `effort`.\n", maxDispatches, maxHumanMessages, defaultHarness)
 	}
 	b.WriteString("- `needs_human_input`: Queue a standalone blocking question or request in the `human` inbox when no groundwork can safely begin until the operator provides missing context or a decision.\n")
-	b.WriteString("- `dismiss`: Mutually exclusive with `dispatch` and `needs_human_input`. Dismiss the item when no worker or human follow-up is needed (noise, FYI, or duplicate of active work).\n")
+	b.WriteString("- `dismiss`: Mutually exclusive with `complete`, `dispatch`, and `needs_human_input`. Dismiss the item when no action, worker, or human follow-up is needed (noise, FYI, or duplicate of active work).\n")
 	fmt.Fprintf(&b, "\nNever target `chief` recursively. If a request requires more than %d tasks, consolidate related work or ask the human operator how to prioritize.\n", maxDispatches)
 
 	if trimmed := strings.TrimSpace(customPrompt); trimmed != "" {
@@ -956,7 +988,7 @@ func UserPrompt(signal Signal, staff []StaffMember, recent []RecentItem) string 
 			}
 		}
 	}
-	b.WriteString("\nYou may call read-only `pact_chief` tools (`list_staff`, `list_inbox`, `get_inbox_item`) as needed, then commit exactly one decision (`dispatch`, `needs_human_input`, or `dismiss`) and finish.")
+	b.WriteString("\nYou may call read-only `pact_chief` tools (`list_staff`, `list_inbox`, `get_inbox_item`) as needed, then commit exactly one decision (`complete`, `dispatch`, `needs_human_input`, or `dismiss`) and finish.")
 	return b.String()
 }
 
@@ -1103,8 +1135,23 @@ func toolDefinitions(staff []string, maxDispatches, maxHumanMessages int) []map[
 			},
 		},
 		{
+			"name":        "complete",
+			"description": "Mark the current inbox item completed after handling an eligible small, non-code task directly without queueing worker or human follow-up. Mutually exclusive with dispatch, needs_human_input, and dismiss.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"summary"},
+				"properties": map[string]any{
+					"summary": map[string]any{
+						"type":        "string",
+						"description": "Brief summary of what was done or found, including any created IDs, URLs, or answers.",
+					},
+				},
+			},
+		},
+		{
 			"name":        "dismiss",
-			"description": "Dismiss the current inbox item without queueing worker or human follow-up. Mutually exclusive with dispatch and needs_human_input.",
+			"description": "Dismiss the current inbox item without acting or queueing worker or human follow-up. Mutually exclusive with complete, dispatch, and needs_human_input.",
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1112,7 +1159,7 @@ func toolDefinitions(staff []string, maxDispatches, maxHumanMessages int) []map[
 				"properties": map[string]any{
 					"reason": map[string]any{
 						"type":        "string",
-						"description": "Brief explanation of why no worker or human follow-up is needed.",
+						"description": "Brief explanation of why no action or follow-up is needed.",
 					},
 				},
 			},

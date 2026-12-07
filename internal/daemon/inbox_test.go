@@ -405,13 +405,36 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		t.Fatalf("dismissed item = %+v, %v", item, err)
 	}
 
+	// 1b. Direct completion over real hostbridge marks completed with detail,
+	// creates no child item, does not wake workers, and rejects retries.
+	itemComplete := claimChiefInbox(t, ctx, store, "Create issue for flaky test")
+	hComplete, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemComplete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, client, endpoint = startChiefBridge(t, ctx, hComplete)
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "complete", map[string]any{"summary": "Created issue #42"}); err != nil || strings.Contains(body, `"isError":true`) {
+		t.Fatalf("complete = %q, %v", body, err)
+	}
+	scheduler.finishTriage(ctx, ctx, hComplete, itemComplete.ID, nil)
+	if item, err := store.InboxItem(ctx, itemComplete.ID); err != nil || item.Status != state.InboxStatusCompleted ||
+		item.Detail != "Created issue #42" || drainWorkerWake() {
+		t.Fatalf("completed item = %+v, %v", item, err)
+	}
+	if _, err := store.RetryInbox(ctx, itemComplete.ID); err == nil {
+		t.Fatal("directly completed chief item should not be retryable")
+	}
+	if children, err := store.InboxChildren(ctx, itemComplete.ID); err != nil || len(children) != 0 {
+		t.Fatalf("complete unexpectedly created child items = %+v, %v", children, err)
+	}
+
 	// 2. needs_human_input receives recent inbox context and queues a human child.
 	itemHuman := claimChiefInbox(t, ctx, store, "Migrate prod?")
 	hHuman, optsHuman, err := scheduler.prepareTriage(ctx, loadedCfg, itemHuman)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(optsHuman.Prompt, "expected nightly alert") {
+	if !strings.Contains(optsHuman.Prompt, "expected nightly alert") || !strings.Contains(optsHuman.Prompt, "Created issue #42") {
 		t.Fatalf("prompt missing recent inbox context: %s", optsHuman.Prompt)
 	}
 	_, client, endpoint = startChiefBridge(t, ctx, hHuman)
@@ -515,6 +538,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		args map[string]any
 	}{
 		{name: "dispatch", args: map[string]any{"tasks": []map[string]any{{"brief": "Late worker"}}}},
+		{name: "complete", args: map[string]any{"summary": "Late complete"}},
 		{name: "dismiss", args: map[string]any{"reason": "Late dismiss"}},
 		{name: "needs_human_input", args: map[string]any{"reason": "Late human"}},
 	} {

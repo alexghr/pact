@@ -22,6 +22,7 @@ import (
 
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/pi"
+	"github.com/alexghr/pact/internal/state"
 )
 
 func postMCP(t *testing.T, handler http.Handler, body string) *httptest.ResponseRecorder {
@@ -93,7 +94,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 
 		listW := postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
-		for _, tool := range []string{`"dispatch"`, `"dismiss"`, `"needs_human_input"`, `"list_staff"`, `"list_inbox"`, `"get_inbox_item"`} {
+		for _, tool := range []string{`"dispatch"`, `"complete"`, `"dismiss"`, `"needs_human_input"`, `"list_staff"`, `"list_inbox"`, `"get_inbox_item"`} {
 			if listW.Code != http.StatusOK || !strings.Contains(listW.Body.String(), tool) {
 				t.Fatalf("tools/list missing %s: %d %s", tool, listW.Code, listW.Body.String())
 			}
@@ -172,11 +173,51 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 	})
 
-	t.Run("dismiss and needs_human_input", func(t *testing.T) {
+	t.Run("complete, dismiss, and needs_human_input", func(t *testing.T) {
+		var completed string
+		var readCalls int
+		h0 := NewHandler(Actions{
+			Complete: func(_ context.Context, summary string) error {
+				completed = summary
+				return nil
+			},
+			Dismiss: func(_ context.Context, _ string) error {
+				t.Error("dismiss should not be called after complete")
+				return nil
+			},
+			ListInbox: func(_ context.Context, _ InboxListQuery) ([]InboxItemSummary, error) {
+				readCalls++
+				return []InboxItemSummary{{ID: 1, Target: state.InboxTargetChief, Source: state.InboxSourceManual, Status: state.InboxStatusCompleted, Detail: completed}}, nil
+			},
+		})
+		oversizedSummary, _ := json.Marshal(map[string]string{"summary": strings.Repeat("a", maxSummaryBytes+1)})
+		for _, args := range []string{`{"summary":"  "}`, `{"summary":"done","extra":true}`, string(oversizedSummary)} {
+			resp := decodeToolResponse(t, postMCP(t, h0, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"complete","arguments":%s}}`, args)))
+			if !resp.Result.IsError || h0.Decided() || completed != "" {
+				t.Fatalf("invalid complete %s = %+v decided=%v summary=%q", args, resp, h0.Decided(), completed)
+			}
+		}
+		resp := decodeToolResponse(t, postMCP(t, h0, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"complete","arguments":{"summary":"  Created issue #42  "}}}`))
+		if resp.Result.IsError || !h0.Decided() || completed != "Created issue #42" {
+			t.Fatalf("complete = %+v decided=%v summary=%q", resp, h0.Decided(), completed)
+		}
+		resp = decodeToolResponse(t, postMCP(t, h0, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"changed mind"}}}`))
+		if !resp.Result.IsError || len(resp.Result.Content) == 0 || !strings.Contains(resp.Result.Content[0].Text, "already been recorded") {
+			t.Fatalf("second decision after complete = %+v", resp)
+		}
+		resp = decodeToolResponse(t, postMCP(t, h0, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_inbox","arguments":{}}}`))
+		if resp.Result.IsError || readCalls != 1 {
+			t.Fatalf("read-only tool after complete = %+v readCalls=%d", resp, readCalls)
+		}
+
 		var dismissed string
 		h1 := NewHandler(Actions{
 			Dismiss: func(_ context.Context, reason string) error {
 				dismissed = reason
+				return nil
+			},
+			Complete: func(_ context.Context, _ string) error {
+				t.Error("complete must be rejected after dismiss")
 				return nil
 			},
 			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
@@ -184,13 +225,17 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 				return nil, nil
 			},
 		})
-		resp := decodeToolResponse(t, postMCP(t, h1, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"duplicate alert"}}}`))
+		resp = decodeToolResponse(t, postMCP(t, h1, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"duplicate alert"}}}`))
 		if resp.Result.IsError || !h1.Decided() || dismissed != "duplicate alert" {
 			t.Fatalf("dismiss = %+v decided=%v reason=%q", resp, h1.Decided(), dismissed)
 		}
 		resp = decodeToolResponse(t, postMCP(t, h1, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"brief":"late"}]}}}`))
 		if !resp.Result.IsError {
 			t.Fatalf("dispatch after dismiss = %+v, want error", resp)
+		}
+		resp = decodeToolResponse(t, postMCP(t, h1, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"complete","arguments":{"summary":""}}}`))
+		if !resp.Result.IsError || len(resp.Result.Content) == 0 || !strings.Contains(resp.Result.Content[0].Text, "already been recorded") {
+			t.Fatalf("complete after dismiss = %+v, want already-recorded error", resp)
 		}
 
 		var needed, gotSummary string
@@ -552,8 +597,10 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 	})
 
 	t.Run("prompts cover parallel staff vs FIFO and roster formatting", func(t *testing.T) {
-		sys := SystemPrompt("Prefer small PRs.", "pi", true, 3, 1)
+		sys := SystemPrompt("Prefer small PRs.", harness.Pi, true, 3, 1)
 		for _, want := range []string{
+			"Direct handling vs. dispatch",
+			"`complete`",
 			"distinct staff members run in parallel",
 			"same staff member serialize FIFO",
 			"`list_staff`", "`list_inbox`", "`get_inbox_item`",
@@ -565,12 +612,12 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 
 		prompt := UserPrompt(
-			Signal{ID: 9, Source: "manual", Text: "Add Foo tests"},
+			Signal{ID: 9, Source: state.InboxSourceManual, Text: "Add Foo tests"},
 			[]StaffMember{
 				{
 					Name:            "bob",
 					Description:     "Owns Foo\n  backend",
-					Harness:         "pi",
+					Harness:         harness.Pi,
 					Model:           "gpt-5",
 					Effort:          "high",
 					Busy:            true,
@@ -581,11 +628,11 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 				{
 					Name:        "lexy",
 					Description: "Owns QA and tests",
-					Harness:     "agy",
+					Harness:     harness.Agy,
 				},
 			},
 			[]RecentItem{
-				{ID: 8, Target: "bob", Status: "queued", Text: "Refactor Foo config"},
+				{ID: 8, Target: "bob", Status: state.InboxStatusQueued, Text: "Refactor Foo config"},
 			},
 		)
 		for _, want := range []string{
@@ -593,6 +640,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			`- bob: Owns Foo backend (defaults: harness=pi, model=gpt-5, effort=high) — busy (session 12: "Fix Foo auth bug", 2 queued)`,
 			`- lexy: Owns QA and tests (defaults: harness=agy) — idle`,
 			"- #8 [bob/queued]: Refactor Foo config",
+			"`complete`, `dispatch`, `needs_human_input`, or `dismiss`",
 		} {
 			if !strings.Contains(prompt, want) {
 				t.Fatalf("UserPrompt missing %q:\n%s", want, prompt)

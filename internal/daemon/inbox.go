@@ -361,6 +361,15 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			}
 			return created, nil
 		},
+		Complete: func(callCtx context.Context, summary string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := callCtx.Err(); err != nil {
+				return err
+			}
+			return s.store.FinishInboxItem(ctx, item.ID, state.InboxStatusCompleted, summary)
+		},
 		Dismiss: func(callCtx context.Context, reason string) error {
 			if err := ctx.Err(); err != nil {
 				return err
