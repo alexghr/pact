@@ -88,6 +88,7 @@ pact inbox add --target worker "Investigate the slow build."
 pact inbox add --target bob "Fix the backend API timeout."
 pact inbox list
 pact inbox list --target human
+pact inbox list --parent 1
 pact inbox list --since today
 pact inbox list --status interrupted
 pact inbox list -a
@@ -100,9 +101,10 @@ pact inbox show 1
 a submission idempotently, pass `--request-key KEY` before the text: the same
 key and text return the original ID; changing the text for that key is an error.
 `list` shows active (`queued`, `running`) items by default; pass `-a`/`--all`
-for all statuses, `--status STATUS` (repeatable or comma-separated) to filter by
-status, or `-s`/`--since TIME` (`today`, `yesterday`, durations like `2h` or
-`7d`, `YYYY-MM-DD`, or RFC3339) to show items created since that time across all
+for all statuses, `--parent ID` to list all direct children of an inbox item,
+`--status STATUS` (repeatable or comma-separated) to filter by status, or
+`-s`/`--since TIME` (`today`, `yesterday`, durations like `2h` or `7d`,
+`YYYY-MM-DD`, or RFC3339) to show items created since that time across all
 statuses. All inbox commands accept `--config PATH`; `list`, `show`, and
 `status` also accept `--json`.
 
@@ -122,6 +124,8 @@ chief:
   harness: agy
   model: gemini-...
   effort: low
+  maxDispatchesPerTurn: 3     # default 3
+  maxHumanMessagesPerTurn: 1  # default 1
   prompt: |-
     Prefer drafting a design doc or draft PR for actionable tasks;
     dismiss noisy alerts.
@@ -130,22 +134,27 @@ chief:
 When `chief` is configured, the `chief` scheduler claims the oldest queued
 `chief` item and runs a fresh Chief session in a persistent workspace
 (`<workspaceRoot>/chief` by default, or `chief.workspace`) with a private
-`pact_chief` MCP server (`mcp.pact_chief` is reserved) exposing three tools:
+`pact_chief` MCP server (`mcp.pact_chief` is reserved). On each turn, Chief may
+inspect live staff and inbox state and records one outcome:
 
-- `dispatch`: completes the `chief` item and inserts a queued child item for
-  `target = "worker"` (`parent_id` set to the `chief` item, `source = "chief"`,
-  with the brief and optional `harness`, `model`, and `effort`).
-- `needs_human_input`: completes the `chief` item and inserts a queued child
-  item for `target = "human"` (`source = "chief"`) waiting in the operator's
-  human inbox (`pact inbox list --target human`).
-- `dismiss`: marks the `chief` item `dismissed` with the reason in `detail`.
+- **Dispatch**: atomically completes the `chief` item and inserts
+  `1..maxDispatchesPerTurn` queued child items (`parent_id` set to the `chief`
+  item, `source = "chief"`) for `target = "worker"` or configured `staff` names
+  (with optional `harness`, `model`, and `effort` overrides), plus up to
+  `maxHumanMessagesPerTurn` optional `[note]` or `[question]` items in the
+  operator's `human` inbox (`pact inbox list --target human`).
+- **Request human input**: atomically completes the `chief` item and inserts a
+  queued blocking `[question]` child item for `target = "human"`
+  (`source = "chief"`) waiting in the operator's human inbox
+  (`pact inbox list --target human`).
+- **Dismiss**: marks the `chief` item `dismissed` with the reason in `detail`.
 
 The `worker` scheduler independently claims the oldest queued `worker` item,
 resolves defaults from `defaultHarness` and any item overrides, and starts a
 detached worker session in a fresh managed workspace. Use `pact inbox show ID`
-to inspect lineage (`Parent`), target, source, status, linked session ID, launch
-and delivery confirmation, and `Detail`, and `pact resume SESSION_ID` to attach
-or reopen a worker session.
+to inspect lineage (`Parent` and `Children`), target, source, status, linked
+session ID, launch and delivery confirmation, and `Detail`, and
+`pact resume SESSION_ID` to attach or reopen a worker session.
 
 To route Chief dispatches (or direct `pact inbox add --target <name>` items) to
 named persistent worker profiles instead of anonymous fresh workspaces, add an
@@ -183,9 +192,8 @@ path (and cannot share `chief.workspace`).
 When `staff` is configured:
 - The Chief receives the staff roster with each member's description, defaults,
   and live availability (idle vs. busy with active session/brief and queued
-  count) and must supply `staff` on `dispatch` (optionally overriding `harness`,
-  `model`, or `effort`). `dispatch` queues a child inbox item targeting that
-  staff member (`target = "<name>"`).
+  count) and routes each dispatched child item to a named staff member
+  (`target = "<name>"`), optionally overriding `harness`, `model`, or `effort`.
 - Different staff members execute concurrently, while items for the same staff
   member run strictly FIFO one at a time in their persistent workspace; each
   automated run shuts down after 3 seconds of idleness once its turn settles,
@@ -197,9 +205,8 @@ When `staff` is configured:
   member until it stops.
 
 Omitting `staff` (or leaving it empty) preserves anonymous `worker` target
-behavior (`dispatch` rejects `staff`). Manual `pact`, `pact start`, and
-`pact resume` workflows remain unchanged when `staff` is omitted or when using
-non-staff workspaces.
+behavior. Manual `pact`, `pact start`, and `pact resume` workflows remain
+unchanged when `staff` is omitted or when using non-staff workspaces.
 
 Items interrupted by a daemon stop or crash become `interrupted` on restart. Use
 `pact inbox retry ID` on any `failed`, `interrupted`, or `dismissed` item to

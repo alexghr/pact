@@ -127,22 +127,55 @@ settles so containers are removed and per-target queues advance promptly:
    (`--append-system-prompt` for Pi or combined `GEMINI.md` for Antigravity),
    the item text plus live staff roster (when `staff` is configured) and recent
    inbox context, and a private `pact_chief` MCP server on `/harness/pact_chief`.
-   The Chief calls at most one tool:
-   - `dispatch`: validates and resolves target settings (`defaultHarness` or
-     staff defaults plus optional `harness`, `model`, `effort`; overriding
-     `harness` drops incompatible profile `model`/`effort`), atomically marks
-     the `chief` item `completed` and inserts a `queued` child item with
-     `target = "worker"` (anonymous mode) or `target = "<staff>"` (staff mode),
-     `parent_id = chiefItem.ID`, `source = "chief"`, and `text = brief`, then
-     wakes the corresponding scheduler.
-   - `needs_human_input`: atomically marks the `chief` item `completed` and
-     inserts a `queued` child item with `target = "human"`,
-     `parent_id = chiefItem.ID`, `source = "chief"`, and `text = reason`. No
-     scheduler claims `human` items.
-   - `dismiss`: marks the `chief` item `dismissed` and stores the reason in
-     `detail`.
+   The Chief may call read-only inspection tools any number of times before or
+   after committing (while the triage handler is open), and commits at most one
+   write decision:
+   - `list_staff` (`{}`): reloads `config.yaml` and returns each configured
+     staff member's live status (`idle`, `busy`, or `unconfirmed`),
+     `activeSessionId`, truncated `activeBrief`, and `queuedCount`.
+   - `list_inbox` (optional `target`, `status` in
+     `queued|running|completed|dismissed|failed|interrupted`, `parentId` >= 1,
+     and `limit` in `1..50`, default `20`): returns newest-first matching inbox
+     item summaries with truncated `textPreview` and `detail`.
+   - `get_inbox_item` (required `id` >= 1): returns the full item (`text`,
+     `detail`, metadata) and its direct `children` summaries.
+   - `dispatch`: takes `tasks` (`1..chief.maxDispatchesPerTurn`, default 3; each
+     item has `brief`, required `staff` when `staff` is configured and rejected
+     otherwise, plus optional `harness`/`model`/`effort`), optional
+     `humanMessages` (`0..chief.maxHumanMessagesPerTurn`, default 1; each item
+     has `text` and optional `kind`: `"note"` default or `"question"`), and
+     optional `summary` (stored in `detail`). Re-validates against freshly
+     loaded `config.yaml` (forbidding `target = "chief"` and dropping
+     incompatible profile `model`/`effort` on `harness` override), atomically
+     marks the `chief` item `completed` and inserts all `queued` child items
+     (`target = "worker"` or `target = "<staff>"` plus optional `target =
+     "human"` `[note]`/`[question]` items, `parent_id = chiefItem.ID`, `source
+     = "chief"`) via `CompleteInboxAndEnqueueMany`, wakes affected schedulers
+     post-commit, and returns all created child IDs so Chief can record them in
+     desk notes. Example `dispatch` arguments (staff mode):
+
+     ```json
+     {
+       "tasks": [
+         {"staff": "bob", "brief": "Fix the auth token refresh race.", "effort": "high"},
+         {"staff": "lexy", "brief": "Add regression tests for auth token refresh."}
+       ],
+       "humanMessages": [
+         {"kind": "note", "text": "Split auth fix across bob and lexy."}
+       ],
+       "summary": "routed auth fix and regression tests"
+     }
+     ```
+
+   - `needs_human_input` (required `reason`, optional `summary`): atomically
+     marks the `chief` item `completed` with `detail` and inserts a `queued`
+     `[question]` child item with `target = "human"`, `parent_id =
+     chiefItem.ID`, and `source = "chief"`. No scheduler claims `human` items.
+   - `dismiss` (required `reason`): mutually exclusive with `dispatch` and
+     `needs_human_input`; marks the `chief` item `dismissed` and stores the
+     reason in `detail`.
    - Exiting or timing out without recording a decision marks the `chief` item
-     `failed` (or `interrupted` on daemon shutdown).
+     `failed` (or `interrupted` on daemon shutdown) with zero partial children.
 2. **Worker scheduler (`target = "worker"`)**: Independently claims the oldest
    `queued` `worker` item, resolves defaults (`defaultHarness` plus any item
    overrides), and launches a detached worker session in a fresh managed
@@ -178,8 +211,8 @@ settles so containers are removed and per-target queues advance promptly:
 `source = "retry"`, same `target`, `text`, and overrides) for any `failed`,
 `interrupted`, or `dismissed` item. `pact inbox show --json ID` exposes `id`,
 `parentId`, `target`, `source`, `harness`, `model`, `effort`, `status`,
-`detail`, `sessionId`, `createdAt`, `acceptedAt`, `launchedAt`, and
-`deliveredAt`.
+`detail`, `sessionId`, `createdAt`, `acceptedAt`, `launchedAt`, `deliveredAt`,
+and additive `children` when child items exist.
 
 ## Detached idle shutdown
 

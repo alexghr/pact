@@ -1262,9 +1262,9 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		if got, err := store.InboxItem(ctx, queuedID); err != nil || got.Status != state.InboxStatusQueued {
 			t.Fatalf("queued bob item changed while stopUnconfirmed: %+v, %v", got, err)
 		}
-		roster := scheduler.buildStaffRoster(ctx, loadedCfg, []string{"bob"}, "pi")
-		if len(roster) != 1 || !roster[0].Busy || roster[0].ActiveSessionID != manual.ID || roster[0].ActiveBrief != "unconfirmed previous stop" {
-			t.Fatalf("buildStaffRoster(stopUnconfirmed) = %+v", roster)
+		roster, err := scheduler.buildStaffRoster(ctx, loadedCfg, []string{"bob"}, "pi")
+		if err != nil || len(roster) != 1 || !roster[0].Busy || roster[0].ActiveSessionID != manual.ID || roster[0].ActiveBrief != "unconfirmed previous stop" {
+			t.Fatalf("buildStaffRoster(stopUnconfirmed) = (%+v, %v)", roster, err)
 		}
 
 		// Confirming the stop unblocks checkStaffWorkspaceFree and lets drainQueuedStaff launch bob.
@@ -1628,12 +1628,39 @@ func TestChiefMultiDispatchAndFreshConfigCapsOverHostBridge(t *testing.T) {
 	}
 	scheduler := newTestInboxScheduler(loadedCfg, store)
 
+	// Mark sam's workspace as having an unconfirmed stop so list_staff reports "unconfirmed".
+	samCanonical, err := config.CanonicalPath(samWorkspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	samSess, err := store.CreateSession(ctx, state.Workspace{Path: samCanonical, Status: "ready"}, state.Session{Backend: "pi"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordExecutionRuntime(ctx, samSess.ExecutionID, "eng", strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecoverExecution(ctx, samSess.ExecutionID, false, "container may still run"); err != nil {
+		t.Fatal(err)
+	}
+
 	parent := claimChiefInbox(t, ctx, store, "Ship auth fix and QA tests")
 	handler, _, err := scheduler.prepareTriage(ctx, loadedCfg, parent)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, client, endpoint := startChiefBridge(t, ctx, handler)
+
+	// Read-only tools work before write commit without committing.
+	staffBody, err := postChiefToolHTTP(ctx, client, endpoint, "list_staff", map[string]any{})
+	if err != nil || strings.Contains(staffBody, `"isError":true`) ||
+		!strings.Contains(staffBody, `\"name\":\"bob\"`) ||
+		!strings.Contains(staffBody, `\"status\":\"idle\"`) ||
+		!strings.Contains(staffBody, `\"name\":\"sam\"`) ||
+		!strings.Contains(staffBody, `\"status\":\"unconfirmed\"`) ||
+		handler.Decided() {
+		t.Fatalf("list_staff before commit = %q, err=%v decided=%v", staffBody, err, handler.Decided())
+	}
 
 	// Host config lowered mid-triage (maxDispatchesPerTurn: 2) rejects a 3-task commit with zero children.
 	updatedCfg := cfg
@@ -1701,6 +1728,37 @@ func TestChiefMultiDispatchAndFreshConfigCapsOverHostBridge(t *testing.T) {
 		if !strings.Contains(commitBody, fmt.Sprintf("#%d", child.ID)) {
 			t.Fatalf("dispatch reply missing child ID #%d: %q", child.ID, commitBody)
 		}
+	}
+
+	// Read-only inspection tools still work AFTER write commit and see newly created children.
+	getBody, err := postChiefToolHTTP(ctx, client, endpoint, "get_inbox_item", map[string]any{"id": parent.ID})
+	if err != nil || strings.Contains(getBody, `"isError":true`) ||
+		!strings.Contains(getBody, `\"status\":\"completed\"`) ||
+		!strings.Contains(getBody, fmt.Sprintf(`\"id\":%d`, children[0].ID)) ||
+		!strings.Contains(getBody, fmt.Sprintf(`\"id\":%d`, children[2].ID)) {
+		t.Fatalf("get_inbox_item after commit = %q, err=%v", getBody, err)
+	}
+	listBody, err := postChiefToolHTTP(ctx, client, endpoint, "list_inbox", map[string]any{"parentId": parent.ID, "limit": 10})
+	if err != nil || strings.Contains(listBody, `"isError":true`) ||
+		!strings.Contains(listBody, fmt.Sprintf(`\"id\":%d`, children[1].ID)) {
+		t.Fatalf("list_inbox(parentId) after commit = %q, err=%v", listBody, err)
+	}
+
+	// Store errors in list_staff surface as tool errors instead of reporting staff as idle;
+	// an empty staff map short-circuits without hitting the store.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	errStaffBody, err := postChiefToolHTTP(ctx, client, endpoint, "list_staff", map[string]any{})
+	if err != nil || !strings.Contains(errStaffBody, `"isError":true`) || strings.Contains(errStaffBody, `\"status\":\"idle\"`) {
+		t.Fatalf("list_staff with closed store = %q, err=%v", errStaffBody, err)
+	}
+	noStaffCfg := cfg
+	noStaffCfg.Staff = nil
+	writeHostConfig(t, configPath, noStaffCfg)
+	emptyStaffBody, err := postChiefToolHTTP(ctx, client, endpoint, "list_staff", map[string]any{})
+	if err != nil || strings.Contains(emptyStaffBody, `"isError":true`) || !strings.Contains(emptyStaffBody, `\"staff\":[]`) {
+		t.Fatalf("list_staff with no configured staff = %q, err=%v", emptyStaffBody, err)
 	}
 
 	scheduler.finishTriage(ctx, ctx, handler, parent.ID, nil)

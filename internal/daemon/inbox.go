@@ -247,9 +247,9 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 
 	staffNames := slices.Sorted(maps.Keys(cfg.Staff))
 	hasStaff := len(staffNames) > 0
-	var roster []chief.StaffMember
-	if hasStaff {
-		roster = s.buildStaffRoster(ctx, cfg, staffNames, defaultWorkerBackend)
+	roster, err := s.buildStaffRoster(ctx, cfg, staffNames, defaultWorkerBackend)
+	if err != nil {
+		return nil, session.Options{}, err
 	}
 	recent := recentInboxContext(ctx, s.store, item.ID, recentInboxLimit)
 
@@ -397,6 +397,79 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			}
 			return childIDs[0], nil
 		},
+		ListStaff: func(callCtx context.Context) ([]chief.StaffMember, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := callCtx.Err(); err != nil {
+				return nil, err
+			}
+			freshCfg, err := loadInboxConfig(s.startupCfg)
+			if err != nil {
+				return nil, fmt.Errorf("reload host config: %w", err)
+			}
+			defaultBackend, _, _, err := freshCfg.ResolveTargetSettings(state.InboxTargetWorker, "", "", "")
+			if err != nil {
+				return nil, err
+			}
+			freshNames := slices.Sorted(maps.Keys(freshCfg.Staff))
+			return s.buildStaffRoster(callCtx, freshCfg, freshNames, defaultBackend)
+		},
+		ListInbox: func(callCtx context.Context, query chief.InboxListQuery) ([]chief.InboxItemSummary, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := callCtx.Err(); err != nil {
+				return nil, err
+			}
+			if query.Target != "" && !state.IsValidInboxTarget(query.Target) {
+				return nil, fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", query.Target)
+			}
+			filter := state.InboxFilter{
+				Target:   query.Target,
+				ParentID: query.ParentID,
+				Limit:    query.Limit,
+			}
+			if query.Status != "" {
+				filter.Statuses = []string{query.Status}
+			}
+			items, err := s.store.InboxItems(callCtx, filter)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]chief.InboxItemSummary, 0, len(items))
+			for _, entry := range items {
+				out = append(out, toChiefInboxSummary(entry))
+			}
+			return out, nil
+		},
+		GetInboxItem: func(callCtx context.Context, id int64) (chief.InboxItemDetail, error) {
+			if err := ctx.Err(); err != nil {
+				return chief.InboxItemDetail{}, err
+			}
+			if err := callCtx.Err(); err != nil {
+				return chief.InboxItemDetail{}, err
+			}
+			got, err := s.store.InboxItem(callCtx, id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return chief.InboxItemDetail{}, fmt.Errorf("inbox item #%d not found", id)
+			}
+			if err != nil {
+				return chief.InboxItemDetail{}, err
+			}
+			children, err := s.store.InboxChildren(callCtx, id)
+			if err != nil {
+				return chief.InboxItemDetail{}, err
+			}
+			childSummaries := make([]chief.InboxItemSummary, 0, len(children))
+			for _, child := range children {
+				childSummaries = append(childSummaries, toChiefInboxSummary(child))
+			}
+			return chief.InboxItemDetail{
+				Item:     toChiefInboxSummary(got),
+				Children: childSummaries,
+			}, nil
+		},
 	})
 
 	opts := session.Options{
@@ -420,10 +493,14 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 	return handler, opts, nil
 }
 
-func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostConfig, staffNames []string, defaultWorkerBackend string) []chief.StaffMember {
+func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostConfig, staffNames []string, defaultWorkerBackend string) ([]chief.StaffMember, error) {
+	if len(staffNames) == 0 {
+		return nil, nil
+	}
+
 	items, err := s.store.ActiveStaffInboxItems(ctx)
-	if err != nil && ctx.Err() == nil {
-		fmt.Fprintf(os.Stderr, "read staff activity: %v\n", err)
+	if err != nil {
+		return nil, err
 	}
 	runningByStaff := make(map[string]state.InboxItem)
 	queuedByStaff := make(map[string]int)
@@ -453,24 +530,44 @@ func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostCo
 			Effort:      profile.Effort,
 			QueuedCount: queuedByStaff[name],
 		}
+		canonical, err := config.CanonicalPath(staffWorkspacePath(cfg, name, profile))
+		if err != nil {
+			return nil, fmt.Errorf("resolve staff %q workspace: %w", name, err)
+		}
 		if active, ok := runningByStaff[name]; ok {
 			entry.Busy = true
 			entry.ActiveSessionID = active.SessionID
 			entry.ActiveBrief = active.Text
-		} else if canonical, err := config.CanonicalPath(staffWorkspacePath(cfg, name, profile)); err == nil {
+			unconfirmedID, err := s.store.UnconfirmedWorkspaceSession(ctx, canonical)
+			if err != nil {
+				return nil, fmt.Errorf("check unconfirmed session for staff %q: %w", name, err)
+			}
+			if unconfirmedID != 0 {
+				entry.Unconfirmed = true
+			}
+		} else {
 			s.mu.Lock()
 			liveID := activeWorkspaceSession(s.sessions, canonical)
 			s.mu.Unlock()
 			if liveID != 0 {
 				entry.Busy = true
 				entry.ActiveSessionID = liveID
-				if sess, err := s.store.Session(ctx, liveID); err == nil {
+				sess, err := s.store.Session(ctx, liveID)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
+				if err == nil {
 					entry.ActiveBrief = sess.Title
 				}
 			}
 			if !entry.Busy {
-				if unconfirmedID, err := s.store.UnconfirmedWorkspaceSession(ctx, canonical); err == nil && unconfirmedID != 0 {
+				unconfirmedID, err := s.store.UnconfirmedWorkspaceSession(ctx, canonical)
+				if err != nil {
+					return nil, fmt.Errorf("check unconfirmed session for staff %q: %w", name, err)
+				}
+				if unconfirmedID != 0 {
 					entry.Busy = true
+					entry.Unconfirmed = true
 					entry.ActiveSessionID = unconfirmedID
 					entry.ActiveBrief = "unconfirmed previous stop"
 				}
@@ -478,7 +575,7 @@ func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostCo
 		}
 		roster = append(roster, entry)
 	}
-	return roster
+	return roster, nil
 }
 
 func (s *inboxScheduler) finishTriage(daemonCtx, triageCtx context.Context, handler *chief.Handler, itemID int64, runErr error) {
@@ -607,6 +704,23 @@ func summarizeDispatch(tasks []chief.DispatchTask, humanMessages []chief.HumanMe
 		summary += fmt.Sprintf(" + %d human message(s)", len(humanMessages))
 	}
 	return summary
+}
+
+func toChiefInboxSummary(item state.InboxItem) chief.InboxItemSummary {
+	return chief.InboxItemSummary{
+		ID:        item.ID,
+		ParentID:  item.ParentID,
+		Target:    item.Target,
+		Source:    item.Source,
+		Status:    item.Status,
+		SessionID: item.SessionID,
+		Harness:   item.Harness,
+		Model:     item.Model,
+		Effort:    item.Effort,
+		CreatedAt: item.CreatedAt,
+		Detail:    item.Detail,
+		Text:      item.Text,
+	}
 }
 
 func recentInboxContext(ctx context.Context, store *state.Store, excludeID int64, limit int) []chief.RecentItem {

@@ -23,12 +23,16 @@ const (
 	DefaultMaxDispatchesPerTurn    = 3
 	DefaultMaxHumanMessagesPerTurn = 1
 
+	DefaultListInboxLimit = 20
+	MaxListInboxLimit     = 50
+
 	HumanMessageKindNote     = "note"
 	HumanMessageKindQuestion = "question"
 
 	maxBriefBytes        = 64 * 1024
 	maxHumanMessageBytes = 16 * 1024
 	maxSummaryBytes      = 4 * 1024
+	readPreviewRunes     = 240
 )
 
 type DispatchTask struct {
@@ -63,6 +67,7 @@ type StaffMember struct {
 	Model           string
 	Effort          string
 	Busy            bool
+	Unconfirmed     bool
 	ActiveSessionID int64
 	ActiveBrief     string
 	QueuedCount     int
@@ -87,6 +92,33 @@ type RecentItem struct {
 	Text      string
 }
 
+type InboxListQuery struct {
+	Target   string
+	Status   string
+	ParentID int64
+	Limit    int
+}
+
+type InboxItemSummary struct {
+	ID        int64
+	ParentID  int64
+	Target    string
+	Source    string
+	Status    string
+	SessionID int64
+	Harness   string
+	Model     string
+	Effort    string
+	CreatedAt int64
+	Detail    string
+	Text      string
+}
+
+type InboxItemDetail struct {
+	Item     InboxItemSummary
+	Children []InboxItemSummary
+}
+
 type Actions struct {
 	Staff                   []string
 	MaxDispatchesPerTurn    int
@@ -94,6 +126,9 @@ type Actions struct {
 	Dispatch                func(ctx context.Context, req DispatchRequest) ([]CreatedItem, error)
 	Dismiss                 func(ctx context.Context, reason string) error
 	NeedsHumanInput         func(ctx context.Context, reason, summary string) (int64, error)
+	ListStaff               func(ctx context.Context) ([]StaffMember, error)
+	ListInbox               func(ctx context.Context, query InboxListQuery) ([]InboxItemSummary, error)
+	GetInboxItem            func(ctx context.Context, id int64) (InboxItemDetail, error)
 }
 
 type decisionState int
@@ -105,6 +140,8 @@ const (
 )
 
 // Handler serves Streamable HTTP MCP for one Chief of Staff triage run.
+// Read-only inspection tools may be called any number of times before or after
+// the single atomic write commit (dispatch, needs_human_input, or dismiss).
 type Handler struct {
 	actions          Actions
 	maxDispatches    int
@@ -246,6 +283,18 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 	args := params.Arguments
 	if len(args) == 0 {
 		args = jsontext.Value(`{}`)
+	}
+
+	switch params.Name {
+	case "list_staff":
+		h.handleListStaff(w, r, id, args)
+		return
+	case "list_inbox":
+		h.handleListInbox(w, r, id, args)
+		return
+	case "get_inbox_item":
+		h.handleGetInboxItem(w, r, id, args)
+		return
 	}
 
 	var run func(context.Context) (string, error)
@@ -461,6 +510,249 @@ func formatDispatchReply(created []CreatedItem) string {
 	return b.String()
 }
 
+func (h *Handler) handleListStaff(w http.ResponseWriter, r *http.Request, id, args jsontext.Value) {
+	var input struct{}
+	if err := json.Unmarshal(args, &input, json.RejectUnknownMembers(true)); err != nil {
+		writeToolResult(w, id, fmt.Sprintf("invalid list_staff arguments: %v", err), true)
+		return
+	}
+	if h.actions.ListStaff == nil {
+		writeToolResult(w, id, "list_staff action is unavailable", true)
+		return
+	}
+	h.runReadTool(w, r, id, func(ctx context.Context) (string, error) {
+		staff, err := h.actions.ListStaff(ctx)
+		if err != nil {
+			return "", err
+		}
+		type staffView struct {
+			Name            string `json:"name"`
+			Description     string `json:"description,omitempty"`
+			Harness         string `json:"harness,omitempty"`
+			Model           string `json:"model,omitempty"`
+			Effort          string `json:"effort,omitempty"`
+			Status          string `json:"status"`
+			ActiveSessionID int64  `json:"activeSessionId,omitempty"`
+			ActiveBrief     string `json:"activeBrief,omitempty"`
+			QueuedCount     int    `json:"queuedCount"`
+		}
+		views := make([]staffView, 0, len(staff))
+		for _, member := range staff {
+			status := "idle"
+			switch {
+			case member.Unconfirmed:
+				status = "unconfirmed"
+			case member.Busy:
+				status = "busy"
+			}
+			views = append(views, staffView{
+				Name:            member.Name,
+				Description:     strings.Join(strings.Fields(member.Description), " "),
+				Harness:         member.Harness,
+				Model:           member.Model,
+				Effort:          member.Effort,
+				Status:          status,
+				ActiveSessionID: member.ActiveSessionID,
+				ActiveBrief:     truncateSummary(member.ActiveBrief, readPreviewRunes),
+				QueuedCount:     member.QueuedCount,
+			})
+		}
+		return marshalToolJSON(map[string]any{"staff": views})
+	})
+}
+
+func (h *Handler) handleListInbox(w http.ResponseWriter, r *http.Request, id, args jsontext.Value) {
+	var raw struct {
+		Target   string `json:"target,omitempty"`
+		Status   string `json:"status,omitempty"`
+		ParentID *int64 `json:"parentId,omitempty"`
+		Limit    *int   `json:"limit,omitempty"`
+	}
+	if err := json.Unmarshal(args, &raw, json.RejectUnknownMembers(true)); err != nil {
+		writeToolResult(w, id, fmt.Sprintf("invalid list_inbox arguments: %v", err), true)
+		return
+	}
+	limit := DefaultListInboxLimit
+	if raw.Limit != nil {
+		if *raw.Limit < 1 || *raw.Limit > MaxListInboxLimit {
+			writeToolResult(w, id, fmt.Sprintf("limit must be between 1 and %d", MaxListInboxLimit), true)
+			return
+		}
+		limit = *raw.Limit
+	}
+	var parentID int64
+	if raw.ParentID != nil {
+		if *raw.ParentID < 1 {
+			writeToolResult(w, id, "parentId must be a positive integer", true)
+			return
+		}
+		parentID = *raw.ParentID
+	}
+	status := strings.ToLower(strings.TrimSpace(raw.Status))
+	if status != "" {
+		switch status {
+		case "queued", "running", "completed", "dismissed", "failed", "interrupted":
+		default:
+			writeToolResult(w, id, fmt.Sprintf("invalid status %q (expected queued, running, completed, dismissed, failed, or interrupted)", raw.Status), true)
+			return
+		}
+	}
+	if h.actions.ListInbox == nil {
+		writeToolResult(w, id, "list_inbox action is unavailable", true)
+		return
+	}
+
+	query := InboxListQuery{
+		Target:   strings.TrimSpace(raw.Target),
+		Status:   status,
+		ParentID: parentID,
+		Limit:    limit,
+	}
+	h.runReadTool(w, r, id, func(ctx context.Context) (string, error) {
+		items, err := h.actions.ListInbox(ctx, query)
+		if err != nil {
+			return "", err
+		}
+		views := make([]inboxSummaryView, 0, len(items))
+		for _, item := range items {
+			views = append(views, toInboxSummaryView(item))
+		}
+		return marshalToolJSON(map[string]any{"items": views})
+	})
+}
+
+func (h *Handler) handleGetInboxItem(w http.ResponseWriter, r *http.Request, id, args jsontext.Value) {
+	var raw struct {
+		ID *int64 `json:"id"`
+	}
+	if err := json.Unmarshal(args, &raw, json.RejectUnknownMembers(true)); err != nil {
+		writeToolResult(w, id, fmt.Sprintf("invalid get_inbox_item arguments: %v", err), true)
+		return
+	}
+	if raw.ID == nil || *raw.ID < 1 {
+		writeToolResult(w, id, "get_inbox_item requires a positive integer id", true)
+		return
+	}
+	if h.actions.GetInboxItem == nil {
+		writeToolResult(w, id, "get_inbox_item action is unavailable", true)
+		return
+	}
+
+	itemID := *raw.ID
+	h.runReadTool(w, r, id, func(ctx context.Context) (string, error) {
+		detail, err := h.actions.GetInboxItem(ctx, itemID)
+		if err != nil {
+			return "", err
+		}
+		children := make([]inboxSummaryView, 0, len(detail.Children))
+		for _, child := range detail.Children {
+			children = append(children, toInboxSummaryView(child))
+		}
+		type detailView struct {
+			ID        int64              `json:"id"`
+			ParentID  int64              `json:"parentId,omitempty"`
+			Target    string             `json:"target"`
+			Source    string             `json:"source"`
+			Status    string             `json:"status"`
+			SessionID int64              `json:"sessionId,omitempty"`
+			Harness   string             `json:"harness,omitempty"`
+			Model     string             `json:"model,omitempty"`
+			Effort    string             `json:"effort,omitempty"`
+			CreatedAt string             `json:"createdAt,omitempty"`
+			Text      string             `json:"text"`
+			Detail    string             `json:"detail,omitempty"`
+			Children  []inboxSummaryView `json:"children"`
+		}
+		return marshalToolJSON(detailView{
+			ID:        detail.Item.ID,
+			ParentID:  detail.Item.ParentID,
+			Target:    detail.Item.Target,
+			Source:    detail.Item.Source,
+			Status:    detail.Item.Status,
+			SessionID: detail.Item.SessionID,
+			Harness:   detail.Item.Harness,
+			Model:     detail.Item.Model,
+			Effort:    detail.Item.Effort,
+			CreatedAt: formatTimestamp(detail.Item.CreatedAt),
+			Text:      detail.Item.Text,
+			Detail:    detail.Item.Detail,
+			Children:  children,
+		})
+	})
+}
+
+type inboxSummaryView struct {
+	ID          int64  `json:"id"`
+	ParentID    int64  `json:"parentId,omitempty"`
+	Target      string `json:"target"`
+	Source      string `json:"source"`
+	Status      string `json:"status"`
+	SessionID   int64  `json:"sessionId,omitempty"`
+	Harness     string `json:"harness,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Effort      string `json:"effort,omitempty"`
+	CreatedAt   string `json:"createdAt,omitempty"`
+	Detail      string `json:"detail,omitempty"`
+	TextPreview string `json:"textPreview"`
+}
+
+func toInboxSummaryView(item InboxItemSummary) inboxSummaryView {
+	return inboxSummaryView{
+		ID:          item.ID,
+		ParentID:    item.ParentID,
+		Target:      item.Target,
+		Source:      item.Source,
+		Status:      item.Status,
+		SessionID:   item.SessionID,
+		Harness:     item.Harness,
+		Model:       item.Model,
+		Effort:      item.Effort,
+		CreatedAt:   formatTimestamp(item.CreatedAt),
+		Detail:      truncateSummary(item.Detail, readPreviewRunes),
+		TextPreview: truncateSummary(item.Text, readPreviewRunes),
+	}
+}
+
+func formatTimestamp(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
+}
+
+func marshalToolJSON(value any) (string, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func (h *Handler) runReadTool(w http.ResponseWriter, r *http.Request, id jsontext.Value, run func(context.Context) (string, error)) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		writeToolResult(w, id, "triage has ended", true)
+		return
+	}
+	h.inFlight.Add(1)
+	h.mu.Unlock()
+
+	var (
+		message string
+		err     error
+	)
+	func() {
+		defer h.inFlight.Done()
+		message, err = run(r.Context())
+	}()
+	if err != nil {
+		writeToolResult(w, id, err.Error(), true)
+		return
+	}
+	writeToolResult(w, id, message, false)
+}
+
 func (h *Handler) runWriteDecision(w http.ResponseWriter, r *http.Request, id jsontext.Value, run func(context.Context) (string, error)) {
 	h.mu.Lock()
 	if h.closed {
@@ -525,6 +817,11 @@ func SystemPrompt(customPrompt, defaultHarness string, hasStaff bool, maxDispatc
 	b.WriteString("You are Pact's Chief of Staff. Your job is to quickly triage one incoming inbox item and decide whether to dispatch work to agent(s) (optionally with an operator note or question), escalate to the human operator, or dismiss it.\n\n")
 	b.WriteString("## Persistent desk\n\n")
 	b.WriteString("`/home/pact/workspace` persists across triage runs. Check existing notes there when relevant to recall operator preferences, active projects, or routing patterns, and keep brief, organized notes (including created child item IDs returned by your decision tool) when something is worth remembering.\n\n")
+	b.WriteString("## Read-only inspection tools\n\n")
+	b.WriteString("Before or after recording your decision, you may call these read-only `pact_chief` tools as many times as needed:\n")
+	b.WriteString("- `list_staff`: Refresh live staff availability (`idle`, `busy`, or `unconfirmed`), active session ID and brief, queued counts, and defaults.\n")
+	b.WriteString("- `list_inbox`: Inspect recent or filtered inbox items by `target`, `status`, `parentId`, and `limit` (default 20, max 50).\n")
+	b.WriteString("- `get_inbox_item`: Read the full text, detail, linked session ID, and children of a specific inbox item.\n\n")
 	b.WriteString("## Decision contract\n\n")
 	b.WriteString("Do not implement the task yourself. Before finishing your turn, commit **exactly one** write decision from `pact_chief` (`dispatch`, `needs_human_input`, or `dismiss`):\n")
 	if hasStaff {
@@ -583,7 +880,7 @@ func UserPrompt(signal Signal, staff []StaffMember, recent []RecentItem) string 
 			}
 		}
 	}
-	b.WriteString("\nCommit exactly one `pact_chief` decision (`dispatch`, `needs_human_input`, or `dismiss`) and finish.")
+	b.WriteString("\nYou may call read-only `pact_chief` tools (`list_staff`, `list_inbox`, `get_inbox_item`) as needed, then commit exactly one decision (`dispatch`, `needs_human_input`, or `dismiss`) and finish.")
 	return b.String()
 }
 
@@ -759,6 +1056,61 @@ func toolDefinitions(staff []string, maxDispatches, maxHumanMessages int) []map[
 					"summary": map[string]any{
 						"type":        "string",
 						"description": "Optional brief triage summary recorded in the parent inbox item's detail.",
+					},
+				},
+			},
+		},
+		{
+			"name":        "list_staff",
+			"description": "Read-only. Return live staff availability (idle, busy, or unconfirmed), active session ID and brief, queued counts, and defaults.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties":           map[string]any{},
+			},
+		},
+		{
+			"name":        "list_inbox",
+			"description": "Read-only. List inbox items (newest first) with optional target, status, parentId, and bounded limit filters.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"target": map[string]any{
+						"type":        "string",
+						"description": "Optional target filter (chief, worker, human, or staff name).",
+					},
+					"status": map[string]any{
+						"type":        "string",
+						"enum":        []string{"queued", "running", "completed", "dismissed", "failed", "interrupted"},
+						"description": "Optional status filter.",
+					},
+					"parentId": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"description": "Optional parent inbox item ID filter.",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     MaxListInboxLimit,
+						"description": fmt.Sprintf("Maximum number of items to return (default %d, max %d).", DefaultListInboxLimit, MaxListInboxLimit),
+					},
+				},
+			},
+		},
+		{
+			"name":        "get_inbox_item",
+			"description": "Read-only. Read full details (text, detail, status, sessionId, and children) for one inbox item.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"id"},
+				"properties": map[string]any{
+					"id": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"description": "Inbox item ID to inspect.",
 					},
 				},
 			},

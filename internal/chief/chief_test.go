@@ -93,7 +93,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 
 		listW := postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
-		for _, tool := range []string{`"dispatch"`, `"dismiss"`, `"needs_human_input"`} {
+		for _, tool := range []string{`"dispatch"`, `"dismiss"`, `"needs_human_input"`, `"list_staff"`, `"list_inbox"`, `"get_inbox_item"`} {
 			if listW.Code != http.StatusOK || !strings.Contains(listW.Body.String(), tool) {
 				t.Fatalf("tools/list missing %s: %d %s", tool, listW.Code, listW.Body.String())
 			}
@@ -207,6 +207,81 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 	})
 
+	t.Run("read-only tools allowed before and after write commit and reject after close", func(t *testing.T) {
+		var listStaffCalls, listInboxCalls, getItemCalls int
+		var gotQuery InboxListQuery
+		h := NewHandler(Actions{
+			Staff: []string{"bob", "lexy"},
+			ListStaff: func(_ context.Context) ([]StaffMember, error) {
+				listStaffCalls++
+				return []StaffMember{
+					{Name: "bob", Harness: "pi", Busy: true, ActiveSessionID: 4, ActiveBrief: "Working", QueuedCount: 1},
+					{Name: "lexy", Harness: "agy", Busy: true, Unconfirmed: true, ActiveSessionID: 5, ActiveBrief: "unconfirmed previous stop"},
+				}, nil
+			},
+			ListInbox: func(_ context.Context, query InboxListQuery) ([]InboxItemSummary, error) {
+				listInboxCalls++
+				gotQuery = query
+				return []InboxItemSummary{{ID: 8, ParentID: 7, Target: "bob", Source: "chief", Status: "queued", Text: "Task A"}}, nil
+			},
+			GetInboxItem: func(_ context.Context, id int64) (InboxItemDetail, error) {
+				getItemCalls++
+				return InboxItemDetail{
+					Item:     InboxItemSummary{ID: id, Target: "chief", Source: "manual", Status: "completed", Text: "Parent", Detail: "Split"},
+					Children: []InboxItemSummary{{ID: 11, ParentID: id, Target: "bob", Source: "chief", Status: "queued", Text: "Child"}},
+				}, nil
+			},
+			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
+				return []CreatedItem{{ID: 11, Target: "bob"}}, nil
+			},
+		})
+
+		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_staff","arguments":{}}}`))
+		if resp.Result.IsError || h.Decided() || !strings.Contains(resp.Result.Content[0].Text, `"status":"busy"`) ||
+			!strings.Contains(resp.Result.Content[0].Text, `"status":"unconfirmed"`) {
+			t.Fatalf("list_staff = %+v decided=%v", resp, h.Decided())
+		}
+
+		for _, call := range []string{
+			`{"name":"list_staff","arguments":{"extra":1}}`,
+			`{"name":"list_inbox","arguments":{"limit":0}}`,
+			`{"name":"list_inbox","arguments":{"limit":51}}`,
+			`{"name":"list_inbox","arguments":{"parentId":0}}`,
+			`{"name":"list_inbox","arguments":{"status":"bogus"}}`,
+			`{"name":"get_inbox_item","arguments":{"id":0}}`,
+			`{"name":"get_inbox_item","arguments":{}}`,
+		} {
+			bad := decodeToolResponse(t, postMCP(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":%s}`, call)))
+			if !bad.Result.IsError {
+				t.Fatalf("invalid read call %s succeeded: %+v", call, bad)
+			}
+		}
+
+		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_inbox","arguments":{"target":"bob","status":"queued","parentId":7,"limit":10}}}`))
+		if resp.Result.IsError || h.Decided() || gotQuery != (InboxListQuery{Target: "bob", Status: "queued", ParentID: 7, Limit: 10}) {
+			t.Fatalf("list_inbox = %+v query=%+v decided=%v", resp, gotQuery, h.Decided())
+		}
+
+		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"bob","brief":"Do work"}]}}}`))
+		if resp.Result.IsError || !h.Decided() {
+			t.Fatalf("dispatch = %+v decided=%v", resp, h.Decided())
+		}
+
+		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_inbox_item","arguments":{"id":7}}}`))
+		if resp.Result.IsError || !strings.Contains(resp.Result.Content[0].Text, `"children":[`) {
+			t.Fatalf("get_inbox_item after commit = %+v", resp)
+		}
+		if listStaffCalls != 1 || listInboxCalls != 1 || getItemCalls != 1 {
+			t.Fatalf("read call counts = (%d, %d, %d), want (1, 1, 1)", listStaffCalls, listInboxCalls, getItemCalls)
+		}
+
+		h.Close()
+		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_staff","arguments":{}}}`))
+		if !resp.Result.IsError || !strings.Contains(resp.Result.Content[0].Text, "ended") {
+			t.Fatalf("list_staff after Close = %+v", resp)
+		}
+	})
+
 	t.Run("concurrent write calls commit at most once", func(t *testing.T) {
 		var calls atomic.Int32
 		entered := make(chan struct{})
@@ -301,6 +376,101 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 	})
 
+	t.Run("read tool runs concurrently with in-flight write and close drains in-flight read", func(t *testing.T) {
+		var listInboxCalls atomic.Int32
+		dispatchEntered := make(chan struct{})
+		dispatchRelease := make(chan struct{})
+		readEntered := make(chan struct{})
+		readRelease := make(chan struct{})
+		h := NewHandler(Actions{
+			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
+				close(dispatchEntered)
+				<-dispatchRelease
+				return []CreatedItem{{ID: 77, Target: "worker"}}, nil
+			},
+			Dismiss: func(_ context.Context, _ string) error {
+				t.Error("dismiss should not be called")
+				return nil
+			},
+			ListInbox: func(_ context.Context, _ InboxListQuery) ([]InboxItemSummary, error) {
+				listInboxCalls.Add(1)
+				return []InboxItemSummary{{ID: 1, Target: "chief", Source: "manual", Status: "running", Text: "Active"}}, nil
+			},
+			ListStaff: func(_ context.Context) ([]StaffMember, error) {
+				close(readEntered)
+				<-readRelease
+				return []StaffMember{{Name: "bob", Harness: "pi"}}, nil
+			},
+		})
+
+		dispatchDone := make(chan rpcToolResponse, 1)
+		go func() {
+			dispatchDone <- decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"brief":"Investigate"}]}}}`))
+		}()
+		<-dispatchEntered
+
+		// Read-only tool must run and complete while dispatch is in decisionInProgress.
+		concurrentRead := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_inbox","arguments":{}}}`))
+		if concurrentRead.Result.IsError || h.Decided() || listInboxCalls.Load() != 1 {
+			t.Fatalf("list_inbox during decisionInProgress = %+v decided=%v calls=%d", concurrentRead, h.Decided(), listInboxCalls.Load())
+		}
+
+		close(dispatchRelease)
+		dispatchResp := <-dispatchDone
+		if dispatchResp.Result.IsError || !h.Decided() {
+			t.Fatalf("dispatch = %+v decided=%v", dispatchResp, h.Decided())
+		}
+
+		// Start an in-flight read tool after commit, then verify Close waits for it while rejecting new calls.
+		readDone := make(chan rpcToolResponse, 1)
+		go func() {
+			readDone <- decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_staff","arguments":{}}}`))
+		}()
+		<-readEntered
+
+		closeDone := make(chan struct{})
+		go func() {
+			h.Close()
+			close(closeDone)
+		}()
+
+		deadline := time.After(2 * time.Second)
+		for {
+			resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"probe"}}}`))
+			if len(resp.Result.Content) > 0 && strings.Contains(resp.Result.Content[0].Text, "ended") {
+				break
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("Close did not reject post-close call: %+v", resp)
+			case <-time.After(time.Millisecond):
+			}
+		}
+
+		rejectedRead := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_inbox","arguments":{}}}`))
+		if !rejectedRead.Result.IsError || len(rejectedRead.Result.Content) == 0 || !strings.Contains(rejectedRead.Result.Content[0].Text, "ended") || listInboxCalls.Load() != 1 {
+			t.Fatalf("list_inbox while closing = %+v calls=%d", rejectedRead, listInboxCalls.Load())
+		}
+
+		select {
+		case <-closeDone:
+			t.Fatal("Close returned while read callback was still in flight")
+		default:
+		}
+
+		close(readRelease)
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not return after in-flight read finished")
+		}
+
+		readResp := <-readDone
+		if readResp.Result.IsError || len(readResp.Result.Content) == 0 || !strings.Contains(readResp.Result.Content[0].Text, `"name":"bob"`) {
+			t.Fatalf("in-flight list_staff = %+v", readResp)
+		}
+	})
+
 	t.Run("staff mode schema validation and multi-dispatch", func(t *testing.T) {
 		var calls int
 		var got DispatchRequest
@@ -380,6 +550,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		for _, want := range []string{
 			"distinct staff members run in parallel",
 			"same staff member serialize FIFO",
+			"`list_staff`", "`list_inbox`", "`get_inbox_item`",
 			"`1` to `3` tasks", "up to `1` optional operator message",
 		} {
 			if !strings.Contains(sys, want) {
