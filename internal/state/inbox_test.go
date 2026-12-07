@@ -85,7 +85,7 @@ func TestManualInboxPersistsAndRetriesByKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 2 || items[0].ID != first || items[1].ID != second {
+	if len(items) != 2 || items[0].ID != second || items[1].ID != first {
 		t.Fatalf("inbox order after reopen: %+v", items)
 	}
 	for _, item := range items {
@@ -94,8 +94,8 @@ func TestManualInboxPersistsAndRetriesByKey(t *testing.T) {
 		}
 	}
 	shown, err := store.InboxItem(ctx, first)
-	if err != nil || !reflect.DeepEqual(shown, items[0]) {
-		t.Fatalf("show = (%+v, %v), want (%+v, nil)", shown, err, items[0])
+	if err != nil || !reflect.DeepEqual(shown, items[1]) {
+		t.Fatalf("show = (%+v, %v), want (%+v, nil)", shown, err, items[1])
 	}
 	sessions, err := store.Sessions(ctx, SessionFilter{})
 	if err != nil || len(sessions) != 0 {

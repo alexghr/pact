@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -173,34 +172,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if err != nil {
 			return err
 		}
-		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(item)
-		}
-		writer := bufio.NewWriter(os.Stdout)
-		fmt.Fprintf(writer, "Item: %d\n", item.ID)
-		if item.ParentID != 0 {
-			fmt.Fprintf(writer, "Parent: %d\n", item.ParentID)
-		}
-		fmt.Fprintf(writer, "Target: %s\nSource: %s\nCreated: %s\nStatus: %s\n",
-			item.Target, item.Source, time.UnixMilli(item.CreatedAt).UTC().Format(time.RFC3339), item.Status)
-		if item.Harness != "" {
-			fmt.Fprintf(writer, "Harness: %s\n", item.Harness)
-		}
-		if item.Model != "" {
-			fmt.Fprintf(writer, "Model: %s\n", item.Model)
-		}
-		if item.Effort != "" {
-			fmt.Fprintf(writer, "Effort: %s\n", item.Effort)
-		}
-		fmt.Fprintf(writer, "Text: %q\n", item.Text)
-		if item.SessionID != 0 {
-			fmt.Fprintf(writer, "Session: %d\nLaunch confirmed: %t\nDelivery confirmed: %t\n",
-				item.SessionID, item.LaunchedAt != 0, item.DeliveredAt != 0)
-		}
-		if item.Detail != "" {
-			fmt.Fprintf(writer, "Detail: %q\n", item.Detail)
-		}
-		return writer.Flush()
+		return inbox.WriteShow(os.Stdout, item, asJSON)
 	case "status":
 		status, err := store.InboxStatus(ctx)
 		if err != nil {

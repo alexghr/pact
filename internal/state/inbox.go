@@ -174,7 +174,7 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 	return item, nil
 }
 
-// InboxItems returns persisted inbox items matching filter, ordered by ID.
+// InboxItems returns persisted inbox items matching filter, newest first.
 func (s *Store) InboxItems(ctx context.Context, filter InboxFilter) ([]InboxItem, error) {
 	query := inboxQuery
 	var clauses []string
@@ -198,7 +198,7 @@ func (s *Store) InboxItems(ctx context.Context, filter InboxFilter) ([]InboxItem
 		query += " WHERE " + strings.Join(clauses, " AND ")
 	}
 
-	rows, err := s.db.QueryContext(ctx, query+" ORDER BY i.id", args...)
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY i.created_at DESC, i.id DESC", args...)
 	if err != nil {
 		return nil, fmt.Errorf("list inbox: %w", err)
 	}

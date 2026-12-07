@@ -222,6 +222,7 @@ func TestInboxListFilters(t *testing.T) {
 	idCompletedMidnight := insertItem(InboxTargetChief, InboxStatusCompleted, midnight)
 	idDismissedBeforeMidnight := insertItem(InboxTargetChief, InboxStatusDismissed, midnight.Add(-time.Millisecond))
 	idFailedRecent := insertItem("bob", InboxStatusFailed, now.Add(-2*time.Hour))
+	idFailedRecentTie := insertItem("bob", InboxStatusFailed, now.Add(-2*time.Hour))
 	idInterruptedOld := insertItem(InboxTargetWorker, InboxStatusInterrupted, now.Add(-48*time.Hour))
 
 	queryIDs := func(target string, statuses []string, since string, all bool) []int64 {
@@ -241,8 +242,8 @@ func TestInboxListFilters(t *testing.T) {
 		return ids
 	}
 
-	// Default shows only active items (queued, running).
-	wantDefault := []int64{idQueuedOld, idRunningRecent}
+	// Default shows only active items (queued, running), newest first.
+	wantDefault := []int64{idRunningRecent, idQueuedOld}
 	if got := queryIDs("", nil, "", false); !slices.Equal(got, wantDefault) {
 		t.Errorf("default inbox = %v, want %v", got, wantDefault)
 	}
@@ -252,27 +253,27 @@ func TestInboxListFilters(t *testing.T) {
 		t.Errorf("default human inbox = %v, want [%d]", got, idQueuedOld)
 	}
 
-	// -a / --all returns every item.
-	wantAll := []int64{idQueuedOld, idRunningRecent, idCompletedMidnight, idDismissedBeforeMidnight, idFailedRecent, idInterruptedOld}
+	// -a / --all returns every item, newest first with id DESC tie-breaking.
+	wantAll := []int64{idRunningRecent, idFailedRecentTie, idFailedRecent, idCompletedMidnight, idDismissedBeforeMidnight, idInterruptedOld, idQueuedOld}
 	if got := queryIDs("", nil, "", true); !slices.Equal(got, wantAll) {
 		t.Errorf("all inbox = %v, want %v", got, wantAll)
 	}
 
 	// --status overrides default active filter and supports comma-separated + repeated values.
-	wantStatus := []int64{idFailedRecent, idInterruptedOld}
+	wantStatus := []int64{idFailedRecentTie, idFailedRecent, idInterruptedOld}
 	if got := queryIDs("", []string{"failed,INTERRUPTED", "failed"}, "", false); !slices.Equal(got, wantStatus) {
 		t.Errorf("status filter = %v, want %v", got, wantStatus)
 	}
 
 	// --since today disables active-only default and checks exact midnight boundary.
-	wantToday := []int64{idRunningRecent, idCompletedMidnight, idFailedRecent}
+	wantToday := []int64{idRunningRecent, idFailedRecentTie, idFailedRecent, idCompletedMidnight}
 	if got := queryIDs("", nil, "today", false); !slices.Equal(got, wantToday) {
 		t.Errorf("since today = %v, want %v", got, wantToday)
 	}
 
 	// Combined --target + --status + --since.
-	if got := queryIDs("bob", []string{"failed"}, "3h", false); !slices.Equal(got, []int64{idFailedRecent}) {
-		t.Errorf("combined filter = %v, want [%d]", got, idFailedRecent)
+	if got := queryIDs("bob", []string{"failed"}, "3h", false); !slices.Equal(got, []int64{idFailedRecentTie, idFailedRecent}) {
+		t.Errorf("combined filter = %v, want [%d %d]", got, idFailedRecentTie, idFailedRecent)
 	}
 
 	// Empty result encodes as JSON [].

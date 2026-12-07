@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -666,10 +667,11 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 				}
 				return
 			}
+			child := findInboxChild(t, t.Context(), store, item.ID)
 			if got.Status != state.InboxStatusCompleted || len(items) != 2 ||
-				items[1].ParentID != item.ID || items[1].Target != state.InboxTargetWorker ||
-				items[1].Text != "Investigate teardown race" || items[1].Status != state.InboxStatusQueued {
-				t.Fatalf("triage-timeout outcome = %+v, all items = %+v", got, items)
+				child.Target != state.InboxTargetWorker ||
+				child.Text != "Investigate teardown race" || child.Status != state.InboxStatusQueued {
+				t.Fatalf("triage-timeout outcome = %+v, child = %+v, all items = %+v", got, child, items)
 			}
 		})
 	}
@@ -1554,4 +1556,29 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 	resumedRun := awaitStarted("resumed")
 	assertIdleWindow("resumed", resumedRun.live, false)
 	<-resumedRun.live.done
+}
+
+func TestRecentInboxContextNewestFirst(t *testing.T) {
+	ctx := t.Context()
+	_, _, store := newInboxTestEnv(t, nil)
+
+	var ids []int64
+	for i := 1; i <= 5; i++ {
+		id, err := store.AddManualSignal(ctx, fmt.Sprintf("signal %d", i), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+
+	// Exclude the 4th item and request the 3 most recent others: expect [5, 3, 2].
+	recent := recentInboxContext(ctx, store, ids[3], 3)
+	got := make([]int64, len(recent))
+	for i, item := range recent {
+		got[i] = item.ID
+	}
+	want := []int64{ids[4], ids[2], ids[1]}
+	if !slices.Equal(got, want) {
+		t.Fatalf("recentInboxContext IDs = %v, want %v", got, want)
+	}
 }

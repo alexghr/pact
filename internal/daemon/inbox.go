@@ -511,8 +511,10 @@ func recentInboxContext(ctx context.Context, store *state.Store, excludeID int64
 		return nil
 	}
 	recent := make([]chief.RecentItem, 0, min(len(items), limit))
-	for i := len(items) - 1; i >= 0 && len(recent) < limit; i-- {
-		item := items[i]
+	for _, item := range items {
+		if len(recent) >= limit {
+			break
+		}
 		if item.ID == excludeID {
 			continue
 		}
