@@ -21,9 +21,10 @@ if [[ "$(id -u)" == "0" ]]; then
       cp /opt/pact/pi-settings.json "$PACT_AGENT_STATE_DIR/settings.json"
     fi
     # Native auth and models may be read-only mounts nested in the state volume.
+    # Skip symlinks because chown -h fails with EROFS on links into /nix/store.
     find "$PACT_AGENT_STATE_DIR" \
       \( -path "${PACT_AGENT_AUTH_FILE:-}" -o -path "${PACT_AGENT_MODELS_FILE:-}" \) -prune -o \
-      -exec chown -h pact:"$pact_group" {} +
+      ! -type l ! \( -user pact -group "$pact_group" \) -exec chown pact:"$pact_group" {} +
   fi
 
   exec gosu pact "$0" "$@"
