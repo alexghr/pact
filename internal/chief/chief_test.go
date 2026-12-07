@@ -113,8 +113,8 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			MaxHumanMessagesPerTurn: 1,
 			Dispatch: func(_ context.Context, req DispatchRequest) ([]CreatedItem, error) {
 				calls++
-				if req.Tasks[0].Harness == "codex" {
-					return nil, errors.New(`unsupported harness "codex"`)
+				if calls == 1 {
+					return nil, errors.New("temporary dispatch failure")
 				}
 				got = req
 				return []CreatedItem{
@@ -135,6 +135,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			`{"tasks":[{"brief":"a","extra":true}]}`,
 			`{"tasks":[{"staff":"bob","brief":"Fix CI"}]}`,
 			`{"tasks":[{"staff":"","brief":"Fix CI"}]}`,
+			`{"tasks":[{"harness":"codex","brief":"Fix CI"}]}`,
 			`{"tasks":[{"brief":"  "}]}`,
 			`{"tasks":[{"brief":"a"}],"humanMessages":[{"kind":"alert","text":"hi"}]}`,
 			`{"tasks":[{"brief":"a"}],"humanMessages":[{"kind":"note","text":"   "}]}`,
@@ -145,7 +146,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			}
 		}
 
-		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"harness":"codex","brief":"Fix CI"}]}}}`))
+		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"harness":"pi","brief":"Fix CI"}]}}}`))
 		if !resp.Result.IsError || h.Decided() || calls != 1 {
 			t.Fatalf("failed dispatch = %+v decided=%v calls=%d", resp, h.Decided(), calls)
 		}

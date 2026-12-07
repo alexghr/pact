@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/alexghr/pact/internal/daemon"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/session"
 )
 
@@ -16,7 +17,7 @@ type startOptions struct {
 	configPath            string
 	detach, dind, hostNet bool
 	model, effort, prompt string
-	harness               string
+	harness               harness.Name
 	workspace             string
 }
 
@@ -63,7 +64,8 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 	flags.BoolVar(&opts.dind, "dind", false, "Give the agent a dedicated Docker-in-Docker daemon")
 	flags.BoolVar(&opts.hostNet, "hostnet", false, "Run the container on the host's network")
 
-	flags.StringVar(&opts.harness, "harness", "", "Agent harness (agy or pi; default: config defaultHarness or pi)")
+	var rawHarness string
+	flags.StringVar(&rawHarness, "harness", "", "Agent harness (agy or pi; default: config defaultHarness or pi)")
 	flags.StringVar(&opts.model, "model", "", "Model ID (omit to use the harness default)")
 	flags.StringVar(&opts.model, "m", opts.model, "Alias for --model")
 
@@ -84,10 +86,12 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 		return opts, fmt.Errorf("unexpected argument: %s", flags.Arg(0))
 	}
 
-	if opts.harness != "" {
-		if err := session.ValidateBackend(opts.harness); err != nil {
+	if rawHarness != "" {
+		parsed, err := harness.ParseName(rawHarness)
+		if err != nil {
 			return opts, err
 		}
+		opts.harness = parsed
 	}
 	return opts, nil
 }

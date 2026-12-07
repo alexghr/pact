@@ -8,6 +8,30 @@ import (
 	"os"
 )
 
+type credentialType string
+
+const (
+	credentialTypeAPIKey credentialType = "api_key"
+	credentialTypeOAuth  credentialType = "oauth"
+)
+
+func (t credentialType) valid() bool {
+	switch t {
+	case credentialTypeAPIKey, credentialTypeOAuth:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseCredentialType(raw string) (credentialType, error) {
+	t := credentialType(raw)
+	if !t.valid() {
+		return "", errors.New("unsupported host Pi login credential type")
+	}
+	return t, nil
+}
+
 // authSnapshot excludes renewable credentials and unknown fields while keeping
 // native expiry handling. OpenAI renewal is delegated to the host bridge.
 func authSnapshot(source string) ([]byte, error) {
@@ -27,7 +51,7 @@ func authSnapshot(source string) ([]byte, error) {
 	projected := make(map[string]any, len(credentials))
 	for provider, raw := range credentials {
 		var credential struct {
-			Type          string            `json:"type"`
+			Type          credentialType    `json:"type"`
 			Key           string            `json:"key,omitempty"`
 			Env           map[string]string `json:"env,omitempty"`
 			Access        string            `json:"access,omitempty"`
@@ -39,26 +63,28 @@ func authSnapshot(source string) ([]byte, error) {
 		if json.Unmarshal(raw, &credential) != nil {
 			return nil, errors.New("cannot decode host Pi login credential")
 		}
-		switch credential.Type {
-		case "api_key":
+		credType, err := parseCredentialType(string(credential.Type))
+		if err != nil {
+			return nil, err
+		}
+		switch credType {
+		case credentialTypeAPIKey:
 			projected[provider] = struct {
-				Type string            `json:"type"`
+				Type credentialType    `json:"type"`
 				Key  string            `json:"key,omitempty"`
 				Env  map[string]string `json:"env,omitempty"`
-			}{Type: credential.Type, Key: credential.Key, Env: credential.Env}
-		case "oauth":
+			}{Type: credType, Key: credential.Key, Env: credential.Env}
+		case credentialTypeOAuth:
 			projected[provider] = struct {
-				Type          string   `json:"type"`
-				Access        string   `json:"access"`
-				Refresh       string   `json:"refresh"`
-				Expires       int64    `json:"expires"`
-				ClientID      string   `json:"clientId,omitempty"`
-				Scopes        []string `json:"scopes,omitempty"`
-				EnterpriseURL string   `json:"enterpriseUrl,omitempty"`
-			}{Type: credential.Type, Access: credential.Access, Expires: credential.Expires,
+				Type          credentialType `json:"type"`
+				Access        string         `json:"access"`
+				Refresh       string         `json:"refresh"`
+				Expires       int64          `json:"expires"`
+				ClientID      string         `json:"clientId,omitempty"`
+				Scopes        []string       `json:"scopes,omitempty"`
+				EnterpriseURL string         `json:"enterpriseUrl,omitempty"`
+			}{Type: credType, Access: credential.Access, Expires: credential.Expires,
 				ClientID: credential.ClientID, Scopes: credential.Scopes, EnterpriseURL: credential.EnterpriseURL}
-		default:
-			return nil, errors.New("unsupported host Pi login credential type")
 		}
 	}
 	return json.Marshal(projected)

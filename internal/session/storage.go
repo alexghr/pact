@@ -23,7 +23,7 @@ func prepareStorage(ctx context.Context, store *state.Store, storage state.Stora
 }
 
 func volume(ctx context.Context, name, owner string, provisioned bool) error {
-	found, err := docker.Exists(ctx, "volume", name)
+	found, err := docker.Exists(ctx, docker.ObjectVolume, name)
 	if err != nil {
 		return err
 	}
@@ -35,10 +35,10 @@ func volume(ctx context.Context, name, owner string, provisioned bool) error {
 			return err
 		}
 	}
-	return owned(ctx, "volume", name, owner)
+	return owned(ctx, docker.ObjectVolume, name, owner)
 }
 
-func owned(ctx context.Context, kind, name, owner string) error {
+func owned(ctx context.Context, kind docker.ObjectKind, name, owner string) error {
 	info, err := docker.Inspect(ctx, kind, name)
 	if err != nil {
 		return err
@@ -52,7 +52,7 @@ func owned(ctx context.Context, kind, name, owner string) error {
 // configureStorage keeps store writes behind the shared daemon.
 func configureStorage(nix Nix, config *docker.ContainerConfig) {
 	config.Mounts = append(config.Mounts,
-		docker.Mount{Type: "volume", Source: nix.Volume, Target: "/nix", ReadOnly: true, NoCopy: true},
+		docker.Mount{Type: docker.MountVolume, Source: nix.Volume, Target: "/nix", ReadOnly: true, NoCopy: true},
 	)
 	config.Env = append(config.Env, "NIX_REMOTE=daemon")
 }

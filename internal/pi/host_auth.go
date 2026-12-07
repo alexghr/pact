@@ -105,14 +105,14 @@ func (h *HostAuth) credential(ctx context.Context) (json.RawMessage, int) {
 		}
 		var projected map[string]json.RawMessage
 		var credential struct {
-			Type    string
+			Type    credentialType
 			Access  string
 			Expires int64
 		}
 		if json.Unmarshal(data, &projected) != nil || json.Unmarshal(projected["openai"], &credential) != nil {
 			continue
 		}
-		if credential.Type == "oauth" && credential.Access != "" &&
+		if credential.Type == credentialTypeOAuth && credential.Access != "" &&
 			credential.Access == string(bytes.TrimSpace(token)) && credential.Expires > time.Now().Add(5*time.Minute).UnixMilli() {
 			return projected["openai"], http.StatusOK
 		}

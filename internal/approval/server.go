@@ -58,9 +58,9 @@ func serve(ctx context.Context, socket string, output io.Writer, decide func(con
 			http.Error(w, "approval service unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		decision := "reject"
+		decision := DecisionReject
 		if approved {
-			decision = "approve"
+			decision = DecisionApprove
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.MarshalWrite(w, Response{ID: request.ID, Decision: decision})

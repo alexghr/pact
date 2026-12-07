@@ -320,7 +320,7 @@ func TestMCPApprovals(t *testing.T) {
 				t.Fatalf("approval lacks call context or has a reused ID: %+v", r)
 			}
 			seen[r.ID] = true
-			decision := approval.Response{ID: r.ID, Decision: tt.decision}
+			decision := approval.Response{ID: r.ID, Decision: approval.Decision(tt.decision)}
 			status := http.StatusOK
 			switch tt.decision {
 			case "stale":

@@ -221,13 +221,13 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		})
 		return observed, done
 	}
-	await := func(observed <-chan observation, state string, minimum time.Duration) {
+	await := func(observed <-chan observation, state harness.ActivityState, minimum time.Duration) {
 		t.Helper()
 		start := time.Now()
 		for {
 			select {
 			case event := <-observed:
-				if event.shutdown || event.State == "stopping" {
+				if event.shutdown || event.State == harness.ActivityStopping {
 					t.Fatalf("stopped protected %s session: %+v", state, event)
 				}
 				if event.State == state && time.Since(start) >= minimum {
@@ -407,7 +407,7 @@ func TestIdleShutdownHostCallsAndEscalation(t *testing.T) {
 	current := newLiveSession()
 	current.idleTimeout, current.shutdownTimeout = time.Nanosecond, 10*time.Millisecond
 	var sequence uint64
-	report := func(state string) harness.Control {
+	report := func(state harness.ActivityState) harness.Control {
 		t.Helper()
 		sequence++
 		control, err := current.report(harness.Activity{Sequence: sequence, Revision: 1, State: state})

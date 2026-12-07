@@ -42,7 +42,7 @@ func (n Nix) prepare(ctx context.Context) error {
 // The container remains after errors and shutdown.
 func startNixDaemon(ctx context.Context, nix Nix) error {
 	name := nix.Container
-	info, err := docker.Inspect(ctx, "container", name)
+	info, err := docker.Inspect(ctx, docker.ObjectContainer, name)
 
 	switch {
 	case errors.Is(err, docker.ErrNotFound):
@@ -54,14 +54,14 @@ func startNixDaemon(ctx context.Context, nix Nix) error {
 		_, err = docker.CreateContainer(ctx, docker.ContainerConfig{
 			Name: name, Image: image, Restart: "unless-stopped", Labels: map[string]string{ownershipLabel: name},
 			// Docker initializes an empty volume from upstream Nix's own store.
-			Mounts: []docker.Mount{{Type: "volume", Source: nix.Volume, Target: "/nix"}},
+			Mounts: []docker.Mount{{Type: docker.MountVolume, Source: nix.Volume, Target: "/nix"}},
 			Env:    []string{"HOST_UID=" + strconv.Itoa(os.Getuid()), "HOST_GID=" + strconv.Itoa(os.Getgid())},
 		})
 		if err != nil {
 			return err
 		}
 
-		info, err = docker.Inspect(ctx, "container", name)
+		info, err = docker.Inspect(ctx, docker.ObjectContainer, name)
 		if err != nil {
 			return err
 		}
@@ -86,7 +86,7 @@ func startNixDaemon(ctx context.Context, nix Nix) error {
 		if _, err := docker.ExecOutput(readyCtx, name, "nix", "--store", "daemon", "store", "info"); err == nil {
 			return nil
 		}
-		info, err := docker.Inspect(readyCtx, "container", name)
+		info, err := docker.Inspect(readyCtx, docker.ObjectContainer, name)
 		if err != nil || !info.State.Running {
 			var logs strings.Builder
 			_ = docker.Logs(ctx, name, 20, docker.Streams{Stdout: &logs, Stderr: &logs})

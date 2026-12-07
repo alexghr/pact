@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/alexghr/pact/internal/docker"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/session"
 )
 
@@ -31,7 +32,7 @@ func Resume(ctx context.Context, id int64, configPath string, detach bool) error
 }
 
 // Setup runs interactive harness authentication through the daemon.
-func Setup(ctx context.Context, backend, configPath string) error {
+func Setup(ctx context.Context, backend harness.Name, configPath string) error {
 	return connect(ctx, request{Setup: backend, ConfigPath: configPath})
 }
 

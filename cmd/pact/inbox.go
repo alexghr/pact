@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/inbox"
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
@@ -36,7 +37,8 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 
 	command := args[0]
 	flags := flag.NewFlagSet("pact inbox "+command, flag.ContinueOnError)
-	var configPath, requestKey, target, harness, model, effort, since, usage string
+	var configPath, requestKey, target, rawHarness, model, effort, since, usage string
+	var harnessName harness.Name
 	var parentID int64
 	var statuses []string
 	var all, asJSON bool
@@ -45,7 +47,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	case "add":
 		usage = addInboxUsage
 		flags.StringVar(&target, "target", state.InboxTargetChief, "Target queue (chief, worker, human, or staff name)")
-		flags.StringVar(&harness, "harness", "", "Override target harness (agy or pi)")
+		flags.StringVar(&rawHarness, "harness", "", "Override target harness (agy or pi)")
 		flags.StringVar(&model, "model", "", "Override target model")
 		flags.StringVar(&effort, "effort", "", "Override target reasoning effort")
 		flags.Func("request-key", "Retry a submission without adding another item", func(key string) error {
@@ -115,8 +117,10 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if !state.IsValidInboxTarget(target) {
 			return fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", target)
 		}
-		if harness != "" {
-			if err := session.ValidateBackend(harness); err != nil {
+		if rawHarness != "" {
+			var err error
+			harnessName, err = harness.ParseName(rawHarness)
+			if err != nil {
 				return err
 			}
 		}
@@ -158,7 +162,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			Source:     state.InboxSourceManual,
 			Text:       flags.Arg(0),
 			RequestKey: requestKey,
-			Harness:    harness,
+			Harness:    harnessName,
 			Model:      model,
 			Effort:     effort,
 		})

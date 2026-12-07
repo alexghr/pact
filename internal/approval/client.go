@@ -16,16 +16,44 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/config"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/unixhttp"
 )
 
+// Decision is the host approval service's verdict for one MCP tool invocation.
+type Decision string
+
+const (
+	DecisionApprove Decision = "approve"
+	DecisionReject  Decision = "reject"
+)
+
+// Valid reports whether d is a valid approval decision.
+func (d Decision) Valid() bool {
+	switch d {
+	case DecisionApprove, DecisionReject:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseDecision validates a raw approval decision value.
+func ParseDecision(raw string) (Decision, error) {
+	decision := Decision(raw)
+	if !decision.Valid() {
+		return "", fmt.Errorf("unknown approval decision %q", raw)
+	}
+	return decision, nil
+}
+
 type Session struct {
-	ID          int64  `json:"id"`
-	Key         string `json:"key"`
-	ExecutionID int64  `json:"executionId"`
-	Title       string `json:"title"`
-	Workspace   string `json:"workspace"`
-	Backend     string `json:"backend"`
+	ID          int64        `json:"id"`
+	Key         string       `json:"key"`
+	ExecutionID int64        `json:"executionId"`
+	Title       string       `json:"title"`
+	Workspace   string       `json:"workspace"`
+	Backend     harness.Name `json:"backend"`
 }
 
 type ToolCall struct {
@@ -45,8 +73,8 @@ type Request struct {
 }
 
 type Response struct {
-	ID       string `json:"id"`
-	Decision string `json:"decision"`
+	ID       string   `json:"id"`
+	Decision Decision `json:"decision"`
 }
 
 // Client owns no listener or persistent grants. Each call opens a separate
@@ -125,13 +153,17 @@ func (c *Client) Approve(ctx context.Context, call ToolCall) (bool, error) {
 	if len(data) > maxResponseBytes || json.Unmarshal(data, &decision) != nil || decision.ID != request.ID {
 		return false, errors.New("invalid approval response")
 	}
-	switch decision.Decision {
-	case "approve":
+	parsed, err := ParseDecision(string(decision.Decision))
+	if err != nil {
+		return false, err
+	}
+	switch parsed {
+	case DecisionApprove:
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		return true, nil
-	case "reject":
+	case DecisionReject:
 		return false, nil
 	default:
 		return false, errors.New("unknown approval decision")

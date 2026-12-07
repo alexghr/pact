@@ -33,11 +33,35 @@ const (
 
 var errIncompleteOnboarding = errors.New("incomplete Antigravity onboarding; run pact setup agy and complete onboarding before exiting")
 
+type authMethod string
+
+const (
+	authMethodConsumer authMethod = "consumer"
+	authMethodGCP      authMethod = "gcp"
+)
+
+func (m authMethod) valid() bool {
+	switch m {
+	case authMethodConsumer, authMethodGCP:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseAuthMethod(raw string) (authMethod, error) {
+	method := authMethod(raw)
+	if !method.valid() {
+		return "", errors.New("expected a personal or Google Cloud OAuth login from host Antigravity")
+	}
+	return method, nil
+}
+
 type hostLogin struct {
-	Method    string `json:"auth_method"`
-	ProjectID string `json:"project_id,omitempty"`
-	UserTier  string `json:"user_tier,omitempty"`
-	Region    string `json:"region,omitempty"`
+	Method    authMethod `json:"auth_method"`
+	ProjectID string     `json:"project_id,omitempty"`
+	UserTier  string     `json:"user_tier,omitempty"`
+	Region    string     `json:"region,omitempty"`
 	Token     struct {
 		Access  string    `json:"access_token"`
 		Type    string    `json:"token_type,omitempty"`
@@ -47,7 +71,7 @@ type hostLogin struct {
 }
 
 type projectedLogin struct {
-	Method    string         `json:"auth_method"`
+	Method    authMethod     `json:"auth_method"`
 	ProjectID string         `json:"project_id,omitempty"`
 	UserTier  string         `json:"user_tier,omitempty"`
 	Region    string         `json:"region,omitempty"`
@@ -67,12 +91,12 @@ type onboardingStatus struct {
 	EnterpriseOnboardingComplete bool `json:"enterpriseOnboardingComplete"`
 }
 
-func (s onboardingStatus) completeFor(method string) bool {
+func (s onboardingStatus) completeFor(method authMethod) bool {
 	var ok bool
 	switch method {
-	case "consumer":
+	case authMethodConsumer:
 		ok = s.ConsumerOnboardingComplete || s.OnboardingComplete
-	case "gcp":
+	case authMethodGCP:
 		ok = s.EnterpriseOnboardingComplete
 	default:
 		ok = false
@@ -171,10 +195,10 @@ func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, state
 
 	target := stateDir + "/" + loginFile
 	config.Mounts = append(config.Mounts,
-		docker.Mount{Type: "volume", Source: stateVolume, Target: stateDir},
-		docker.Mount{Type: "bind", Source: filepath.Join(snapshots, "antigravity-oauth-token"), Target: target, ReadOnly: true},
-		docker.Mount{Type: "bind", Source: filepath.Join(snapshots, "settings.json"), Target: settingsMountPath, ReadOnly: true},
-		docker.Mount{Type: "bind", Source: filepath.Join(snapshots, "onboarding.json"), Target: onboardingMountPath, ReadOnly: true},
+		docker.Mount{Type: docker.MountVolume, Source: stateVolume, Target: stateDir},
+		docker.Mount{Type: docker.MountBind, Source: filepath.Join(snapshots, "antigravity-oauth-token"), Target: target, ReadOnly: true},
+		docker.Mount{Type: docker.MountBind, Source: filepath.Join(snapshots, "settings.json"), Target: settingsMountPath, ReadOnly: true},
+		docker.Mount{Type: docker.MountBind, Source: filepath.Join(snapshots, "onboarding.json"), Target: onboardingMountPath, ReadOnly: true},
 	)
 	config.Env = append(config.Env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"PACT_AGENT_STATE_DIR="+stateDir, "PACT_AGENT_AUTH_FILE="+target)
@@ -204,9 +228,9 @@ func refreshHostLogin(ctx context.Context, harnessDir string, runRefresh func(co
 
 func configureAuthContainer(cfg *docker.ContainerConfig, harnessDir string, command ...string) {
 	cfg.Mounts = append(cfg.Mounts,
-		docker.Mount{Type: "tmpfs", Target: workspaceDir},
-		docker.Mount{Type: "tmpfs", Target: stateDir + "/config"},
-		docker.Mount{Type: "bind", Source: harnessDir, Target: cliStateDir},
+		docker.Mount{Type: docker.MountTmpfs, Target: workspaceDir},
+		docker.Mount{Type: docker.MountTmpfs, Target: stateDir + "/config"},
+		docker.Mount{Type: docker.MountBind, Source: harnessDir, Target: cliStateDir},
 	)
 	cfg.Env = append(cfg.Env,
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
@@ -353,14 +377,13 @@ func readHostLogin(source string) (hostLogin, error) {
 		// A parse error (notably an invalid timestamp) can contain token values.
 		return hostLogin{}, errors.New("cannot decode host Antigravity login")
 	}
-	switch login.Method {
-	case "consumer":
-	case "gcp":
-		if login.ProjectID == "" || login.UserTier == "" {
-			return hostLogin{}, errors.New("complete Antigravity Google Cloud sign-in with pact setup agy")
-		}
-	default:
-		return hostLogin{}, errors.New("expected a personal or Google Cloud OAuth login from host Antigravity")
+	method, err := parseAuthMethod(string(login.Method))
+	if err != nil {
+		return hostLogin{}, err
+	}
+	login.Method = method
+	if login.Method == authMethodGCP && (login.ProjectID == "" || login.UserTier == "") {
+		return hostLogin{}, errors.New("complete Antigravity Google Cloud sign-in with pact setup agy")
 	}
 	return login, nil
 }
@@ -376,7 +399,7 @@ func validateSetupLogin(source string) (hostLogin, error) {
 	return login, nil
 }
 
-func readHostOnboarding(source, method string) (onboardingStatus, error) {
+func readHostOnboarding(source string, method authMethod) (onboardingStatus, error) {
 	data, err := os.ReadFile(source)
 	if errors.Is(err, fs.ErrNotExist) {
 		return onboardingStatus{}, errIncompleteOnboarding

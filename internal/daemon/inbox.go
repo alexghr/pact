@@ -15,6 +15,7 @@ import (
 
 	"github.com/alexghr/pact/internal/chief"
 	"github.com/alexghr/pact/internal/config"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
 )
@@ -493,7 +494,7 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 	return handler, opts, nil
 }
 
-func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostConfig, staffNames []string, defaultWorkerBackend string) ([]chief.StaffMember, error) {
+func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostConfig, staffNames []string, defaultWorkerBackend harness.Name) ([]chief.StaffMember, error) {
 	if len(staffNames) == 0 {
 		return nil, nil
 	}

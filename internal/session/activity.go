@@ -23,9 +23,7 @@ func (t Terminal) ServeActivity(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid activity", http.StatusBadRequest)
 		return
 	}
-	switch activity.State {
-	case "unknown", "working", "blocked", "idle", "stopping":
-	default:
+	if !activity.State.Valid() {
 		http.Error(w, "invalid activity state", http.StatusBadRequest)
 		return
 	}

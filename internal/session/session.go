@@ -36,7 +36,7 @@ type Options struct {
 	ExtraMCP     map[string]http.Handler `json:"-"`
 	Workspace    string                  `json:"workspace,omitempty"`
 	Title        string                  `json:"title"`
-	Backend      string                  `json:"backend,omitempty"`
+	Backend      harness.Name            `json:"backend,omitempty"`
 	Model        string                  `json:"model"`
 	Effort       string                  `json:"effort,omitempty"`
 	Prompt       string                  `json:"prompt,omitempty"`
@@ -156,7 +156,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	if err != nil {
 		return err
 	}
-	if s.Record.Backend == "pi" {
+	if s.Record.Backend == harness.Pi {
 		s.auth, err = pi.NewHostAuth()
 		if err != nil {
 			return err
@@ -182,7 +182,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	agent := baseAgentContainer(image, s.nix)
 	agent.Mounts = append(agent.Mounts,
-		docker.Mount{Type: "bind", Source: s.Record.Workspace, Target: "/home/pact/workspace"},
+		docker.Mount{Type: docker.MountBind, Source: s.Record.Workspace, Target: "/home/pact/workspace"},
 	)
 	agent.Env = append(agent.Env,
 		"PACT_GIT_NAME="+settings.Git.Name, "PACT_GIT_EMAIL="+settings.Git.Email,
@@ -191,7 +191,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	)
 	bridgeConfig := s.bridge.ContainerConfig()
 	for _, mount := range bridgeConfig.ReadOnlyMounts {
-		agent.Mounts = append(agent.Mounts, docker.Mount{Type: "bind", Source: mount.Source, Target: mount.Target, ReadOnly: true})
+		agent.Mounts = append(agent.Mounts, docker.Mount{Type: docker.MountBind, Source: mount.Source, Target: mount.Target, ReadOnly: true})
 	}
 	agent.Env = append(agent.Env, bridgeConfig.Env...)
 	capabilities := s.Record.Settings.Capabilities
@@ -205,7 +205,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 			s.dindCleanup = nil
 			return err
 		}
-		agent.Mounts = append(agent.Mounts, docker.Mount{Type: "volume", Source: volume, Target: dindSocketDir})
+		agent.Mounts = append(agent.Mounts, docker.Mount{Type: docker.MountVolume, Source: volume, Target: dindSocketDir})
 		agent.Env = append(agent.Env, "DOCKER_HOST="+dindSocket)
 	}
 	options := harness.Options{
@@ -225,11 +225,11 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		options.ActivityURL = s.bridge.AgentURL() + "/harness/activity"
 	}
 	switch s.Record.Backend {
-	case "pi":
+	case harness.Pi:
 		options.MCPApprovalTimeoutSeconds = approvalTimeout
 		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+pi.AuthPath)
 		s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume)
-	case "agy":
+	case harness.Agy:
 		s.backendCleanup, err = agy.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume,
 			filepath.Join(settings.HarnessStateRoot, "agy"), func(refreshCtx context.Context, configure func(*docker.ContainerConfig)) error {
 				return runAgentCommand(refreshCtx, image, s.nix, configure)
@@ -243,7 +243,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		return err
 	}
 	agent.TTY, agent.Interactive = true, true
-	agent.Command = []string{"pact-agent", s.Record.Backend, string(request)}
+	agent.Command = []string{"pact-agent", string(s.Record.Backend), string(request)}
 	return s.runContainer(ctx, agent, terminal)
 }
 

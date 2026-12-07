@@ -26,6 +26,23 @@ const (
 	denyButton         buttonName = "deny"
 )
 
+func (b buttonName) valid() bool {
+	switch b {
+	case approveButton, approveToolButton, approveGroupButton, denyButton:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseButtonName(raw string) (buttonName, error) {
+	action := buttonName(strings.TrimSpace(raw))
+	if !action.valid() {
+		return "", fmt.Errorf("unexpected dialog action %q", raw)
+	}
+	return action, nil
+}
+
 type grant struct {
 	hostname, session, server, tool string
 }
@@ -136,5 +153,5 @@ func showDialog(ctx context.Context, request Request) (buttonName, error) {
 		return "", fmt.Errorf("show approval dialog: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 
-	return buttonName(strings.TrimSpace(string(result))), nil
+	return parseButtonName(string(result))
 }

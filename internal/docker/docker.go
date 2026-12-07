@@ -33,9 +33,30 @@ type Info struct {
 	State struct{ Running, Paused, Restarting bool }
 }
 
+// ObjectKind identifies a Docker object type inspected via the Docker CLI.
+type ObjectKind string
+
+const (
+	ObjectContainer ObjectKind = "container"
+	ObjectVolume    ObjectKind = "volume"
+)
+
+// Valid reports whether k is a supported Docker object kind.
+func (k ObjectKind) Valid() bool {
+	switch k {
+	case ObjectContainer, ObjectVolume:
+		return true
+	default:
+		return false
+	}
+}
+
 // Inspect returns ErrNotFound if the object is missing
-func Inspect(ctx context.Context, kind, name string) (Info, error) {
-	data, err := output(ctx, kind, "inspect", "--format", "{{json .}}", name)
+func Inspect(ctx context.Context, kind ObjectKind, name string) (Info, error) {
+	if !kind.Valid() {
+		return Info{}, fmt.Errorf("invalid docker object kind %q", kind)
+	}
+	data, err := output(ctx, string(kind), "inspect", "--format", "{{json .}}", name)
 	if err != nil {
 		exists, existsErr := Exists(ctx, kind, name)
 		if existsErr != nil {
@@ -53,21 +74,24 @@ func Inspect(ctx context.Context, kind, name string) (Info, error) {
 	if err := json.Unmarshal([]byte(data), &info); err != nil {
 		return Info{}, err
 	}
-	if kind == "container" {
+	if kind == ObjectContainer {
 		info.Labels = info.Config.Labels
 	}
 	return info, nil
 }
 
-func Exists(ctx context.Context, kind, name string) (bool, error) {
+func Exists(ctx context.Context, kind ObjectKind, name string) (bool, error) {
+	if !kind.Valid() {
+		return false, fmt.Errorf("invalid docker object kind %q", kind)
+	}
 	var args []string
 
 	safeName := "^" + regexp.QuoteMeta(name) + "$"
 	switch kind {
-	case "container":
+	case ObjectContainer:
 		args = []string{"container", "ls", "--all", "--filter", "name=" + safeName, "--format", "{{.Names}}"}
-	default:
-		args = []string{kind, "ls", "--filter", "name=" + safeName, "--format", "{{.Name}}"}
+	case ObjectVolume:
+		args = []string{"volume", "ls", "--filter", "name=" + safeName, "--format", "{{.Name}}"}
 	}
 
 	out, err := output(ctx, args...)

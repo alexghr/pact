@@ -8,15 +8,16 @@ import (
 
 	"github.com/alexghr/pact/internal/agy"
 	"github.com/alexghr/pact/internal/docker"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/images"
 )
 
 // ValidateSetupBackend rejects harnesses that do not support pact setup.
-func ValidateSetupBackend(backend string) error {
+func ValidateSetupBackend(backend harness.Name) error {
 	switch backend {
-	case "agy":
+	case harness.Agy:
 		return nil
-	case "pi":
+	case harness.Pi:
 		return errors.New("pact setup is currently only supported for agy")
 	default:
 		return ValidateBackend(backend)
@@ -25,14 +26,14 @@ func ValidateSetupBackend(backend string) error {
 
 // Setup represents one interactive daemon-owned harness setup execution.
 type Setup struct {
-	Backend          string
+	Backend          harness.Name
 	harnessStateRoot string
 	nix              Nix
 	started          bool
 }
 
 // NewSetup validates the harness and prepares shared Nix before terminal attachment.
-func NewSetup(ctx context.Context, harnessStateRoot, backend string) (*Setup, error) {
+func NewSetup(ctx context.Context, harnessStateRoot string, backend harness.Name) (*Setup, error) {
 	if err := ValidateSetupBackend(backend); err != nil {
 		return nil, err
 	}
@@ -84,7 +85,7 @@ func (s *Setup) StartTerminal(ctx context.Context, terminal Terminal) error {
 	}
 
 	switch s.Backend {
-	case "agy":
+	case harness.Agy:
 		return agy.Setup(ctx, filepath.Join(s.harnessStateRoot, "agy"), run)
 	default:
 		return ValidateSetupBackend(s.Backend)

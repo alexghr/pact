@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/alexghr/pact/internal/harness"
 )
 
 const (
@@ -36,11 +38,11 @@ const (
 )
 
 type DispatchTask struct {
-	Staff   string `json:"staff,omitempty"`
-	Harness string `json:"harness,omitempty"`
-	Model   string `json:"model,omitempty"`
-	Effort  string `json:"effort,omitempty"`
-	Brief   string `json:"brief"`
+	Staff   string       `json:"staff,omitempty"`
+	Harness harness.Name `json:"harness,omitempty"`
+	Model   string       `json:"model,omitempty"`
+	Effort  string       `json:"effort,omitempty"`
+	Brief   string       `json:"brief"`
 }
 
 type HumanMessage struct {
@@ -63,7 +65,7 @@ type CreatedItem struct {
 type StaffMember struct {
 	Name            string
 	Description     string
-	Harness         string
+	Harness         harness.Name
 	Model           string
 	Effort          string
 	Busy            bool
@@ -106,7 +108,7 @@ type InboxItemSummary struct {
 	Source    string
 	Status    string
 	SessionID int64
-	Harness   string
+	Harness   harness.Name
 	Model     string
 	Effort    string
 	CreatedAt int64
@@ -297,6 +299,17 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 		return
 	}
 
+	switch params.Name {
+	case "dispatch", "dismiss", "needs_human_input":
+		h.mu.Lock()
+		stateErr := h.writeStateErrorLocked()
+		h.mu.Unlock()
+		if stateErr != "" {
+			writeToolResult(w, id, stateErr, true)
+			return
+		}
+	}
+
 	var run func(context.Context) (string, error)
 	switch params.Name {
 	case "dispatch":
@@ -427,8 +440,16 @@ func (h *Handler) parseDispatchArgs(args jsontext.Value) (DispatchRequest, error
 
 	tasks := make([]DispatchTask, 0, len(raw.Tasks))
 	for i, item := range raw.Tasks {
+		var harnessName harness.Name
+		if strings.TrimSpace(item.Harness) != "" {
+			var err error
+			harnessName, err = harness.ParseName(item.Harness)
+			if err != nil {
+				return DispatchRequest{}, fmt.Errorf("task %d: %w", i+1, err)
+			}
+		}
 		task := DispatchTask{
-			Harness: strings.TrimSpace(item.Harness),
+			Harness: harnessName,
 			Model:   strings.TrimSpace(item.Model),
 			Effort:  strings.TrimSpace(item.Effort),
 			Brief:   strings.TrimSpace(item.Brief),
@@ -526,15 +547,15 @@ func (h *Handler) handleListStaff(w http.ResponseWriter, r *http.Request, id, ar
 			return "", err
 		}
 		type staffView struct {
-			Name            string `json:"name"`
-			Description     string `json:"description,omitempty"`
-			Harness         string `json:"harness,omitempty"`
-			Model           string `json:"model,omitempty"`
-			Effort          string `json:"effort,omitempty"`
-			Status          string `json:"status"`
-			ActiveSessionID int64  `json:"activeSessionId,omitempty"`
-			ActiveBrief     string `json:"activeBrief,omitempty"`
-			QueuedCount     int    `json:"queuedCount"`
+			Name            string       `json:"name"`
+			Description     string       `json:"description,omitempty"`
+			Harness         harness.Name `json:"harness,omitempty"`
+			Model           string       `json:"model,omitempty"`
+			Effort          string       `json:"effort,omitempty"`
+			Status          string       `json:"status"`
+			ActiveSessionID int64        `json:"activeSessionId,omitempty"`
+			ActiveBrief     string       `json:"activeBrief,omitempty"`
+			QueuedCount     int          `json:"queuedCount"`
 		}
 		views := make([]staffView, 0, len(staff))
 		for _, member := range staff {
@@ -655,7 +676,7 @@ func (h *Handler) handleGetInboxItem(w http.ResponseWriter, r *http.Request, id,
 			Source    string             `json:"source"`
 			Status    string             `json:"status"`
 			SessionID int64              `json:"sessionId,omitempty"`
-			Harness   string             `json:"harness,omitempty"`
+			Harness   harness.Name       `json:"harness,omitempty"`
 			Model     string             `json:"model,omitempty"`
 			Effort    string             `json:"effort,omitempty"`
 			CreatedAt string             `json:"createdAt,omitempty"`
@@ -682,18 +703,18 @@ func (h *Handler) handleGetInboxItem(w http.ResponseWriter, r *http.Request, id,
 }
 
 type inboxSummaryView struct {
-	ID          int64  `json:"id"`
-	ParentID    int64  `json:"parentId,omitempty"`
-	Target      string `json:"target"`
-	Source      string `json:"source"`
-	Status      string `json:"status"`
-	SessionID   int64  `json:"sessionId,omitempty"`
-	Harness     string `json:"harness,omitempty"`
-	Model       string `json:"model,omitempty"`
-	Effort      string `json:"effort,omitempty"`
-	CreatedAt   string `json:"createdAt,omitempty"`
-	Detail      string `json:"detail,omitempty"`
-	TextPreview string `json:"textPreview"`
+	ID          int64        `json:"id"`
+	ParentID    int64        `json:"parentId,omitempty"`
+	Target      string       `json:"target"`
+	Source      string       `json:"source"`
+	Status      string       `json:"status"`
+	SessionID   int64        `json:"sessionId,omitempty"`
+	Harness     harness.Name `json:"harness,omitempty"`
+	Model       string       `json:"model,omitempty"`
+	Effort      string       `json:"effort,omitempty"`
+	CreatedAt   string       `json:"createdAt,omitempty"`
+	Detail      string       `json:"detail,omitempty"`
+	TextPreview string       `json:"textPreview"`
 }
 
 func toInboxSummaryView(item InboxItemSummary) inboxSummaryView {
@@ -753,27 +774,30 @@ func (h *Handler) runReadTool(w http.ResponseWriter, r *http.Request, id jsontex
 	writeToolResult(w, id, message, false)
 }
 
-func (h *Handler) runWriteDecision(w http.ResponseWriter, r *http.Request, id jsontext.Value, run func(context.Context) (string, error)) {
-	h.mu.Lock()
+func (h *Handler) writeStateErrorLocked() string {
 	if h.closed {
-		h.mu.Unlock()
-		writeToolResult(w, id, "triage has ended", true)
-		return
+		return "triage has ended"
 	}
 	switch h.state {
 	case decisionCommitted:
-		h.mu.Unlock()
-		writeToolResult(w, id, "a decision has already been recorded for this inbox item", true)
-		return
+		return "a decision has already been recorded for this inbox item"
 	case decisionInProgress:
-		h.mu.Unlock()
-		writeToolResult(w, id, "another decision call is already in progress", true)
-		return
-	case decisionPending:
-		h.state = decisionInProgress
-		h.inFlight.Add(1)
-		h.mu.Unlock()
+		return "another decision call is already in progress"
+	default:
+		return ""
 	}
+}
+
+func (h *Handler) runWriteDecision(w http.ResponseWriter, r *http.Request, id jsontext.Value, run func(context.Context) (string, error)) {
+	h.mu.Lock()
+	if stateErr := h.writeStateErrorLocked(); stateErr != "" {
+		h.mu.Unlock()
+		writeToolResult(w, id, stateErr, true)
+		return
+	}
+	h.state = decisionInProgress
+	h.inFlight.Add(1)
+	h.mu.Unlock()
 
 	var (
 		message string
@@ -801,9 +825,9 @@ func (h *Handler) runWriteDecision(w http.ResponseWriter, r *http.Request, id js
 	writeToolResult(w, id, message, false)
 }
 
-func SystemPrompt(customPrompt, defaultHarness string, hasStaff bool, maxDispatches, maxHumanMessages int) string {
+func SystemPrompt(customPrompt string, defaultHarness harness.Name, hasStaff bool, maxDispatches, maxHumanMessages int) string {
 	if defaultHarness == "" {
-		defaultHarness = "pi"
+		defaultHarness = harness.Pi
 	}
 	if maxDispatches <= 0 {
 		maxDispatches = DefaultMaxDispatchesPerTurn
@@ -891,7 +915,7 @@ func writeStaffLine(b *strings.Builder, member StaffMember) {
 	}
 	defaults := make([]string, 0, 3)
 	if member.Harness != "" {
-		defaults = append(defaults, "harness="+member.Harness)
+		defaults = append(defaults, "harness="+string(member.Harness))
 	}
 	if member.Model != "" {
 		defaults = append(defaults, "model="+member.Model)
@@ -957,7 +981,7 @@ func toolDefinitions(staff []string, maxDispatches, maxHumanMessages int) []map[
 		},
 		"harness": map[string]any{
 			"type":        "string",
-			"enum":        []string{"pi", "agy"},
+			"enum":        harness.Names(),
 			"description": harnessDesc,
 		},
 		"model": map[string]any{

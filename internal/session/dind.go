@@ -41,8 +41,8 @@ func startDIND(ctx context.Context, workspace string) (volume string, cleanup fu
 	_, err := docker.CreateContainer(ctx, docker.ContainerConfig{
 		Name: volume, Image: dindImage, Privileged: true, Env: []string{"DOCKER_TLS_CERTDIR="},
 		Mounts: []docker.Mount{
-			{Type: "volume", Source: volume, Target: dindSocketDir},
-			{Type: "bind", Source: workspace, Target: "/home/pact/workspace"},
+			{Type: docker.MountVolume, Source: volume, Target: dindSocketDir},
+			{Type: docker.MountBind, Source: workspace, Target: "/home/pact/workspace"},
 		},
 		Command: []string{"dockerd", "--host=" + dindSocket},
 	})

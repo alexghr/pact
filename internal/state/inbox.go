@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/alexghr/pact/internal/config"
+	"github.com/alexghr/pact/internal/harness"
 )
 
 const (
@@ -30,22 +31,22 @@ const (
 )
 
 type InboxItem struct {
-	ID          int64  `json:"id"`
-	ParentID    int64  `json:"parentId,omitempty"`
-	Target      string `json:"target"`
-	Source      string `json:"source"`
-	Text        string `json:"text"`
-	Harness     string `json:"harness,omitempty"`
-	Model       string `json:"model,omitempty"`
-	Effort      string `json:"effort,omitempty"`
-	Status      string `json:"status"`
-	Detail      string `json:"detail,omitempty"`
-	SessionID   int64  `json:"sessionId,omitempty"`
-	ExecutionID int64  `json:"-"`
-	CreatedAt   int64  `json:"createdAt"`
-	AcceptedAt  int64  `json:"acceptedAt,omitempty"`
-	LaunchedAt  int64  `json:"launchedAt,omitempty"`
-	DeliveredAt int64  `json:"deliveredAt,omitempty"`
+	ID          int64        `json:"id"`
+	ParentID    int64        `json:"parentId,omitempty"`
+	Target      string       `json:"target"`
+	Source      string       `json:"source"`
+	Text        string       `json:"text"`
+	Harness     harness.Name `json:"harness,omitempty"`
+	Model       string       `json:"model,omitempty"`
+	Effort      string       `json:"effort,omitempty"`
+	Status      string       `json:"status"`
+	Detail      string       `json:"detail,omitempty"`
+	SessionID   int64        `json:"sessionId,omitempty"`
+	ExecutionID int64        `json:"-"`
+	CreatedAt   int64        `json:"createdAt"`
+	AcceptedAt  int64        `json:"acceptedAt,omitempty"`
+	LaunchedAt  int64        `json:"launchedAt,omitempty"`
+	DeliveredAt int64        `json:"deliveredAt,omitempty"`
 }
 
 type InboxFilter struct {
@@ -68,7 +69,7 @@ type EnqueueInboxItem struct {
 	Source     string
 	Text       string
 	RequestKey string
-	Harness    string
+	Harness    harness.Name
 	Model      string
 	Effort     string
 }
@@ -170,7 +171,15 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 	if item.Source == "" {
 		item.Source = InboxSourceManual
 	}
-	item.Harness = strings.TrimSpace(item.Harness)
+	if rawHarness := strings.TrimSpace(string(item.Harness)); rawHarness != "" {
+		parsed, err := harness.ParseName(rawHarness)
+		if err != nil {
+			return EnqueueInboxItem{}, err
+		}
+		item.Harness = parsed
+	} else {
+		item.Harness = ""
+	}
 	item.Model = strings.TrimSpace(item.Model)
 	item.Effort = strings.TrimSpace(item.Effort)
 	return item, nil

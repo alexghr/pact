@@ -107,9 +107,19 @@ func Logs(ctx context.Context, id string, tail int, streams Streams) error {
 	return run(ctx, streams, append(args, id)...)
 }
 
+// MountType identifies a Docker container mount type.
+type MountType string
+
+const (
+	MountBind   MountType = "bind"
+	MountVolume MountType = "volume"
+	MountTmpfs  MountType = "tmpfs"
+)
+
 type Mount struct {
-	Type, Source, Target, Subpath string
-	ReadOnly, NoCopy              bool
+	Type                    MountType
+	Source, Target, Subpath string
+	ReadOnly, NoCopy        bool
 }
 
 func (c ContainerConfig) args() []string {
@@ -135,7 +145,7 @@ func (c ContainerConfig) args() []string {
 	}
 	args = append(args, labelsArgs(c.Labels)...)
 	for _, mount := range c.Mounts {
-		fields := []string{"type=" + mount.Type}
+		fields := []string{"type=" + string(mount.Type)}
 		if mount.Source != "" {
 			fields = append(fields, "source="+mount.Source)
 		}

@@ -34,7 +34,7 @@ type runPaths struct {
 	commandArgs       []string
 	hookBinary        string
 	heartbeatInterval time.Duration
-	onStateChange     func(string)
+	onStateChange     func(harness.ActivityState)
 }
 
 type mcpConfig struct {
@@ -248,17 +248,17 @@ func writeMCPConfig(path string, servers map[string]string) error {
 }
 
 func writeHooksConfig(path, hookBinary, socketPath string) error {
-	handler := func(event string) hookHandler {
-		cmd := shellQuote(hookBinary) + " 'agy-hook' " + shellQuote(event) + " " + shellQuote(socketPath)
+	handler := func(event hookEvent) hookHandler {
+		cmd := shellQuote(hookBinary) + " 'agy-hook' " + shellQuote(string(event)) + " " + shellQuote(socketPath)
 		return hookHandler{Type: "command", Command: cmd, Timeout: 10}
 	}
 	hooks := map[string]hookSpec{
 		"pact": {
-			SessionStart:  []hookHandler{handler("SessionStart")},
-			PreInvocation: []hookHandler{handler("PreInvocation")},
-			PreToolUse:    []toolHookGroup{{Matcher: "", Hooks: []hookHandler{handler("PreToolUse")}}},
-			PostToolUse:   []toolHookGroup{{Matcher: "", Hooks: []hookHandler{handler("PostToolUse")}}},
-			Stop:          []hookHandler{handler("Stop")},
+			SessionStart:  []hookHandler{handler(hookSessionStart)},
+			PreInvocation: []hookHandler{handler(hookPreInvocation)},
+			PreToolUse:    []toolHookGroup{{Matcher: "", Hooks: []hookHandler{handler(hookPreToolUse)}}},
+			PostToolUse:   []toolHookGroup{{Matcher: "", Hooks: []hookHandler{handler(hookPostToolUse)}}},
+			Stop:          []hookHandler{handler(hookStop)},
 		},
 	}
 	return writeJSONFile(path, "Antigravity hooks config", hooks)

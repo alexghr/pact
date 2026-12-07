@@ -171,11 +171,11 @@ func TestSupervisorHooksBindingActivityAndIdleShutdown(t *testing.T) {
 	bindings := newBindingRecorder(t)
 	activities := newActivityRecorder(t)
 
-	transitions := make(chan string, 32)
+	transitions := make(chan harness.ActivityState, 32)
 	child := startSupervisedChild(t, ctx, cancel, harness.Options{Prompt: "Investigate failure"}, bindings.server.URL, activities,
 		func(stateRoot string) { writeTestConversationDB(t, stateRoot, "conv-1", []byte("sqlite")) },
 		nil,
-		func(state string) { transitions <- state },
+		func(state harness.ActivityState) { transitions <- state },
 	)
 
 	first := activities.await(t, ctx, "initial unknown heartbeat", func(a harness.Activity) bool { return a.State == "unknown" })
@@ -719,7 +719,7 @@ type supervisedChild struct {
 	joined    bool
 }
 
-func startSupervisedChild(t *testing.T, ctx context.Context, cancel context.CancelFunc, opts harness.Options, bindingURL string, activities *activityRecorder, setupDB func(stateRoot string), script func(readyFile string) string, onStateChange func(string)) *supervisedChild {
+func startSupervisedChild(t *testing.T, ctx context.Context, cancel context.CancelFunc, opts harness.Options, bindingURL string, activities *activityRecorder, setupDB func(stateRoot string), script func(readyFile string) string, onStateChange func(harness.ActivityState)) *supervisedChild {
 	t.Helper()
 	stateRoot, instructions, skillsDir, onboarding := prepareSupervisorFixture(t)
 	if setupDB != nil {

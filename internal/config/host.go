@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/alexghr/pact/internal/harness"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -25,7 +26,7 @@ type HostConfig struct {
 	DatabasePath     string               `yaml:"databasePath,omitempty"`
 	WorkspaceRoot    string               `yaml:"workspaceRoot,omitempty"`
 	HarnessStateRoot string               `yaml:"harnessStateRoot,omitempty"`
-	DefaultHarness   string               `yaml:"defaultHarness,omitempty"`
+	DefaultHarness   harness.Name         `yaml:"defaultHarness,omitempty"`
 	Path             string               `yaml:"-"`
 }
 
@@ -35,13 +36,13 @@ const (
 )
 
 type Chief struct {
-	Harness                 string `yaml:"harness,omitempty"`
-	Model                   string `yaml:"model,omitempty"`
-	Effort                  string `yaml:"effort,omitempty"`
-	Prompt                  string `yaml:"prompt,omitempty"`
-	Workspace               string `yaml:"workspace,omitempty"`
-	MaxDispatchesPerTurn    *int   `yaml:"maxDispatchesPerTurn,omitempty"`
-	MaxHumanMessagesPerTurn *int   `yaml:"maxHumanMessagesPerTurn,omitempty"`
+	Harness                 harness.Name `yaml:"harness,omitempty"`
+	Model                   string       `yaml:"model,omitempty"`
+	Effort                  string       `yaml:"effort,omitempty"`
+	Prompt                  string       `yaml:"prompt,omitempty"`
+	Workspace               string       `yaml:"workspace,omitempty"`
+	MaxDispatchesPerTurn    *int         `yaml:"maxDispatchesPerTurn,omitempty"`
+	MaxHumanMessagesPerTurn *int         `yaml:"maxHumanMessagesPerTurn,omitempty"`
 }
 
 func (c *Chief) EffectiveMaxDispatchesPerTurn() int {
@@ -59,12 +60,12 @@ func (c *Chief) EffectiveMaxHumanMessagesPerTurn() int {
 }
 
 type Staff struct {
-	Description string `yaml:"description,omitempty"`
-	Harness     string `yaml:"harness,omitempty"`
-	Model       string `yaml:"model,omitempty"`
-	Effort      string `yaml:"effort,omitempty"`
-	Prompt      string `yaml:"prompt,omitempty"`
-	Workspace   string `yaml:"workspace,omitempty"`
+	Description string       `yaml:"description,omitempty"`
+	Harness     harness.Name `yaml:"harness,omitempty"`
+	Model       string       `yaml:"model,omitempty"`
+	Effort      string       `yaml:"effort,omitempty"`
+	Prompt      string       `yaml:"prompt,omitempty"`
+	Workspace   string       `yaml:"workspace,omitempty"`
 }
 
 type MCPServer struct {
@@ -185,15 +186,11 @@ func Load(path string) (HostConfig, error) {
 		cfg.MCP[name] = server
 	}
 
-	switch cfg.DefaultHarness {
-	case "", "pi", "agy":
-	default:
+	if cfg.DefaultHarness != "" && !cfg.DefaultHarness.Valid() {
 		return HostConfig{}, fmt.Errorf("invalid defaultHarness %q (expected agy or pi)", cfg.DefaultHarness)
 	}
 	if cfg.Chief != nil {
-		switch cfg.Chief.Harness {
-		case "", "pi", "agy":
-		default:
+		if cfg.Chief.Harness != "" && !cfg.Chief.Harness.Valid() {
 			return HostConfig{}, fmt.Errorf("invalid chief.harness %q (expected agy or pi)", cfg.Chief.Harness)
 		}
 		if cfg.Chief.MaxDispatchesPerTurn != nil && *cfg.Chief.MaxDispatchesPerTurn < 1 {
@@ -216,9 +213,7 @@ func Load(path string) (HostConfig, error) {
 		}
 		seenStaffNames[lower] = name
 		member := cfg.Staff[name]
-		switch member.Harness {
-		case "", "pi", "agy":
-		default:
+		if member.Harness != "" && !member.Harness.Valid() {
 			return HostConfig{}, fmt.Errorf("invalid staff.%s.harness %q (expected agy or pi)", name, member.Harness)
 		}
 	}
@@ -325,52 +320,50 @@ func decodeHostConfig(data []byte) (HostConfig, error) {
 // ResolveTargetSettings resolves harness, model, and effort for an inbox target
 // ("chief", "worker", or a configured staff name), applying config defaults
 // while preserving explicit overrides.
-func (cfg HostConfig) ResolveTargetSettings(target, harness, model, effort string) (string, string, string, error) {
+func (cfg HostConfig) ResolveTargetSettings(target string, overrideHarness harness.Name, model, effort string) (harness.Name, string, string, error) {
 	defaultHarness := cfg.DefaultHarness
 	if defaultHarness == "" {
-		defaultHarness = "pi"
+		defaultHarness = harness.Pi
 	}
 
-	harness = strings.TrimSpace(harness)
+	resolved := harness.Name(strings.TrimSpace(string(overrideHarness)))
 	model = strings.TrimSpace(model)
 	effort = strings.TrimSpace(effort)
 
 	switch target {
 	case "chief":
 		if cfg.Chief != nil {
-			harness, model, effort = applyProfileDefaults(harness, model, effort, cfg.Chief.Harness, cfg.Chief.Model, cfg.Chief.Effort, defaultHarness)
-		} else if harness == "" {
-			harness = defaultHarness
+			resolved, model, effort = applyProfileDefaults(resolved, model, effort, cfg.Chief.Harness, cfg.Chief.Model, cfg.Chief.Effort, defaultHarness)
+		} else if resolved == "" {
+			resolved = defaultHarness
 		}
 	case "worker":
-		if harness == "" {
-			harness = defaultHarness
+		if resolved == "" {
+			resolved = defaultHarness
 		}
 	default:
 		member, ok := cfg.Staff[target]
 		if !ok {
 			return "", "", "", fmt.Errorf("unknown inbox target %q (expected chief, worker, or configured staff)", target)
 		}
-		harness, model, effort = applyProfileDefaults(harness, model, effort, member.Harness, member.Model, member.Effort, defaultHarness)
+		resolved, model, effort = applyProfileDefaults(resolved, model, effort, member.Harness, member.Model, member.Effort, defaultHarness)
 	}
 
-	switch harness {
-	case "pi", "agy":
-	default:
-		return "", "", "", fmt.Errorf("invalid harness %q (expected agy or pi)", harness)
+	if !resolved.Valid() {
+		return "", "", "", fmt.Errorf("invalid harness %q (expected agy or pi)", resolved)
 	}
-	return harness, model, effort, nil
+	return resolved, model, effort, nil
 }
 
-func applyProfileDefaults(harness, model, effort, profileHarness, profileModel, profileEffort, defaultHarness string) (string, string, string) {
+func applyProfileDefaults(overrideHarness harness.Name, model, effort string, profileHarness harness.Name, profileModel, profileEffort string, defaultHarness harness.Name) (harness.Name, string, string) {
 	effectiveProfileHarness := profileHarness
 	if effectiveProfileHarness == "" {
 		effectiveProfileHarness = defaultHarness
 	}
-	if harness == "" {
-		harness = effectiveProfileHarness
+	if overrideHarness == "" {
+		overrideHarness = effectiveProfileHarness
 	}
-	if harness == effectiveProfileHarness {
+	if overrideHarness == effectiveProfileHarness {
 		if model == "" {
 			model = profileModel
 		}
@@ -378,7 +371,7 @@ func applyProfileDefaults(harness, model, effort, profileHarness, profileModel, 
 			effort = profileEffort
 		}
 	}
-	return harness, model, effort
+	return overrideHarness, model, effort
 }
 
 // ValidateStaffName reports whether name is a valid, non-reserved staff

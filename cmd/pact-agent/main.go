@@ -34,33 +34,35 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("expected command")
 	}
 
-	switch args[0] {
-	case "agy-hook":
+	if args[0] == "agy-hook" {
 		return agy.RunHook(ctx, args[1:], os.Stdin, os.Stdout)
-	case "pi", "agy":
-		if len(args) != 2 {
-			return fmt.Errorf("expected backend and JSON launch options")
-		}
-		cfg, err := config.LoadAgent()
+	}
+
+	backend, err := harness.ParseName(args[0])
+	if err != nil {
+		return err
+	}
+	if len(args) != 2 {
+		return fmt.Errorf("expected backend and JSON launch options")
+	}
+	cfg, err := config.LoadAgent()
+	if err != nil {
+		return fmt.Errorf("load agent config: %w", err)
+	}
+	var options harness.Options
+	if err := json.Unmarshal([]byte(args[1]), &options); err != nil {
+		return fmt.Errorf("decode launch options: %w", err)
+	}
+	switch backend {
+	case harness.Pi:
+		instructions, err := os.ReadFile("/opt/pact/agent-instructions.md")
 		if err != nil {
-			return fmt.Errorf("load agent config: %w", err)
+			return fmt.Errorf("read agent instructions: %w", err)
 		}
-		var options harness.Options
-		if err := json.Unmarshal([]byte(args[1]), &options); err != nil {
-			return fmt.Errorf("decode launch options: %w", err)
-		}
-		switch args[0] {
-		case "pi":
-			instructions, err := os.ReadFile("/opt/pact/agent-instructions.md")
-			if err != nil {
-				return fmt.Errorf("read agent instructions: %w", err)
-			}
-			return pi.Run(ctx, options, string(instructions), cfg.BindingURL, cfg.AuthURL)
-		case "agy":
-			return agy.Run(ctx, options, cfg.BindingURL)
-		}
+		return pi.Run(ctx, options, string(instructions), cfg.BindingURL, cfg.AuthURL)
+	case harness.Agy:
+		return agy.Run(ctx, options, cfg.BindingURL)
 	default:
 		return fmt.Errorf("unsupported harness %q", args[0])
 	}
-	return nil
 }

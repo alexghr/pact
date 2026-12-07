@@ -22,7 +22,7 @@ func (s *liveSession) report(activity harness.Activity) (harness.Control, error)
 	default:
 	}
 	if s.stopping {
-		if activity.State == "stopping" {
+		if activity.State == harness.ActivityStopping {
 			return harness.Control{}, nil
 		}
 		return harness.Control{}, errors.New("execution is stopping")
@@ -34,7 +34,7 @@ func (s *liveSession) report(activity harness.Activity) (harness.Control, error)
 	if s.checkTimer != nil {
 		s.checkTimer.Stop()
 	}
-	if activity.State == "stopping" {
+	if activity.State == harness.ActivityStopping {
 		if !s.checking || s.client != nil || s.pendingCalls != 0 {
 			return harness.Control{}, errors.New("idle shutdown was not requested")
 		}
@@ -50,12 +50,12 @@ func (s *liveSession) report(activity harness.Activity) (harness.Control, error)
 	s.checking = false
 	s.stopFailure = nil
 	now := time.Now()
-	if activity.Revision != s.revision || now.Sub(s.lastReport) > activityLease || activity.State != "idle" || s.client != nil || s.pendingCalls != 0 {
+	if activity.Revision != s.revision || now.Sub(s.lastReport) > activityLease || activity.State != harness.ActivityIdle || s.client != nil || s.pendingCalls != 0 {
 		s.idleSince = time.Time{}
 	}
 	s.lastReport = now
 	s.revision = activity.Revision
-	if activity.State != "idle" || s.client != nil || s.pendingCalls != 0 {
+	if activity.State != harness.ActivityIdle || s.client != nil || s.pendingCalls != 0 {
 		return harness.Control{}, nil
 	}
 	if s.idleSince.IsZero() {

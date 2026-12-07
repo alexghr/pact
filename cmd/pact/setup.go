@@ -10,12 +10,13 @@ import (
 	"strings"
 
 	"github.com/alexghr/pact/internal/daemon"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/session"
 )
 
 type setupOptions struct {
 	configPath string
-	harness    string
+	harness    harness.Name
 }
 
 var setupUsage = "setup [--config PATH] agy"
@@ -46,9 +47,10 @@ func parseSetupOptions(args []string, out io.Writer) (setupOptions, error) {
 		return opts, errors.New("harness name is required (expected agy)")
 	}
 
+	var rawHarness string
 	parseArgs := args
 	if !strings.HasPrefix(args[0], "-") {
-		opts.harness = args[0]
+		rawHarness = args[0]
 		parseArgs = args[1:]
 	}
 
@@ -56,16 +58,17 @@ func parseSetupOptions(args []string, out io.Writer) (setupOptions, error) {
 		return opts, err
 	}
 
-	if opts.harness == "" {
+	if rawHarness == "" {
 		if flags.NArg() != 1 {
 			flags.Usage()
 			return opts, errors.New("harness name is required (expected agy)")
 		}
-		opts.harness = flags.Arg(0)
+		rawHarness = flags.Arg(0)
 	} else if flags.NArg() != 0 {
 		return opts, fmt.Errorf("unexpected argument: %s", flags.Arg(0))
 	}
 
+	opts.harness = harness.Name(rawHarness)
 	if err := session.ValidateSetupBackend(opts.harness); err != nil {
 		return opts, err
 	}

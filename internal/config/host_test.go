@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alexghr/pact/internal/harness"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -29,7 +30,9 @@ func TestWorkspaceRootLayout(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		name, workspaceRoot, databasePath, harnessStateRoot, defaultHarness, configFile, wantError string
+		name, workspaceRoot, databasePath, harnessStateRoot string
+		defaultHarness                                      harness.Name
+		configFile, wantError                               string
 	}{
 		{"first launch", "../new/workspaces", "../state/store.sqlite", "../state/harness", "", "config.yaml", ""},
 		{"relative paths", "managed", "state/store.sqlite", "state/harness", "agy", "config.yaml", ""},
@@ -280,10 +283,10 @@ func TestResolveTargetSettings(t *testing.T) {
 		name        string
 		cfg         HostConfig
 		target      string
-		inHarness   string
+		inHarness   harness.Name
 		inModel     string
 		inEffort    string
-		wantHarness string
+		wantHarness harness.Name
 		wantModel   string
 		wantEffort  string
 		wantError   string

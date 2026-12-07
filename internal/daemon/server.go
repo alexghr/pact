@@ -18,13 +18,14 @@ import (
 
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/docker"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
 )
 
 type request struct {
 	Options    *session.Options    `json:"options,omitempty"`
-	Setup      string              `json:"setup,omitempty"`
+	Setup      harness.Name        `json:"setup,omitempty"`
 	SessionID  int64               `json:"sessionId,omitempty"`
 	ResumeID   *int64              `json:"resumeId,omitempty"`
 	ConfigPath string              `json:"configPath,omitempty"`

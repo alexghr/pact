@@ -25,9 +25,9 @@ func PrepareContainer(config *docker.ContainerConfig, stateVolume string) (func(
 		return nil, err
 	}
 	config.Mounts = append(config.Mounts,
-		docker.Mount{Type: "volume", Source: stateVolume, Target: stateDir},
-		docker.Mount{Type: "bind", Source: filepath.Join(snapshots, "auth.json"), Target: authSeed, ReadOnly: true},
-		docker.Mount{Type: "bind", Source: filepath.Join(snapshots, "models.json"), Target: stateDir + "/models.json", ReadOnly: true},
+		docker.Mount{Type: docker.MountVolume, Source: stateVolume, Target: stateDir},
+		docker.Mount{Type: docker.MountBind, Source: filepath.Join(snapshots, "auth.json"), Target: authSeed, ReadOnly: true},
+		docker.Mount{Type: docker.MountBind, Source: filepath.Join(snapshots, "models.json"), Target: stateDir + "/models.json", ReadOnly: true},
 	)
 	config.Env = append(config.Env, "PI_CODING_AGENT_DIR="+stateDir,
 		"PACT_AGENT_STATE_DIR="+stateDir, "PACT_AGENT_AUTH_FILE="+stateDir+"/auth.json",

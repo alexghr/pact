@@ -18,14 +18,41 @@ import (
 	"github.com/alexghr/pact/internal/unixhttp"
 )
 
+type hookEvent string
+
+const (
+	hookSessionStart  hookEvent = "SessionStart"
+	hookPreInvocation hookEvent = "PreInvocation"
+	hookPreToolUse    hookEvent = "PreToolUse"
+	hookPostToolUse   hookEvent = "PostToolUse"
+	hookStop          hookEvent = "Stop"
+)
+
+func (e hookEvent) valid() bool {
+	switch e {
+	case hookSessionStart, hookPreInvocation, hookPreToolUse, hookPostToolUse, hookStop:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseHookEvent(raw string) (hookEvent, error) {
+	event := hookEvent(raw)
+	if !event.valid() {
+		return "", fmt.Errorf("unsupported hook event %q", raw)
+	}
+	return event, nil
+}
+
 // hookPayload is the normalized event sent from `pact-agent agy-hook` to the
 // supervisor's local Unix socket, e.g.:
 //
 //	{"event":"Stop","conversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587","fullyIdle":true}
 type hookPayload struct {
-	Event          string `json:"event"`
-	ConversationID string `json:"conversationId,omitempty"`
-	FullyIdle      bool   `json:"fullyIdle,omitempty"`
+	Event          hookEvent `json:"event"`
+	ConversationID string    `json:"conversationId,omitempty"`
+	FullyIdle      bool      `json:"fullyIdle,omitempty"`
 }
 
 // RunHook forwards one Antigravity lifecycle hook event over the supervisor's
@@ -34,23 +61,25 @@ func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	if len(args) != 2 {
 		return errors.New("expected hook event and supervisor socket path")
 	}
-	event, socketPath := args[0], args[1]
+	event, err := parseHookEvent(args[0])
+	if err != nil {
+		return err
+	}
+	socketPath := args[1]
 
 	payload := hookPayload{Event: event}
 	switch event {
-	case "PreToolUse", "PostToolUse":
+	case hookPreToolUse, hookPostToolUse:
 		// Tool hooks receive full tool inputs/outputs that may exceed 1 MiB,
 		// and the supervisor only needs the event name.
 		if _, err := io.Copy(io.Discard, in); err != nil {
 			return fmt.Errorf("drain hook payload: %w", err)
 		}
-	case "SessionStart", "PreInvocation", "Stop":
+	case hookSessionStart, hookPreInvocation, hookStop:
 		if err := decodeHookPayload(in, &payload); err != nil {
 			return err
 		}
 		payload.Event = event
-	default:
-		return fmt.Errorf("unsupported hook event %q", event)
 	}
 
 	body, err := json.Marshal(payload)
@@ -87,7 +116,7 @@ func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	}
 
 	reply := "{}\n"
-	if event == "PreToolUse" {
+	if event == hookPreToolUse {
 		reply = "{\"decision\":\"allow\"}\n"
 	}
 	_, err = io.WriteString(out, reply)
@@ -134,12 +163,12 @@ type supervisor struct {
 	reportMu sync.Mutex
 
 	mu            sync.Mutex
-	state         string
+	state         harness.ActivityState
 	revision      uint64
 	sequence      uint64
 	stopping      bool
 	closed        bool
-	onStateChange func(string)
+	onStateChange func(harness.ActivityState)
 
 	cancelLoop context.CancelFunc
 	wg         sync.WaitGroup
@@ -191,7 +220,7 @@ func newSupervisor(options harness.Options, bindingURL, stateDir string, interva
 		cancelServer:    cancelServer,
 		boundRef:        options.BackendRef,
 		promptConfirmed: initialPrompt == "",
-		state:           "unknown",
+		state:           harness.ActivityUnknown,
 		revision:        1,
 	}
 	mux := http.NewServeMux()
@@ -251,7 +280,7 @@ func (s *supervisor) close() {
 		s.mu.Unlock()
 		if sendUnknown {
 			finalCtx, finalCancel := context.WithTimeout(context.Background(), 4*time.Second)
-			_, _ = s.postActivity(finalCtx, harness.Activity{Sequence: seq, Revision: rev, State: "unknown"})
+			_, _ = s.postActivity(finalCtx, harness.Activity{Sequence: seq, Revision: rev, State: harness.ActivityUnknown})
 			finalCancel()
 		}
 		s.reportMu.Unlock()
@@ -285,30 +314,30 @@ func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch ev.Event {
-	case "SessionStart":
+	case hookSessionStart:
 		if err := s.bindSessionStart(r.Context(), ev.ConversationID); err != nil {
 			fmt.Fprintf(os.Stderr, "Pact could not save the Antigravity session binding: %v\n", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if s.initialPrompt == "" && s.transitionFrom("unknown", "idle") {
+		if s.initialPrompt == "" && s.transitionFrom(harness.ActivityUnknown, harness.ActivityIdle) {
 			s.reportActivity(r.Context())
 		}
-	case "PreInvocation":
-		s.transition("working")
+	case hookPreInvocation:
+		s.transition(harness.ActivityWorking)
 		if err := s.confirmPreInvocation(r.Context(), ev.ConversationID); err != nil {
 			fmt.Fprintf(os.Stderr, "Pact could not confirm Antigravity prompt delivery: %v\n", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		s.reportActivity(r.Context())
-	case "PreToolUse", "PostToolUse":
-		s.transition("working")
+	case hookPreToolUse, hookPostToolUse:
+		s.transition(harness.ActivityWorking)
 		s.reportActivity(r.Context())
-	case "Stop":
-		next := "working"
+	case hookStop:
+		next := harness.ActivityWorking
 		if ev.FullyIdle {
-			next = "idle"
+			next = harness.ActivityIdle
 		}
 		s.transition(next)
 		s.reportActivity(r.Context())
@@ -319,7 +348,7 @@ func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *supervisor) transition(next string) {
+func (s *supervisor) transition(next harness.ActivityState) {
 	s.mu.Lock()
 	s.revision++
 	s.state = next
@@ -330,7 +359,7 @@ func (s *supervisor) transition(next string) {
 	}
 }
 
-func (s *supervisor) transitionFrom(want, next string) bool {
+func (s *supervisor) transitionFrom(want, next harness.ActivityState) bool {
 	s.mu.Lock()
 	if s.state != want {
 		s.mu.Unlock()
@@ -455,7 +484,7 @@ func (s *supervisor) reportActivityLocked(ctx context.Context) {
 		return
 	}
 	// Decline stale offers if new work arrived while the HTTP reply was in flight.
-	if activity.State != "idle" || s.state != "idle" || s.revision != activity.Revision {
+	if activity.State != harness.ActivityIdle || s.state != harness.ActivityIdle || s.revision != activity.Revision {
 		s.sequence++
 		followUp := harness.Activity{
 			Sequence: s.sequence,
@@ -471,7 +500,7 @@ func (s *supervisor) reportActivityLocked(ctx context.Context) {
 	ack := harness.Activity{
 		Sequence: s.sequence,
 		Revision: s.revision,
-		State:    "stopping",
+		State:    harness.ActivityStopping,
 	}
 	s.mu.Unlock()
 

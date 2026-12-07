@@ -11,23 +11,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/state"
 )
 
 // ValidateBackend rejects unsupported harnesses before allocating session resources.
-func ValidateBackend(backend string) error {
-	switch backend {
-	case "pi", "agy":
-		return nil
-	default:
+func ValidateBackend(backend harness.Name) error {
+	if !backend.Valid() {
 		return fmt.Errorf("unsupported harness %q (expected agy or pi)", backend)
 	}
+	return nil
 }
 
 // createRecord records resource identities before allocating a managed workspace.
 func createRecord(ctx context.Context, store *state.Store, workspaceRoot string, options Options) (state.Session, error) {
 	if options.Backend == "" {
-		options.Backend = "pi"
+		options.Backend = harness.Pi
 	}
 	if err := ValidateBackend(options.Backend); err != nil {
 		return state.Session{}, err
