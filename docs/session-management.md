@@ -218,8 +218,9 @@ and additive `children` when child items exist.
 
 The daemon stops manual and resumed executions after 30 continuous minutes both
 detached and semantically idle (3 seconds for automated inbox executions:
-`chief`, `worker`, and named `staff`). Attachment, new work, pending host calls
-(including approvals), and unknown activity reset eligibility. A completed
+`chief`, `worker`, and named `staff`). Attachment, new work, pending blocking
+host calls (including approvals; excluding notification streams and JSON-RPC
+`notifications/*` POSTs), and unknown activity reset eligibility. A completed
 answer waiting for ordinary input is idle, whether or not the operator has read
 it. Terminal output and catalogue update times are not activity signals.
 

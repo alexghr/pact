@@ -138,7 +138,7 @@ func awaitInboxStatus(t *testing.T, ctx context.Context, store *state.Store, id 
 func startChiefBridge(t *testing.T, ctx context.Context, handler *chief.Handler) (hostbridge.Bridge, *http.Client, string) {
 	t.Helper()
 	current := newLiveSession()
-	terminal := session.Terminal{Pending: current.pending}
+	terminal := session.Terminal{BeginCall: current.beginCall}
 	bridge, err := hostbridge.Start([]hostbridge.Server{
 		{Path: "/harness/" + chief.MCPServerName, Handler: terminal.Service(ctx, handler)},
 	})

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,11 +50,14 @@ func parseHookEvent(raw string) (hookEvent, error) {
 // hookPayload is the normalized event sent from `pact-agent agy-hook` to the
 // supervisor's local Unix socket, e.g.:
 //
-//	{"event":"Stop","conversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587","fullyIdle":true}
+//	{"event":"Stop","conversationId":"ec33ebf9-0cba-4100-8142-c61503f6c587","fullyIdle":true,"terminationReason":"NO_TOOL_CALL"}
 type hookPayload struct {
-	Event          hookEvent `json:"event"`
-	ConversationID string    `json:"conversationId,omitempty"`
-	FullyIdle      bool      `json:"fullyIdle,omitempty"`
+	Event              hookEvent `json:"event"`
+	ConversationID     string    `json:"conversationId,omitempty"`
+	RootConversationID string    `json:"rootConversationId,omitempty"`
+	FullyIdle          bool      `json:"fullyIdle,omitempty"`
+	TerminationReason  string    `json:"terminationReason,omitempty"`
+	Error              string    `json:"error,omitempty"`
 }
 
 // RunHook forwards one Antigravity lifecycle hook event over the supervisor's
@@ -68,19 +73,10 @@ func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	socketPath := args[1]
 
 	payload := hookPayload{Event: event}
-	switch event {
-	case hookPreToolUse, hookPostToolUse:
-		// Tool hooks receive full tool inputs/outputs that may exceed 1 MiB,
-		// and the supervisor only needs the event name.
-		if _, err := io.Copy(io.Discard, in); err != nil {
-			return fmt.Errorf("drain hook payload: %w", err)
-		}
-	case hookSessionStart, hookPreInvocation, hookStop:
-		if err := decodeHookPayload(in, &payload); err != nil {
-			return err
-		}
-		payload.Event = event
+	if err := decodeHookPayload(in, &payload); err != nil {
+		return err
 	}
+	payload.Event = event
 
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -123,17 +119,89 @@ func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	return err
 }
 
+// decodeHookPayload streams top-level hook metadata from stdin while skipping
+// large fields such as tool inputs/outputs without buffering them.
 func decodeHookPayload(in io.Reader, payload *hookPayload) error {
-	dec := json.NewDecoder(in)
-	if err := dec.Decode(payload); err != nil {
+	dec := jsontext.NewDecoder(in)
+	tok, err := dec.ReadToken()
+	if err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		return fmt.Errorf("decode hook payload: %w", err)
 	}
+	if tok.Kind() != '{' {
+		return fmt.Errorf("decode hook payload: expected JSON object, got %v", tok.Kind())
+	}
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("decode hook payload: %w", err)
+		}
+		switch keyTok.String() {
+		case "conversationId":
+			if err := readOptionalString(dec, &payload.ConversationID); err != nil {
+				return err
+			}
+		case "rootConversationId":
+			if err := readOptionalString(dec, &payload.RootConversationID); err != nil {
+				return err
+			}
+		case "fullyIdle":
+			if err := readOptionalBool(dec, &payload.FullyIdle); err != nil {
+				return err
+			}
+		case "terminationReason":
+			if err := readOptionalString(dec, &payload.TerminationReason); err != nil {
+				return err
+			}
+		case "error":
+			if err := readOptionalString(dec, &payload.Error); err != nil {
+				return err
+			}
+		default:
+			if err := dec.SkipValue(); err != nil {
+				return fmt.Errorf("decode hook payload: %w", err)
+			}
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return fmt.Errorf("decode hook payload: %w", err)
+	}
 	if _, err := io.Copy(io.Discard, in); err != nil {
 		return fmt.Errorf("drain hook payload: %w", err)
 	}
+	return nil
+}
+
+func readOptionalString(dec *jsontext.Decoder, dst *string) error {
+	if dec.PeekKind() != '"' {
+		if err := dec.SkipValue(); err != nil {
+			return fmt.Errorf("decode hook payload: %w", err)
+		}
+		return nil
+	}
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return fmt.Errorf("decode hook payload: %w", err)
+	}
+	*dst = tok.String()
+	return nil
+}
+
+func readOptionalBool(dec *jsontext.Decoder, dst *bool) error {
+	kind := dec.PeekKind()
+	if kind != 't' && kind != 'f' {
+		if err := dec.SkipValue(); err != nil {
+			return fmt.Errorf("decode hook payload: %w", err)
+		}
+		return nil
+	}
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return fmt.Errorf("decode hook payload: %w", err)
+	}
+	*dst = tok.Bool()
 	return nil
 }
 
@@ -160,10 +228,12 @@ type supervisor struct {
 	boundRef        string
 	promptConfirmed bool
 
-	reportMu sync.Mutex
+	reportMu      sync.Mutex
+	lastReportErr string
 
 	mu            sync.Mutex
 	state         harness.ActivityState
+	detail        string
 	revision      uint64
 	sequence      uint64
 	stopping      bool
@@ -280,7 +350,7 @@ func (s *supervisor) close() {
 		s.mu.Unlock()
 		if sendUnknown {
 			finalCtx, finalCancel := context.WithTimeout(context.Background(), 4*time.Second)
-			_, _ = s.postActivity(finalCtx, harness.Activity{Sequence: seq, Revision: rev, State: harness.ActivityUnknown})
+			_, _ = s.postActivity(finalCtx, harness.Activity{Sequence: seq, Revision: rev, State: harness.ActivityUnknown, Detail: "closed"})
 			finalCancel()
 		}
 		s.reportMu.Unlock()
@@ -313,6 +383,15 @@ func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !ev.Event.valid() {
+		http.Error(w, "unsupported hook event", http.StatusBadRequest)
+		return
+	}
+	if s.ignoresHook(ev) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	switch ev.Event {
 	case hookSessionStart:
 		if err := s.bindSessionStart(r.Context(), ev.ConversationID); err != nil {
@@ -320,11 +399,11 @@ func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if s.initialPrompt == "" && s.transitionFrom(harness.ActivityUnknown, harness.ActivityIdle) {
+		if s.initialPrompt == "" && s.transitionFrom(harness.ActivityUnknown, harness.ActivityIdle, string(hookSessionStart)) {
 			s.reportActivity(r.Context())
 		}
 	case hookPreInvocation:
-		s.transition(harness.ActivityWorking)
+		s.transition(harness.ActivityWorking, string(hookPreInvocation))
 		if err := s.confirmPreInvocation(r.Context(), ev.ConversationID); err != nil {
 			fmt.Fprintf(os.Stderr, "Pact could not confirm Antigravity prompt delivery: %v\n", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -332,26 +411,52 @@ func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
 		}
 		s.reportActivity(r.Context())
 	case hookPreToolUse, hookPostToolUse:
-		s.transition(harness.ActivityWorking)
+		s.transition(harness.ActivityWorking, string(ev.Event))
 		s.reportActivity(r.Context())
 	case hookStop:
 		next := harness.ActivityWorking
 		if ev.FullyIdle {
 			next = harness.ActivityIdle
 		}
-		s.transition(next)
+		s.transition(next, formatStopDetail(ev))
 		s.reportActivity(r.Context())
-	default:
-		http.Error(w, "unsupported hook event", http.StatusBadRequest)
-		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *supervisor) transition(next harness.ActivityState) {
+// ignoresHook reports whether a hook event belongs to a child subagent or a
+// different conversation than the bound root conversation.
+func (s *supervisor) ignoresHook(ev hookPayload) bool {
+	if ev.RootConversationID != "" && ev.ConversationID != "" && ev.ConversationID != ev.RootConversationID {
+		return true
+	}
+	if ev.ConversationID == "" {
+		return false
+	}
+	s.bindMu.Lock()
+	bound := s.boundRef
+	s.bindMu.Unlock()
+	return bound != "" && ev.ConversationID != bound
+}
+
+func formatStopDetail(ev hookPayload) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Stop(fullyIdle=%t", ev.FullyIdle)
+	if ev.TerminationReason != "" {
+		fmt.Fprintf(&b, ", reason=%s", ev.TerminationReason)
+	}
+	if ev.Error != "" {
+		b.WriteString(", hasError=true")
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+func (s *supervisor) transition(next harness.ActivityState, detail string) {
 	s.mu.Lock()
 	s.revision++
 	s.state = next
+	s.detail = detail
 	cb := s.onStateChange
 	s.mu.Unlock()
 	if cb != nil {
@@ -359,7 +464,7 @@ func (s *supervisor) transition(next harness.ActivityState) {
 	}
 }
 
-func (s *supervisor) transitionFrom(want, next harness.ActivityState) bool {
+func (s *supervisor) transitionFrom(want, next harness.ActivityState, detail string) bool {
 	s.mu.Lock()
 	if s.state != want {
 		s.mu.Unlock()
@@ -367,6 +472,7 @@ func (s *supervisor) transitionFrom(want, next harness.ActivityState) bool {
 	}
 	s.revision++
 	s.state = next
+	s.detail = detail
 	cb := s.onStateChange
 	s.mu.Unlock()
 	if cb != nil {
@@ -464,16 +570,19 @@ func (s *supervisor) reportActivityLocked(ctx context.Context) {
 		Sequence: s.sequence,
 		Revision: s.revision,
 		State:    s.state,
+		Detail:   s.detail,
 	}
 	s.mu.Unlock()
 
 	control, err := s.postActivity(ctx, activity)
 	if err != nil {
-		if ctx.Err() == nil {
-			fmt.Fprintln(os.Stderr, "Pact could not report Antigravity activity; idle shutdown is unconfirmed.")
+		if ctx.Err() == nil && err.Error() != s.lastReportErr {
+			s.lastReportErr = err.Error()
+			fmt.Fprintf(os.Stderr, "Pact could not report Antigravity activity; idle shutdown is unconfirmed: %v\n", err)
 		}
 		return
 	}
+	s.lastReportErr = ""
 	if !control.Shutdown {
 		return
 	}
@@ -490,6 +599,7 @@ func (s *supervisor) reportActivityLocked(ctx context.Context) {
 			Sequence: s.sequence,
 			Revision: s.revision,
 			State:    s.state,
+			Detail:   s.detail,
 		}
 		s.mu.Unlock()
 		_, _ = s.postActivity(ctx, followUp)
@@ -501,6 +611,7 @@ func (s *supervisor) reportActivityLocked(ctx context.Context) {
 		Sequence: s.sequence,
 		Revision: s.revision,
 		State:    harness.ActivityStopping,
+		Detail:   s.detail,
 	}
 	s.mu.Unlock()
 
@@ -511,7 +622,7 @@ func (s *supervisor) reportActivityLocked(ctx context.Context) {
 		s.mu.Lock()
 		s.stopping = false
 		s.mu.Unlock()
-		fmt.Fprintln(os.Stderr, "Pact could not acknowledge Antigravity idle shutdown.")
+		fmt.Fprintf(os.Stderr, "Pact could not acknowledge Antigravity idle shutdown: %v\n", ackErr)
 		return
 	}
 	if s.stopChild != nil {

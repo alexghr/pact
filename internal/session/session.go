@@ -46,10 +46,10 @@ type Options struct {
 
 type Terminal struct {
 	docker.Streams
-	Size    docker.TerminalSize
-	Ready   func(string)
-	Report  func(harness.Activity) (harness.Control, error)
-	Pending func(int) bool
+	Size      docker.TerminalSize
+	Ready     func(string)
+	Report    func(harness.Activity) (harness.Control, error)
+	BeginCall func(string) (func(), bool)
 }
 
 // Session represents one execution of retained Pact state. Cleanup removes
@@ -120,7 +120,9 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	ctx, s.cancel = context.WithCancelCause(ctx)
 	defer func() {
 		s.interrupted = parent.Err() != nil
-		runErr = errors.Join(runErr, context.Cause(ctx))
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(runErr, cause) {
+			runErr = errors.Join(runErr, cause)
+		}
 	}()
 	settings, err := config.Load(s.configPath)
 	if err != nil {

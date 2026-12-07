@@ -35,13 +35,25 @@ func AttachTerminal(ctx context.Context, id string, streams Streams, size Termin
 	}
 	go func() { _, _ = io.Copy(input, streams.Stdin) }()
 	if _, err := io.Copy(streams.Stdout, output); err != nil {
+		if ctx.Err() != nil {
+			return true, context.Cause(ctx)
+		}
 		return true, err
 	}
-	code, err := WaitContainer(ctx, id)
-	if err == nil && code != 0 {
-		err = fmt.Errorf("container exited with status %d", code)
+	if ctx.Err() != nil {
+		return true, context.Cause(ctx)
 	}
-	return true, err
+	code, err := WaitContainer(ctx, id)
+	if err != nil {
+		if ctx.Err() != nil {
+			return true, context.Cause(ctx)
+		}
+		return true, err
+	}
+	if code != 0 {
+		return true, fmt.Errorf("container exited with status %d", code)
+	}
+	return true, nil
 }
 
 func ResizeTerminal(ctx context.Context, id string, size TerminalSize) error {

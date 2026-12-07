@@ -419,19 +419,21 @@ func TestIdleShutdownHostCallsAndEscalation(t *testing.T) {
 	report("idle")
 	serviceCtx, stopService := context.WithCancel(ctx)
 	defer stopService()
-	entered := make(chan struct{}, 1)
-	terminal := session.Terminal{Pending: current.pending}
+	entered := make(chan string, 3)
+	terminal := session.Terminal{BeginCall: current.beginCall}
 	service := httptest.NewServer(terminal.Service(serviceCtx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		entered <- struct{}{}
+		body, _ := io.ReadAll(r.Body)
+		entered <- string(body)
 		<-r.Context().Done()
 	})))
 	defer service.Close()
-	returned := make(chan struct{}, 2)
-	invoke := func(method string) {
+	returned := make(chan struct{}, 3)
+	invoke := func(method, path, body string) {
 		go func() {
 			defer func() { returned <- struct{}{} }()
-			request, err := http.NewRequestWithContext(ctx, method, service.URL, strings.NewReader("{}"))
+			request, err := http.NewRequestWithContext(ctx, method, service.URL+path, strings.NewReader(body))
 			if err == nil {
+				request.Header.Set("Content-Type", "application/json")
 				response, err := http.DefaultClient.Do(request)
 				if err == nil {
 					_ = response.Body.Close()
@@ -439,26 +441,70 @@ func TestIdleShutdownHostCallsAndEscalation(t *testing.T) {
 			}
 		}()
 	}
-	invoke(http.MethodGet)
+	invoke(http.MethodGet, "/mcp/forgejo", "{}")
 	select {
 	case <-entered:
 	case <-ctx.Done():
 		t.Fatal("notification stream did not arrive")
 	}
-	if !report("idle").Shutdown {
-		t.Fatal("a notification stream prevented idle shutdown")
-	}
-	report("working")
-	invoke(http.MethodPost)
+	// JSON-RPC notifications over POST must not block idle shutdown either, and
+	// their body must still reach the downstream handler intact.
+	const notifBody = `{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`
+	invoke(http.MethodPost, "/mcp/forgejo", notifBody)
 	select {
-	case <-entered:
+	case got := <-entered:
+		if got != notifBody {
+			t.Fatalf("forwarded notification body = %q, want %q", got, notifBody)
+		}
+	case <-ctx.Done():
+		t.Fatal("JSON-RPC notification did not arrive")
+	}
+	if !report("idle").Shutdown {
+		t.Fatal("a notification stream or JSON-RPC notification prevented idle shutdown")
+	}
+	var logs bytes.Buffer
+	current.mu.Lock()
+	current.id = 28
+	current.logWriter = &logs
+	current.mu.Unlock()
+	report("working")
+	// Partial Stop (fullyIdle=false) keeps working but still logs its detail once.
+	sequence++
+	if _, err := current.report(harness.Activity{Sequence: sequence, Revision: 2, State: harness.ActivityWorking, Detail: "Stop(fullyIdle=false, reason=NO_TOOL_CALL)"}); err != nil {
+		t.Fatal(err)
+	}
+	// Repeat heartbeat at the same revision must not re-log.
+	sequence++
+	if _, err := current.report(harness.Activity{Sequence: sequence, Revision: 2, State: harness.ActivityWorking, Detail: "Stop(fullyIdle=false, reason=NO_TOOL_CALL)"}); err != nil {
+		t.Fatal(err)
+	}
+	const callBody = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_issue"}}`
+	invoke(http.MethodPost, "/mcp/forgejo", callBody)
+	select {
+	case got := <-entered:
+		if got != callBody {
+			t.Fatalf("forwarded tool call body = %q, want %q", got, callBody)
+		}
 	case <-ctx.Done():
 		t.Fatal("host call did not arrive")
 	}
 	if report("idle").Shutdown {
 		t.Fatal("live host call was mistaken for idle")
 	}
+	// Repeated idle heartbeats while blocked must not spam the blocked log.
+	if report("idle").Shutdown {
+		t.Fatal("live host call was mistaken for idle on second heartbeat")
+	}
+	if summary := current.activitySummary(); !strings.Contains(summary, "state=idle") || !strings.Contains(summary, "/mcp/forgejo tools/call:create_issue") {
+		t.Fatalf("activitySummary missing active call diagnostics: %s", summary)
+	}
+	if got := logs.String(); strings.Count(got, "Stop(fullyIdle=false, reason=NO_TOOL_CALL)") != 1 ||
+		strings.Count(got, "idle shutdown blocked") != 1 ||
+		!strings.Contains(got, "/mcp/forgejo tools/call:create_issue") {
+		t.Fatalf("unexpected activity diagnostics log: %q", got)
+	}
 	stopService()
+	<-returned
 	<-returned
 	<-returned
 	if report("idle").Shutdown || !report("idle").Shutdown {

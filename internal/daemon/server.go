@@ -465,18 +465,23 @@ type liveSession struct {
 	container string
 	size      docker.TerminalSize
 
-	sequence        uint64
-	revision        uint64
-	checkTimer      *time.Timer
-	stopFailure     error
-	pendingCalls    int
-	idleSince       time.Time
-	lastReport      time.Time
-	idleTimeout     time.Duration
-	shutdownTimeout time.Duration
-	checking        bool
-	stopping        bool
-	shutdown        chan struct{}
+	sequence          uint64
+	revision          uint64
+	lastState         harness.ActivityState
+	lastDetail        string
+	checkTimer        *time.Timer
+	stopFailure       error
+	nextCallID        uint64
+	activeCalls       map[uint64]activeCall
+	idleBlockedLogged bool
+	idleSince         time.Time
+	lastReport        time.Time
+	idleTimeout       time.Duration
+	shutdownTimeout   time.Duration
+	checking          bool
+	stopping          bool
+	shutdown          chan struct{}
+	logWriter         io.Writer
 }
 
 const (
@@ -493,6 +498,7 @@ var (
 func newLiveSession() *liveSession {
 	return &liveSession{
 		input: make(chan []byte, 64), done: make(chan struct{}), shutdown: make(chan struct{}),
+		activeCalls: make(map[uint64]activeCall),
 		idleTimeout: manualIdleTimeout, shutdownTimeout: 20 * time.Second,
 	}
 }
@@ -520,7 +526,10 @@ func (s *liveSession) run(ctx context.Context, run *session.Session, size docker
 	s.mu.Unlock()
 	err = errors.Join(err, run.Cleanup(err, stopReason))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Pact session %d ended with error: %v\n", run.Record.ID, err)
+		s.mu.Lock()
+		logOut := s.logWriter
+		s.mu.Unlock()
+		writeSessionLogs(logOut, []string{fmt.Sprintf("Pact session %d ended with error: %v (%s)", run.Record.ID, err, s.activitySummary())})
 	}
 	s.mu.Lock()
 	s.err = err
@@ -568,7 +577,7 @@ func (s *liveSession) runTerminal(ctx context.Context, size docker.TerminalSize,
 		},
 	}
 	if trackActivity {
-		terminal.Report, terminal.Pending = s.report, s.pending
+		terminal.Report, terminal.BeginCall = s.report, s.beginCall
 	}
 	err := start(ctx, terminal)
 	_ = input.Close()

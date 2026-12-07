@@ -192,6 +192,21 @@ func TestSupervisorHooksBindingActivityAndIdleShutdown(t *testing.T) {
 		return got
 	}
 
+	// A child subagent hook arriving before root binds must not claim the
+	// binding or mutate root state.
+	if got := invokeHook("PreInvocation", `{"conversationId":"sub-early","rootConversationId":"conv-1"}`); got != "{}" {
+		t.Fatalf("early child PreInvocation reply = %q, want {}", got)
+	}
+	if got := invokeHook("Stop", `{"conversationId":"sub-early","rootConversationId":"conv-1","fullyIdle":true}`); got != "{}" {
+		t.Fatalf("early child Stop reply = %q, want {}", got)
+	}
+	if got := bindings.snapshot(); len(got) != 0 {
+		t.Fatalf("early child hooks unexpectedly bound session: %+v", got)
+	}
+	if gotRev := activities.latestRevision(); gotRev != 1 {
+		t.Fatalf("early child hooks mutated initial revision = %d, want 1", gotRev)
+	}
+
 	// Write-once SessionStart binding when a nonempty .db exists.
 	if got := invokeHook("SessionStart", `{"conversationId":"conv-1"}`); got != "{}" {
 		t.Fatalf("SessionStart reply = %q, want {}", got)
@@ -228,16 +243,44 @@ func TestSupervisorHooksBindingActivityAndIdleShutdown(t *testing.T) {
 		t.Fatalf("large PostToolUse reply = %q, want {}", got)
 	}
 
-	// Stop with fullyIdle: false bumps revision and stays working.
+	// Stop with fullyIdle: false bumps revision, preserves detail, and stays working.
 	revBeforeStop := activities.latestRevision()
-	if got := invokeHook("Stop", `{"conversationId":"conv-1","fullyIdle":false}`); got != "{}" {
+	if got := invokeHook("Stop", `{"conversationId":"conv-1","fullyIdle":false,"terminationReason":"NO_TOOL_CALL"}`); got != "{}" {
 		t.Fatalf("Stop(fullyIdle=false) reply = %q, want {}", got)
 	}
 	afterPartialStop := activities.await(t, ctx, "post-Stop(fullyIdle=false)", func(a harness.Activity) bool {
 		return a.Revision > revBeforeStop
 	})
-	if afterPartialStop.State != "working" {
-		t.Fatalf("Stop(fullyIdle=false) state = %q, want working", afterPartialStop.State)
+	if afterPartialStop.State != "working" || afterPartialStop.Detail != "Stop(fullyIdle=false, reason=NO_TOOL_CALL)" {
+		t.Fatalf("Stop(fullyIdle=false) = %+v, want working with Stop detail", afterPartialStop)
+	}
+
+	// Child subagent hooks must not bind, mutate root state/revision, or trigger
+	// idle shutdown, while PreToolUse still returns allow.
+	revBeforeChild := activities.latestRevision()
+	if got := invokeHook("SessionStart", `{"conversationId":"sub-1","rootConversationId":"conv-1"}`); got != "{}" {
+		t.Fatalf("child SessionStart reply = %q, want {}", got)
+	}
+	if got := invokeHook("PreInvocation", `{"conversationId":"sub-1","rootConversationId":"conv-1"}`); got != "{}" {
+		t.Fatalf("child PreInvocation reply = %q, want {}", got)
+	}
+	if got := invokeHook("PreToolUse", `{"toolCall":{"args":{"Content":"`+largeBlob+`"}},"conversationId":"sub-1","rootConversationId":"conv-1"}`); got != `{"decision":"allow"}` {
+		t.Fatalf("child PreToolUse reply = %q, want allow", got)
+	}
+	if got := invokeHook("PostToolUse", `{"conversationId":"sub-1","rootConversationId":"conv-1"}`); got != "{}" {
+		t.Fatalf("child PostToolUse reply = %q, want {}", got)
+	}
+	if got := invokeHook("Stop", `{"conversationId":"sub-1","rootConversationId":"conv-1","fullyIdle":true,"terminationReason":"NO_TOOL_CALL"}`); got != "{}" {
+		t.Fatalf("child Stop reply = %q, want {}", got)
+	}
+	if got := invokeHook("Stop", `{"conversationId":"sub-2","fullyIdle":true}`); got != "{}" {
+		t.Fatalf("unbound conversation Stop reply = %q, want {}", got)
+	}
+	if gotRev := activities.latestRevision(); gotRev != revBeforeChild {
+		t.Fatalf("child/unbound hooks mutated root revision from %d to %d", revBeforeChild, gotRev)
+	}
+	if got := bindings.snapshot(); !slices.Equal(got, wantBindings) {
+		t.Fatalf("child hooks altered bindings = %+v, want %+v", got, wantBindings)
 	}
 
 	// Race guard: hold an idle reply, bump revision with PreToolUse, then send Shutdown: true.

@@ -158,12 +158,18 @@ POSTs the normalized event over HTTP-over-Unix (`internal/unixhttp.Dialer`) to
 {
   "event": "Stop",
   "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
-  "fullyIdle": true
+  "fullyIdle": true,
+  "terminationReason": "NO_TOOL_CALL"
 }
 ```
 
 Key supervisor invariants:
 
+- **Root conversation filtering**: Hooks belonging to child subagents
+  (`rootConversationId` set and differing from `conversationId`) or to a
+  different conversation than the bound `backendRef` are acknowledged without
+  mutating root binding, state, or revision (`PreToolUse` still replies
+  `{"decision":"allow"}`).
 - **Write-once binding**: `SessionStart` posts `{backendRef, initialPrompt: false}`
   to `/harness/binding` once a non-empty `conversations/<conversationId>.db`
   file exists; otherwise `PreInvocation` binds on the first turn so empty
@@ -174,7 +180,8 @@ Key supervisor invariants:
   `{backendRef, initialPrompt: true}` once, marking `inbox_items.delivered_at`.
 - **Semantic activity and idle shutdown**:
   - Starts in `"unknown"` and heartbeats `/harness/activity` every second with
-    serialized monotonic `sequence` numbers.
+    serialized monotonic `sequence` numbers and concise transition `detail`
+    metadata (such as `Stop(fullyIdle=false, reason=...)`).
   - `SessionStart` transitions `"unknown"` to `"idle"` when no initial prompt
     is pending (promptless starts and cold resumes) so detached idle shutdown
     applies.

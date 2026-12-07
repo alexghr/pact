@@ -35,6 +35,7 @@ type Activity struct {
 	Sequence uint64        `json:"sequence"`
 	Revision uint64        `json:"revision"`
 	State    ActivityState `json:"state"`
+	Detail   string        `json:"detail,omitempty"`
 }
 
 type Control struct {

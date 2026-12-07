@@ -220,7 +220,7 @@ func (s *inboxScheduler) triageItem(ctx context.Context, cfg config.HostConfig, 
 	}
 	defer handler.Close()
 
-	triageCtx, cancelTriage := context.WithTimeout(ctx, chiefTriageTimeout)
+	triageCtx, cancelTriage := context.WithTimeoutCause(ctx, chiefTriageTimeout, fmt.Errorf("chief triage timed out after %s: %w", chiefTriageTimeout, context.DeadlineExceeded))
 	defer cancelTriage()
 
 	current, err := launchInboxSession(triageCtx, s.store, s.startupCfg.WorkspaceRoot, s.mu, s.sessions, s.workers, opts)
