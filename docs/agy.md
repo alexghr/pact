@@ -73,10 +73,13 @@ On every new or resumed `agy` execution, `agy.PrepareContainer`:
    workspace, Git, or MCP mounts executing `agy usage`, then removes the
    container, cleans transient artifacts (preserving `cache/onboarding.json`),
    and verifies the refreshed token has a future expiry.
-4. Projects only allowlisted non-renewable fields into a private per-execution
-   host directory (`pact-agy-*`, mode `0700`), excluding `refresh_token` and
-   unknown fields (`project_id`, `user_tier`, and `region` are included when
-   non-empty, such as for `"gcp"` logins):
+4. Projects only allowlisted fields into a private per-execution host
+   directory (`pact-agy-*`, mode `0700`), excluding the real `refresh_token`
+   and unknown fields (`project_id`, `user_tier`, and `region` are included
+   when non-empty, such as for `"gcp"` logins). When the host login has a
+   refresh token, Pact inserts a random per-session dummy `refresh_token`
+   (`pact-refresh-*`) alongside the real `expiry` so `agy` runs its standard
+   OAuth refresh flow without ever seeing the host refresh token:
 
    ```json
    {
@@ -84,6 +87,7 @@ On every new or resumed `agy` execution, `agy.PrepareContainer`:
      "token": {
        "access_token": "...",
        "token_type": "Bearer",
+       "refresh_token": "pact-refresh-...",
        "expiry": "2026-12-04T11:00:00Z"
      }
    }
@@ -98,14 +102,50 @@ On every new or resumed `agy` execution, `agy.PrepareContainer`:
    `/home/pact/.gemini/antigravity-cli/antigravity-oauth-token`, the projected
    onboarding state read-only at `/opt/pact/agy-onboarding.json`, and the mirrored
    settings read-only at `/opt/pact/agy-settings.json`, with
-   `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`. Session cleanup removes the host
-   snapshot directory.
+   `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, and returns a per-session `agy.HostAuth`
+   handler that `internal/session` mounts on `hostbridge` at `/harness/agy-auth`
+   (passed to the container as `PACT_AUTH_URL`). Session cleanup closes
+   `hostbridge`, waits for any active `HostAuth` refresh via `HostAuth.Close()`,
+   and removes the host snapshot directory.
 
-Because worker containers never receive refresh tokens, concurrent sessions
-never race on OAuth refreshes. If a long-running execution outlives its access
-token, exit the running execution first and then run `pact resume ID` to refresh
-on the host and reopen the saved conversation (`pact resume ID` on a live
-execution reattaches without refreshing).
+### Live in-session OAuth token renewal
+
+Because worker containers never receive the host `refresh_token`, long-running
+sessions renew expiring access tokens transparently through two cooperating
+components:
+
+- **Container loopback OAuth proxy (`internal/agy/oauth_proxy.go`)**: When
+  `PACT_AUTH_URL` and a projected dummy `refresh_token` are present,
+  `pact-agent agy` starts a loopback proxy (`127.0.0.1:<ephemeral>`) with an
+  ephemeral in-memory ECDSA CA appended to the container's system CA bundle in
+  a private temp file, launching `agy` with `HTTPS_PROXY`, `SSL_CERT_FILE`, and
+  `NO_PROXY` (`localhost,127.0.0.1,::1,host.docker.internal`).
+  - For `CONNECT oauth2.googleapis.com:443`: terminates TLS with the ephemeral
+    leaf cert and inspects HTTP requests. Only `POST /token` with
+    `grant_type=refresh_token` matching the session's dummy `refresh_token` is
+    intercepted and exchanged via `POST $PACT_AUTH_URL` on `hostbridge`,
+    returning `{access_token, token_type, expires_in}` (never a real
+    `refresh_token`). Any other request to `oauth2.googleapis.com` is forwarded
+    over real TLS verified against the unmodified system CA bundle.
+  - For all other `CONNECT <host>:<port>` targets: performs raw TCP pass-through
+    tunneling inside the container's network namespace without TLS termination,
+    keeping end-to-end TLS intact for `daily-cloudcode-pa.googleapis.com`,
+    `cloudcode-pa.googleapis.com`, `www.googleapis.com`, and user tools.
+- **Host coordinator (`internal/agy/host_auth.go`, backed by `internal/oauth`)**:
+  `POST /harness/agy-auth` coalesces concurrent container requests in memory
+  (including `agy`'s dual CLI and language-server token sources) and serializes
+  host refreshes across all live sessions under `<harnessStateRoot>/agy/auth.lock`.
+  - If `<harnessStateRoot>/agy/antigravity-oauth-token` already clears the
+    5-minute refresh leeway (e.g., another session just refreshed or the
+    operator ran `pact setup agy`), it returns the fresh access token
+    immediately without spawning a refresh container.
+  - Otherwise it runs the isolated `agy usage` refresh container once,
+    verifies the rotated token clears the 5-minute leeway and preserves the
+    session's `auth_method`, enforces a 30-second backoff on failures or
+    unrotated exits to prevent container spin loops, and computes host-relative
+    `expires_in` seconds so container/host clock drift does not trigger tight
+    refresh loops. If host renewal fails (e.g., revoked refresh token), run
+    `pact setup agy` on the host; the next renewal request recovers immediately.
 
 ## Per-execution container staging
 
@@ -202,13 +242,20 @@ Key supervisor invariants:
 ## Validation
 
 Run `./shell p-ci` (`CI=1`) for deterministic checks without Docker or real
-Google credentials. `internal/agy` covers access-only projection, onboarding
-validation and staging, `settings.json` mirroring and workspace trust, transient
-artifact cleanup, cross-FD `flock` + concurrent refresh serialization,
-`mcp_config.json` / `GEMINI.md` / `skills` / `hooks.json` staging, cold resume
-`.db` validation, and full `RunHook` -> Unix socket -> supervisor ->
-`httptest.Server` binding, activity, revision-race, and `SIGTERM` idle-shutdown
-flows using a real child subprocess.
+Google credentials. `internal/oauth` covers POSIX `flock` + `O_NOFOLLOW`
+locking, refresh coalescing / backoff / `Close()` draining, `Refresher.Handler`,
+and `oauth.Refresh` no-redirect / TLS / redaction behavior. `internal/agy` covers
+access-only and dummy-refresh projection, `HostAuth` integration (`auth_method`
+pinning, `pact setup agy` recovery, `Close()` draining), narrow OAuth proxy
+dummy-refresh interception, non-dummy pass-through (including `Connection: close`,
+redirect pass-through, and untrusted-upstream `502`), raw TCP `CONNECT`
+tunneling, `runWithPaths` proxy env wiring and CA cleanup, onboarding validation
+and staging, `settings.json` mirroring and workspace trust, transient artifact
+cleanup, cross-FD `flock` + concurrent refresh serialization, `mcp_config.json`
+/ `GEMINI.md` / `skills` / `hooks.json` staging, cold resume `.db` validation,
+and full `RunHook` -> Unix socket -> supervisor -> `httptest.Server` binding,
+activity, revision-race, and `SIGTERM` idle-shutdown flows using a real child
+subprocess.
 
 Live Docker, `pact setup agy` OAuth login on macOS and Linux, concurrent host
 `agy usage` refresh, Git broker operations, and live MCP approval waits require

@@ -32,17 +32,21 @@ func writeOnboardingFile(t *testing.T, harnessDir, content string) string {
 
 func prepareSnapshots(ctx context.Context, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (string, func() error, error) {
 	var cfg docker.ContainerConfig
-	cleanup, err := PrepareContainer(ctx, &cfg, "pact-state-test", harnessDir, runRefresh)
+	hostAuth, cleanup, err := PrepareContainer(ctx, &cfg, "pact-state-test", harnessDir, runRefresh)
 	if err != nil {
 		return "", nil, err
+	}
+	closeAll := func() error {
+		hostAuth.Close()
+		return cleanup()
 	}
 	tokenTarget := stateDir + "/" + loginFile
 	for _, m := range cfg.Mounts {
 		if m.Target == tokenTarget {
-			return filepath.Dir(m.Source), cleanup, nil
+			return filepath.Dir(m.Source), closeAll, nil
 		}
 	}
-	_ = cleanup()
+	_ = closeAll()
 	return "", nil, errors.New("PrepareContainer did not mount projected token")
 }
 
@@ -52,8 +56,9 @@ func TestHostLoginSnapshotExcludesRenewableCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := filepath.Join(harnessDir, "antigravity-oauth-token")
+	wantExpiry := time.Now().Add(time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339)
 	original := []byte(`{"auth_method":"gcp","project_id":"project","user_tier":"standard-tier",
-		"private":"host-only","token":{"access_token":"short-lived","expiry":"2099-03-04T12:00:00Z",
+		"private":"host-only","token":{"access_token":"short-lived","expiry":"` + wantExpiry + `",
 		"token_type":"Bearer","refresh_token":"host-only","future_credential":"host-only"}}`)
 	if err := os.WriteFile(source, original, 0o600); err != nil {
 		t.Fatal(err)
@@ -97,8 +102,9 @@ func TestHostLoginSnapshotExcludesRenewableCredentials(t *testing.T) {
 		Token   map[string]string `json:"token"`
 	}
 	if err := json.Unmarshal(data, &saved); err != nil || saved.Method != "gcp" || saved.Project != "project" || saved.Tier != "standard-tier" ||
-		saved.Token["access_token"] != "short-lived" || saved.Token["expiry"] != "2099-03-04T12:00:00Z" {
-		t.Fatal("snapshot lost the account routing, access token or its native expiry")
+		saved.Token["access_token"] != "short-lived" || saved.Token["expiry"] != wantExpiry ||
+		!strings.HasPrefix(saved.Token["refresh_token"], dummyRefreshPrefix) {
+		t.Fatalf("snapshot lost account routing, access token, native expiry, or dummy refresh token: %+v", saved)
 	}
 
 	onboardingSnapshot, err := os.ReadFile(filepath.Join(dir, "onboarding.json"))
@@ -127,6 +133,28 @@ func TestHostLoginSnapshotExcludesRenewableCredentials(t *testing.T) {
 	}
 	if data, err := os.ReadFile(source); err != nil || !bytes.Equal(data, original) {
 		t.Fatal("snapshot creation changed the host login")
+	}
+
+	// Without a host refresh token, the projected snapshot must omit refresh_token.
+	noRefreshDir := filepath.Join(t.TempDir(), "agy-no-refresh")
+	if err := os.MkdirAll(noRefreshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	noRefresh := `{"auth_method":"consumer","token":{"access_token":"static-at","token_type":"Bearer","expiry":"` + wantExpiry + `"}}`
+	if err := os.WriteFile(filepath.Join(noRefreshDir, "antigravity-oauth-token"), []byte(noRefresh), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeOnboardingFile(t, noRefreshDir, `{"consumerOnboardingComplete":true}`)
+	snapNoRefresh, cleanupNoRefresh, err := prepareSnapshots(t.Context(), noRefreshDir, func(context.Context, func(*docker.ContainerConfig)) error {
+		return errors.New("unexpected refresh")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cleanupNoRefresh() }()
+	noRefreshData, err := os.ReadFile(filepath.Join(snapNoRefresh, "antigravity-oauth-token"))
+	if err != nil || bytes.Contains(noRefreshData, []byte("refresh_token")) {
+		t.Fatalf("static access-only snapshot unexpectedly included refresh_token: %s (%v)", noRefreshData, err)
 	}
 }
 
@@ -449,13 +477,16 @@ func TestAuthLockSerializesRefreshAndHonorsFlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	var refreshCalls, activeRefreshes atomic.Int32
-	blockedCtx, cancelBlocked := context.WithTimeout(t.Context(), 2*authLockRetry)
+	blockedCtx, cancelBlocked := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancelBlocked()
 	var blockedCfg docker.ContainerConfig
-	if cleanup, err := PrepareContainer(blockedCtx, &blockedCfg, "state-blocked", harnessDir, func(context.Context, func(*docker.ContainerConfig)) error {
+	if hostAuth, cleanup, err := PrepareContainer(blockedCtx, &blockedCfg, "state-blocked", harnessDir, func(context.Context, func(*docker.ContainerConfig)) error {
 		refreshCalls.Add(1)
 		return nil
 	}); !errors.Is(err, context.DeadlineExceeded) {
+		if hostAuth != nil {
+			hostAuth.Close()
+		}
 		if cleanup != nil {
 			_ = cleanup()
 		}
@@ -582,79 +613,11 @@ func TestRefreshPreservesContextCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	var cfg docker.ContainerConfig
-	_, err := PrepareContainer(ctx, &cfg, "state-cancel", harnessDir, func(runCtx context.Context, _ func(*docker.ContainerConfig)) error {
+	_, _, err := PrepareContainer(ctx, &cfg, "state-cancel", harnessDir, func(runCtx context.Context, _ func(*docker.ContainerConfig)) error {
 		cancel()
 		return runCtx.Err()
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled refresh err = %v, want context.Canceled", err)
-	}
-}
-
-func TestLockAuthHonorsCancellationAndIsolatesDirectories(t *testing.T) {
-	dirA := filepath.Join(t.TempDir(), "agy-a")
-	dirB := filepath.Join(t.TempDir(), "agy-b")
-
-	unlockA, err := lockAuth(t.Context(), dirA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = unlockA() })
-
-	// Locking an unrelated harness directory must not block on dirA.
-	unlockB, err := lockAuth(t.Context(), dirB)
-	if err != nil {
-		t.Fatalf("unrelated harness dir failed to lock: %v", err)
-	}
-	if err := unlockB(); err != nil {
-		t.Fatal(err)
-	}
-
-	// An already-cancelled context must fail immediately without acquiring the lock.
-	canceledCtx, cancelNow := context.WithCancel(t.Context())
-	cancelNow()
-	if unlock, err := lockAuth(canceledCtx, dirA); !errors.Is(err, context.Canceled) {
-		if unlock != nil {
-			_ = unlock()
-		}
-		t.Fatalf("canceled lockAuth err = %v, want context.Canceled", err)
-	}
-
-	// Same-process contention on dirA must stay excluded and stop waiting when ctx expires.
-	waitTimeout, cancelTimeout := context.WithTimeout(t.Context(), 2*authLockRetry)
-	defer cancelTimeout()
-	if unlock, err := lockAuth(waitTimeout, dirA); !errors.Is(err, context.DeadlineExceeded) {
-		if unlock != nil {
-			_ = unlock()
-		}
-		t.Fatalf("contended lockAuth err = %v, want context.DeadlineExceeded", err)
-	}
-
-	// Releasing dirA must unblock a waiting caller.
-	releaseCtx, cancelRelease := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancelRelease()
-	acquired := make(chan func() error, 1)
-	acquireErr := make(chan error, 1)
-	go func() {
-		unlock, err := lockAuth(releaseCtx, dirA)
-		if err != nil {
-			acquireErr <- err
-			return
-		}
-		acquired <- unlock
-	}()
-
-	if err := unlockA(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-acquireErr:
-		t.Fatalf("contending lockAuth failed after release: %v", err)
-	case unlock2 := <-acquired:
-		if err := unlock2(); err != nil {
-			t.Fatal(err)
-		}
-	case <-releaseCtx.Done():
-		t.Fatal("contending lockAuth did not acquire lock after release")
 	}
 }

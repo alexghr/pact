@@ -3,6 +3,7 @@ package agy
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,11 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync"
-	"syscall"
 	"time"
 
 	"github.com/alexghr/pact/internal/docker"
+	"github.com/alexghr/pact/internal/oauth"
+	"golang.org/x/oauth2"
 )
 
 const (
@@ -26,9 +27,9 @@ const (
 	settingsMountPath   = "/opt/pact/agy-settings.json"
 	onboardingMountPath = "/opt/pact/agy-onboarding.json"
 	setupSettingsJSON   = `{"trustedWorkspaces":["/home/pact/workspace"]}`
+	dummyRefreshPrefix  = "pact-refresh-"
 	refreshLeeway       = 5 * time.Minute
 	refreshTimeout      = 60 * time.Second
-	authLockRetry       = 25 * time.Millisecond
 )
 
 var errIncompleteOnboarding = errors.New("incomplete Antigravity onboarding; run pact setup agy and complete onboarding before exiting")
@@ -58,30 +59,19 @@ func parseAuthMethod(raw string) (authMethod, error) {
 }
 
 type hostLogin struct {
-	Method    authMethod `json:"auth_method"`
-	ProjectID string     `json:"project_id,omitempty"`
-	UserTier  string     `json:"user_tier,omitempty"`
-	Region    string     `json:"region,omitempty"`
-	Token     struct {
-		Access  string    `json:"access_token"`
-		Type    string    `json:"token_type,omitempty"`
-		Refresh string    `json:"refresh_token"`
-		Expiry  time.Time `json:"expiry"`
-	} `json:"token"`
+	Method    authMethod   `json:"auth_method"`
+	ProjectID string       `json:"project_id,omitempty"`
+	UserTier  string       `json:"user_tier,omitempty"`
+	Region    string       `json:"region,omitempty"`
+	Token     oauth2.Token `json:"token"`
 }
 
 type projectedLogin struct {
-	Method    authMethod     `json:"auth_method"`
-	ProjectID string         `json:"project_id,omitempty"`
-	UserTier  string         `json:"user_tier,omitempty"`
-	Region    string         `json:"region,omitempty"`
-	Token     projectedToken `json:"token"`
-}
-
-type projectedToken struct {
-	Access string    `json:"access_token"`
-	Type   string    `json:"token_type,omitempty"`
-	Expiry time.Time `json:"expiry"`
+	Method    authMethod   `json:"auth_method"`
+	ProjectID string       `json:"project_id,omitempty"`
+	UserTier  string       `json:"user_tier,omitempty"`
+	Region    string       `json:"region,omitempty"`
+	Token     oauth2.Token `json:"token"`
 }
 
 // onboardingStatus mirrors agy's cache/onboarding.json schema.
@@ -144,53 +134,55 @@ func Setup(ctx context.Context, harnessDir string, run func(context.Context, fun
 }
 
 // PrepareContainer refreshes host credentials when needed using the caller's
-// container runner and mounts a fresh access-only token, onboarding marker,
-// and settings snapshot over any retained session login.
-func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, stateVolume, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (func() error, error) {
+// container runner, mounts a fresh access-only token (with a per-session dummy
+// refresh token when host renewal is available), onboarding marker, and
+// settings snapshot over any retained session login, and returns a HostAuth
+// handler for live in-session renewal.
+func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, stateVolume, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (*HostAuth, func() error, error) {
 	unlock, err := lockAuth(ctx, harnessDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = unlock() }()
 
 	tokenPath := filepath.Join(harnessDir, "antigravity-oauth-token")
 	login, err := readHostLogin(tokenPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	onboardingPath := filepath.Join(harnessDir, onboardingFile)
 	onboarding, err := readHostOnboarding(onboardingPath, login.Method)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	now := time.Now()
-	if login.Token.Access == "" || !login.Token.Expiry.After(now.Add(refreshLeeway)) {
-		if login.Token.Refresh != "" {
+	if !oauth.TokenValidAt(&login.Token, now, refreshLeeway) {
+		if login.Token.RefreshToken != "" {
 			if err := refreshHostLogin(ctx, harnessDir, runRefresh); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			login, err = readHostLogin(tokenPath)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if !onboarding.completeFor(login.Method) {
-				return nil, errIncompleteOnboarding
+				return nil, nil, errIncompleteOnboarding
 			}
-			if login.Token.Access == "" || !login.Token.Expiry.After(time.Now()) {
-				return nil, errors.New("host Antigravity access token is still missing or expired after refresh; run pact setup agy and retry")
+			if !oauth.TokenValidAt(&login.Token, time.Now(), 0) {
+				return nil, nil, errors.New("host Antigravity access token is still missing or expired after refresh; run pact setup agy and retry")
 			}
 			if err := os.Chmod(tokenPath, 0o600); err != nil {
-				return nil, fmt.Errorf("chmod host Antigravity login: %w", err)
+				return nil, nil, fmt.Errorf("chmod host Antigravity login: %w", err)
 			}
-		} else if login.Token.Access == "" || !login.Token.Expiry.After(now) {
-			return nil, errors.New("host Antigravity access token is missing or expired and cannot be refreshed; run pact setup agy")
+		} else if !oauth.TokenValidAt(&login.Token, now, 0) {
+			return nil, nil, errors.New("host Antigravity access token is missing or expired and cannot be refreshed; run pact setup agy")
 		}
 	}
 
 	snapshots, err := writeSnapshots(harnessDir, login, onboarding)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	target := stateDir + "/" + loginFile
@@ -202,7 +194,7 @@ func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, state
 	)
 	config.Env = append(config.Env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"PACT_AGENT_STATE_DIR="+stateDir, "PACT_AGENT_AUTH_FILE="+target)
-	return func() error { return os.RemoveAll(snapshots) }, nil
+	return newHostAuth(harnessDir, login.Method, runRefresh), func() error { return os.RemoveAll(snapshots) }, nil
 }
 
 func refreshHostLogin(ctx context.Context, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (runErr error) {
@@ -241,72 +233,8 @@ func configureAuthContainer(cfg *docker.ContainerConfig, harnessDir string, comm
 	cfg.Command = command
 }
 
-// Keep the lock sidecar in place: removing it could let concurrent processes
-// lock different inodes for the same path. Closing the file releases flock.
-// Each open file description receives an independent BSD flock, serializing
-// concurrent goroutines and processes on the same directory without a global mutex.
 func lockAuth(ctx context.Context, dir string) (func() error, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("lock Antigravity auth: %w", err)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create Antigravity state directory: %w", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("chmod Antigravity state directory: %w", err)
-	}
-
-	file, err := os.OpenFile(filepath.Join(dir, "auth.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open Antigravity auth lock: %w", err)
-	}
-
-	var ticker *time.Ticker
-	defer func() {
-		if ticker != nil {
-			ticker.Stop()
-		}
-	}()
-
-	for {
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, syscall.EINTR) {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				_ = file.Close()
-				return nil, fmt.Errorf("lock Antigravity auth: %w", ctxErr)
-			}
-			continue
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-			_ = file.Close()
-			return nil, fmt.Errorf("lock Antigravity auth: %w", err)
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			_ = file.Close()
-			return nil, fmt.Errorf("lock Antigravity auth: %w", ctxErr)
-		}
-		if ticker == nil {
-			ticker = time.NewTicker(authLockRetry)
-		}
-		select {
-		case <-ctx.Done():
-			_ = file.Close()
-			return nil, fmt.Errorf("lock Antigravity auth: %w", ctx.Err())
-		case <-ticker.C:
-		}
-	}
-
-	var once sync.Once
-	return func() error {
-		var closeErr error
-		once.Do(func() {
-			closeErr = file.Close()
-		})
-		return closeErr
-	}, nil
+	return oauth.LockFile(ctx, filepath.Join(dir, "auth.lock"))
 }
 
 func cleanHarnessDir(dir string) error {
@@ -393,7 +321,7 @@ func validateSetupLogin(source string) (hostLogin, error) {
 	if err != nil {
 		return hostLogin{}, err
 	}
-	if login.Token.Access == "" || login.Token.Refresh == "" || !login.Token.Expiry.After(time.Now()) {
+	if !oauth.TokenValidAt(&login.Token, time.Now(), 0) || login.Token.RefreshToken == "" {
 		return hostLogin{}, errors.New("incomplete or expired Antigravity login; rerun pact setup agy")
 	}
 	return login, nil
@@ -459,16 +387,23 @@ func readMirroredSettings(harnessDir string) ([]byte, error) {
 }
 
 func writeSnapshots(harnessDir string, login hostLogin, onboarding onboardingStatus) (string, error) {
-	// Allowlist native fields: never forward refresh tokens or future secrets.
+	// Allowlist native fields: never forward real refresh tokens or future secrets.
+	// Project a per-session dummy refresh token when host renewal is available so
+	// agy triggers standard OAuth refresh calls intercepted by pact-agent.
+	var dummyRefresh string
+	if login.Token.RefreshToken != "" {
+		dummyRefresh = dummyRefreshPrefix + rand.Text()
+	}
 	projected := projectedLogin{
 		Method:    login.Method,
 		ProjectID: login.ProjectID,
 		UserTier:  login.UserTier,
 		Region:    login.Region,
-		Token: projectedToken{
-			Access: login.Token.Access,
-			Type:   login.Token.Type,
-			Expiry: login.Token.Expiry,
+		Token: oauth2.Token{
+			AccessToken:  login.Token.AccessToken,
+			TokenType:    login.Token.TokenType,
+			RefreshToken: dummyRefresh,
+			Expiry:       login.Token.Expiry,
 		},
 	}
 	tokenBytes, err := json.Marshal(projected)

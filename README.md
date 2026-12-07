@@ -39,14 +39,16 @@ For Antigravity, with `./pact daemon` running, run `./pact setup agy` once to
 sign in and complete onboarding inside an isolated daemon-managed container,
 storing host-only credentials and onboarding state under
 `<harnessStateRoot>/agy` (default `~/.local/state/pact/harness/agy`, separate
-from personal `~/.gemini/` and OS keyrings). On each start or cold resume, Pact
-automatically refreshes expiring tokens on the host and mounts only a
-short-lived access token, completed onboarding marker, and mirrored
-`settings.json` read-only into the worker container; refresh tokens never enter
-worker containers. If a running execution outlives its access token, exit it
-first and then run `pact resume ID` for a fresh host snapshot. Antigravity
-sessions receive configured MCP servers, bundled skills, container instructions,
-and detached idle shutdown. See [Antigravity integration](docs/agy.md).
+from personal `~/.gemini/` and OS keyrings). On each start or cold resume, Pact automatically refreshes expiring tokens on
+the host and mounts only a short-lived access token (with a per-session dummy
+refresh token), completed onboarding marker, and mirrored `settings.json`
+read-only into the worker container; real refresh tokens never enter worker
+containers. Running sessions renew expiring access tokens automatically on the
+host as needed, including while detached, without stopping or resuming the
+session. If renewal fails, run `./pact setup agy` on the host and retry in the
+same conversation. Antigravity sessions receive configured MCP servers, bundled
+skills, container instructions, and detached idle shutdown. See
+[Antigravity integration](docs/agy.md).
 
 For Pi, configure providers on the host in `~/.pi/agent/auth.json` and
 `~/.pi/agent/models.json`. Pact snapshots these files for every new execution;

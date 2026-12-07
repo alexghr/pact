@@ -303,9 +303,11 @@ been removed.
 - `internal/harness`: Pact-owned launch intent, binding and activity/control payloads.
   Native protocol shapes stay inside the backend adapter.
 - `internal/agy`: host setup validation and auth container configuration,
-  host-locked token refresh coordination and access-only login/settings
-  projection, per-execution MCP/skills/instructions/hooks staging, hook IPC
-  (`agy-hook`), and activity supervisor. It does not invoke Docker directly.
+  host-locked token refresh coordination (`HostAuth` on `/harness/agy-auth`),
+  access-only/dummy-refresh login and settings projection, narrow container-local
+  OAuth token-exchange proxy, per-execution MCP/skills/instructions/hooks
+  staging, hook IPC (`agy-hook`), and activity supervisor. It does not invoke
+  Docker directly.
 - `internal/pi`: native state/configuration mounts, login projection, CLI
   invocation, MCP registration, and binding publication through a Pi extension.
   It does not import the catalogue.
@@ -328,10 +330,16 @@ store host-only OAuth credentials and optional `settings.json` under
 `<harnessStateRoot>/agy/` (serialized by `auth.lock`). On each start or cold
 resume, the daemon refreshes expiring tokens on the host using an isolated
 `agy usage` container through `internal/session` with no workspace, Git, or MCP
-mounts, then projects only the access token, expiry, token type, and routing
-fields read-only into the session volume alongside mirrored settings. Refresh
-tokens and OS keyrings never enter worker containers. Cleanup removes the
-private host snapshots. See [Antigravity integration](agy.md).
+mounts, then projects the access token, native expiry, token type, routing
+fields, and a per-session dummy `refresh_token` read-only into the session
+volume alongside mirrored settings. Real refresh tokens and OS keyrings never
+enter worker containers. During execution, `pact-agent agy` intercepts only
+`POST https://oauth2.googleapis.com/token` carrying that dummy `refresh_token`
+via a container-local loopback `HTTPS_PROXY` (passing all other HTTPS hosts
+through as raw TCP tunnels without TLS termination) and delegates renewal to
+`agy.HostAuth` on `hostbridge` (`POST /harness/agy-auth`), which serializes
+host refreshes under `auth.lock`. Cleanup closes the bridge, drains `HostAuth`,
+and removes the private host snapshots. See [Antigravity integration](agy.md).
 
 Host Pi authentication and model snapshots are mounted read-only over the
 private native state volume. API keys and OAuth access tokens are projected;

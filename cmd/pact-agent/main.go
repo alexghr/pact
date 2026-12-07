@@ -61,7 +61,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		return pi.Run(ctx, options, string(instructions), cfg.BindingURL, cfg.AuthURL)
 	case harness.Agy:
-		return agy.Run(ctx, options, cfg.BindingURL)
+		return agy.Run(ctx, options, cfg.BindingURL, cfg.AuthURL)
 	default:
 		return fmt.Errorf("unsupported harness %q", args[0])
 	}

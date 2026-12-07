@@ -30,6 +30,7 @@ type runPaths struct {
 	skillsPath        string
 	settingsPath      string
 	onboardingPath    string
+	authURL           string
 	command           string
 	commandArgs       []string
 	hookBinary        string
@@ -66,13 +67,14 @@ type hookSpec struct {
 
 // Run supervises Antigravity on the container PTY, staging per-execution config
 // and forwarding lifecycle hooks to Pact's binding and activity endpoints.
-func Run(ctx context.Context, options harness.Options, bindingURL string) error {
+func Run(ctx context.Context, options harness.Options, bindingURL, authURL string) error {
 	return runWithPaths(ctx, options, bindingURL, runPaths{
 		stateDir:          stateDir,
 		instructionsPath:  instructionsPath,
 		skillsPath:        bundledSkillsDir,
 		settingsPath:      settingsMountPath,
 		onboardingPath:    onboardingMountPath,
+		authURL:           authURL,
 		command:           "agy",
 		hookBinary:        executablePath(),
 		heartbeatInterval: heartbeatInterval,
@@ -109,13 +111,27 @@ func runWithPaths(ctx context.Context, options harness.Options, bindingURL strin
 		return err
 	}
 
+	var childEnv []string
+	if paths.authURL != "" {
+		if dummyRefresh := readProjectedRefreshToken(paths.stateDir); dummyRefresh != "" {
+			baseEnv := os.Environ()
+			proxy, err := newOAuthProxy(paths.authURL, dummyRefresh, baseEnv)
+			if err != nil {
+				sup.close()
+				return err
+			}
+			defer proxy.close()
+			childEnv = proxyChildEnv(baseEnv, proxy.addr, proxy.caBundlePath)
+		}
+	}
+
 	sup.start(ctx)
 
 	args := paths.commandArgs
 	if len(args) == 0 {
 		args = buildAgyArgs(options, paths.settingsPath)
 	}
-	runErr := harness.RunTerminalWithStop(ctx, idleStop, paths.command, args)
+	runErr := harness.RunTerminalWithStop(ctx, idleStop, paths.command, args, childEnv)
 	sup.close()
 
 	if ctx.Err() == nil && sup.stoppedForIdle() && isIdleStopExit(runErr) {

@@ -65,6 +65,7 @@ type Session struct {
 	bridge                       hostbridge.Bridge
 	broker                       *gitbroker.Broker
 	auth                         *pi.HostAuth
+	agyAuth                      *agy.HostAuth
 	containerID                  string
 	backendCleanup               func() error
 	dindCleanup                  func() error
@@ -158,12 +159,27 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	if err != nil {
 		return err
 	}
-	if s.Record.Backend == harness.Pi {
+	image, err := images.BuildAgentImage(ctx)
+	if err != nil {
+		return err
+	}
+	agent := baseAgentContainer(image, s.nix)
+	switch s.Record.Backend {
+	case harness.Pi:
 		s.auth, err = pi.NewHostAuth()
 		if err != nil {
 			return err
 		}
 		servers = append(servers, hostbridge.Server{Path: pi.AuthPath, Handler: s.auth})
+	case harness.Agy:
+		s.agyAuth, s.backendCleanup, err = agy.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume,
+			filepath.Join(settings.HarnessStateRoot, "agy"), func(refreshCtx context.Context, configure func(*docker.ContainerConfig)) error {
+				return runAgentCommand(refreshCtx, image, s.nix, configure)
+			})
+		if err != nil {
+			return err
+		}
+		servers = append(servers, hostbridge.Server{Path: agy.AuthPath, Handler: s.agyAuth})
 	}
 	servers = append(servers, hostbridge.Server{Path: gitbroker.HandlerPath, Handler: s.broker},
 		hostbridge.Server{Path: "/harness/binding", Handler: sessionBinding(s.store, s.Record.ExecutionID)})
@@ -178,11 +194,6 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		case <-ctx.Done():
 		}
 	}()
-	image, err := images.BuildAgentImage(ctx)
-	if err != nil {
-		return err
-	}
-	agent := baseAgentContainer(image, s.nix)
 	agent.Mounts = append(agent.Mounts,
 		docker.Mount{Type: docker.MountBind, Source: s.Record.Workspace, Target: "/home/pact/workspace"},
 	)
@@ -232,10 +243,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+pi.AuthPath)
 		s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume)
 	case harness.Agy:
-		s.backendCleanup, err = agy.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume,
-			filepath.Join(settings.HarnessStateRoot, "agy"), func(refreshCtx context.Context, configure func(*docker.ContainerConfig)) error {
-				return runAgentCommand(refreshCtx, image, s.nix, configure)
-			})
+		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+agy.AuthPath)
 	}
 	if err != nil {
 		return err
@@ -332,6 +340,9 @@ func (s *Session) Cleanup(runErr error, stopReason state.StopReason) error {
 	}
 	if s.auth != nil {
 		s.auth.Close()
+	}
+	if s.agyAuth != nil {
+		s.agyAuth.Close()
 	}
 	if s.broker != nil {
 		s.cleanupErr = errors.Join(s.cleanupErr, s.broker.Close())
