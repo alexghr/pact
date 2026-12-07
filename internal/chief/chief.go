@@ -14,16 +14,46 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
-const MCPServerName = "pact_chief"
+const (
+	MCPServerName = "pact_chief"
 
-type DispatchRequest struct {
+	DefaultMaxDispatchesPerTurn    = 3
+	DefaultMaxHumanMessagesPerTurn = 1
+
+	HumanMessageKindNote     = "note"
+	HumanMessageKindQuestion = "question"
+
+	maxBriefBytes        = 64 * 1024
+	maxHumanMessageBytes = 16 * 1024
+	maxSummaryBytes      = 4 * 1024
+)
+
+type DispatchTask struct {
 	Staff   string `json:"staff,omitempty"`
 	Harness string `json:"harness,omitempty"`
 	Model   string `json:"model,omitempty"`
 	Effort  string `json:"effort,omitempty"`
 	Brief   string `json:"brief"`
+}
+
+type HumanMessage struct {
+	Kind string `json:"kind"`
+	Text string `json:"text"`
+}
+
+type DispatchRequest struct {
+	Tasks         []DispatchTask `json:"tasks"`
+	HumanMessages []HumanMessage `json:"humanMessages,omitempty"`
+	Summary       string         `json:"summary,omitempty"`
+}
+
+type CreatedItem struct {
+	ID     int64
+	Target string
+	Kind   string
 }
 
 type StaffMember struct {
@@ -58,10 +88,12 @@ type RecentItem struct {
 }
 
 type Actions struct {
-	Staff           []string
-	Dispatch        func(ctx context.Context, req DispatchRequest) (int64, error)
-	Dismiss         func(ctx context.Context, reason string) error
-	NeedsHumanInput func(ctx context.Context, reason string) (int64, error)
+	Staff                   []string
+	MaxDispatchesPerTurn    int
+	MaxHumanMessagesPerTurn int
+	Dispatch                func(ctx context.Context, req DispatchRequest) ([]CreatedItem, error)
+	Dismiss                 func(ctx context.Context, reason string) error
+	NeedsHumanInput         func(ctx context.Context, reason, summary string) (int64, error)
 }
 
 type decisionState int
@@ -74,7 +106,9 @@ const (
 
 // Handler serves Streamable HTTP MCP for one Chief of Staff triage run.
 type Handler struct {
-	actions Actions
+	actions          Actions
+	maxDispatches    int
+	maxHumanMessages int
 
 	mu       sync.Mutex
 	state    decisionState
@@ -87,7 +121,19 @@ func NewHandler(actions Actions) *Handler {
 		actions.Staff = slices.Clone(actions.Staff)
 		slices.Sort(actions.Staff)
 	}
-	return &Handler{actions: actions}
+	maxDispatches := actions.MaxDispatchesPerTurn
+	if maxDispatches <= 0 {
+		maxDispatches = DefaultMaxDispatchesPerTurn
+	}
+	maxHumanMessages := actions.MaxHumanMessagesPerTurn
+	if maxHumanMessages <= 0 {
+		maxHumanMessages = DefaultMaxHumanMessagesPerTurn
+	}
+	return &Handler{
+		actions:          actions,
+		maxDispatches:    maxDispatches,
+		maxHumanMessages: maxHumanMessages,
+	}
 }
 
 func (h *Handler) Decided() bool {
@@ -96,13 +142,24 @@ func (h *Handler) Decided() bool {
 	return h.state == decisionCommitted
 }
 
-// Close rejects new decision calls and waits for any in-flight decision
-// callback to settle before returning.
+// Close rejects new tool calls and waits for any in-flight tool callback to
+// settle before returning.
 func (h *Handler) Close() {
 	h.mu.Lock()
 	h.closed = true
 	h.mu.Unlock()
 	h.inFlight.Wait()
+}
+
+// FormatHumanMessage prefixes a human inbox item body with its kind tag
+// ("[note]" or "[question]") unless the text already begins with that tag.
+func FormatHumanMessage(kind, text string) string {
+	text = strings.TrimSpace(text)
+	prefix := "[" + kind + "]"
+	if len(text) >= len(prefix) && strings.EqualFold(text[:len(prefix)], prefix) {
+		return text
+	}
+	return prefix + " " + text
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -169,7 +226,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "ping":
 		writeResult(w, req.ID, map[string]any{})
 	case "tools/list":
-		writeResult(w, req.ID, map[string]any{"tools": toolDefinitions(h.actions.Staff)})
+		writeResult(w, req.ID, map[string]any{"tools": toolDefinitions(h.actions.Staff, h.maxDispatches, h.maxHumanMessages)})
 	case "tools/call":
 		h.handleToolCall(w, r, req.ID, req.Params)
 	default:
@@ -194,41 +251,9 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 	var run func(context.Context) (string, error)
 	switch params.Name {
 	case "dispatch":
-		var raw struct {
-			Staff   *string `json:"staff,omitempty"`
-			Harness string  `json:"harness,omitempty"`
-			Model   string  `json:"model,omitempty"`
-			Effort  string  `json:"effort,omitempty"`
-			Brief   string  `json:"brief"`
-		}
-		if err := json.Unmarshal(args, &raw, json.RejectUnknownMembers(true)); err != nil {
-			writeToolResult(w, id, fmt.Sprintf("invalid dispatch arguments: %v", err), true)
-			return
-		}
-		input := DispatchRequest{
-			Harness: strings.TrimSpace(raw.Harness),
-			Model:   strings.TrimSpace(raw.Model),
-			Effort:  strings.TrimSpace(raw.Effort),
-			Brief:   strings.TrimSpace(raw.Brief),
-		}
-		if len(h.actions.Staff) == 0 {
-			if raw.Staff != nil {
-				writeToolResult(w, id, "staff is not configured; omit the staff parameter", true)
-				return
-			}
-		} else {
-			if raw.Staff == nil || strings.TrimSpace(*raw.Staff) == "" {
-				writeToolResult(w, id, fmt.Sprintf("dispatch requires staff (available: %s)", strings.Join(h.actions.Staff, ", ")), true)
-				return
-			}
-			input.Staff = strings.TrimSpace(*raw.Staff)
-			if !slices.Contains(h.actions.Staff, input.Staff) {
-				writeToolResult(w, id, fmt.Sprintf("unknown staff %q (available: %s)", input.Staff, strings.Join(h.actions.Staff, ", ")), true)
-				return
-			}
-		}
-		if input.Brief == "" {
-			writeToolResult(w, id, "dispatch requires a nonempty brief", true)
+		input, err := h.parseDispatchArgs(args)
+		if err != nil {
+			writeToolResult(w, id, err.Error(), true)
 			return
 		}
 		if h.actions.Dispatch == nil {
@@ -236,14 +261,11 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 			return
 		}
 		run = func(ctx context.Context) (string, error) {
-			itemID, err := h.actions.Dispatch(ctx, input)
+			created, err := h.actions.Dispatch(ctx, input)
 			if err != nil {
 				return "", err
 			}
-			if input.Staff != "" {
-				return fmt.Sprintf("Queued inbox item #%d for staff %q. You may now finish your turn.", itemID, input.Staff), nil
-			}
-			return fmt.Sprintf("Queued worker inbox item #%d. You may now finish your turn.", itemID), nil
+			return formatDispatchReply(created), nil
 		}
 	case "dismiss":
 		var input struct {
@@ -254,8 +276,12 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 			return
 		}
 		reason := strings.TrimSpace(input.Reason)
-		if reason == "" {
-			writeToolResult(w, id, "dismiss requires a nonempty reason", true)
+		if reason == "" || !utf8.ValidString(reason) {
+			writeToolResult(w, id, "dismiss requires a nonempty UTF-8 reason", true)
+			return
+		}
+		if len(reason) > maxSummaryBytes {
+			writeToolResult(w, id, fmt.Sprintf("dismiss reason exceeds maximum length of %d bytes", maxSummaryBytes), true)
 			return
 		}
 		if h.actions.Dismiss == nil {
@@ -270,15 +296,29 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 		}
 	case "needs_human_input":
 		var input struct {
-			Reason string `json:"reason"`
+			Reason  string `json:"reason"`
+			Summary string `json:"summary,omitempty"`
 		}
 		if err := json.Unmarshal(args, &input, json.RejectUnknownMembers(true)); err != nil {
 			writeToolResult(w, id, fmt.Sprintf("invalid needs_human_input arguments: %v", err), true)
 			return
 		}
 		reason := strings.TrimSpace(input.Reason)
-		if reason == "" {
-			writeToolResult(w, id, "needs_human_input requires a nonempty reason", true)
+		if reason == "" || !utf8.ValidString(reason) {
+			writeToolResult(w, id, "needs_human_input requires a nonempty UTF-8 reason", true)
+			return
+		}
+		if len(reason) > maxHumanMessageBytes {
+			writeToolResult(w, id, fmt.Sprintf("needs_human_input reason exceeds maximum length of %d bytes", maxHumanMessageBytes), true)
+			return
+		}
+		summary := strings.TrimSpace(input.Summary)
+		if !utf8.ValidString(summary) {
+			writeToolResult(w, id, "needs_human_input summary must be valid UTF-8", true)
+			return
+		}
+		if len(summary) > maxSummaryBytes {
+			writeToolResult(w, id, fmt.Sprintf("needs_human_input summary exceeds maximum length of %d bytes", maxSummaryBytes), true)
 			return
 		}
 		if h.actions.NeedsHumanInput == nil {
@@ -286,17 +326,142 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 			return
 		}
 		run = func(ctx context.Context) (string, error) {
-			itemID, err := h.actions.NeedsHumanInput(ctx, reason)
+			itemID, err := h.actions.NeedsHumanInput(ctx, reason, summary)
 			if err != nil {
 				return "", err
 			}
-			return fmt.Sprintf("Queued human inbox item #%d. You may now finish your turn.", itemID), nil
+			return fmt.Sprintf("Queued human inbox item #%d. You may update your desk notes in /home/pact/workspace with this item ID and finish your turn.", itemID), nil
 		}
 	default:
 		writeError(w, id, -32602, fmt.Sprintf("unknown tool %q", params.Name))
 		return
 	}
 
+	h.runWriteDecision(w, r, id, run)
+}
+
+func (h *Handler) parseDispatchArgs(args jsontext.Value) (DispatchRequest, error) {
+	var raw struct {
+		Tasks []struct {
+			Staff   *string `json:"staff,omitempty"`
+			Harness string  `json:"harness,omitempty"`
+			Model   string  `json:"model,omitempty"`
+			Effort  string  `json:"effort,omitempty"`
+			Brief   string  `json:"brief"`
+		} `json:"tasks"`
+		HumanMessages []struct {
+			Kind string `json:"kind,omitempty"`
+			Text string `json:"text"`
+		} `json:"humanMessages,omitempty"`
+		Summary string `json:"summary,omitempty"`
+	}
+	if err := json.Unmarshal(args, &raw, json.RejectUnknownMembers(true)); err != nil {
+		return DispatchRequest{}, fmt.Errorf("invalid dispatch arguments: %v", err)
+	}
+	if len(raw.Tasks) == 0 {
+		return DispatchRequest{}, errors.New("dispatch requires at least one task in tasks")
+	}
+	if len(raw.Tasks) > h.maxDispatches {
+		return DispatchRequest{}, fmt.Errorf("too many tasks in one turn: requested %d, limit is %d; consolidate tasks or ask the human operator", len(raw.Tasks), h.maxDispatches)
+	}
+	if len(raw.HumanMessages) > h.maxHumanMessages {
+		return DispatchRequest{}, fmt.Errorf("too many humanMessages in one turn: requested %d, limit is %d; combine into fewer messages", len(raw.HumanMessages), h.maxHumanMessages)
+	}
+
+	summary := strings.TrimSpace(raw.Summary)
+	if !utf8.ValidString(summary) {
+		return DispatchRequest{}, errors.New("dispatch summary must be valid UTF-8")
+	}
+	if len(summary) > maxSummaryBytes {
+		return DispatchRequest{}, fmt.Errorf("dispatch summary exceeds maximum length of %d bytes", maxSummaryBytes)
+	}
+
+	tasks := make([]DispatchTask, 0, len(raw.Tasks))
+	for i, item := range raw.Tasks {
+		task := DispatchTask{
+			Harness: strings.TrimSpace(item.Harness),
+			Model:   strings.TrimSpace(item.Model),
+			Effort:  strings.TrimSpace(item.Effort),
+			Brief:   strings.TrimSpace(item.Brief),
+		}
+		if len(h.actions.Staff) == 0 {
+			if item.Staff != nil {
+				return DispatchRequest{}, fmt.Errorf("task %d: staff is not configured; omit the staff parameter", i+1)
+			}
+		} else {
+			if item.Staff == nil || strings.TrimSpace(*item.Staff) == "" {
+				return DispatchRequest{}, fmt.Errorf("task %d: dispatch requires staff (available: %s)", i+1, strings.Join(h.actions.Staff, ", "))
+			}
+			task.Staff = strings.TrimSpace(*item.Staff)
+			if strings.EqualFold(task.Staff, "chief") {
+				return DispatchRequest{}, fmt.Errorf("task %d: target %q is forbidden (no recursive fan-out)", i+1, task.Staff)
+			}
+			if !slices.Contains(h.actions.Staff, task.Staff) {
+				return DispatchRequest{}, fmt.Errorf("task %d: unknown staff %q (available: %s)", i+1, task.Staff, strings.Join(h.actions.Staff, ", "))
+			}
+		}
+		if task.Brief == "" || !utf8.ValidString(task.Brief) {
+			return DispatchRequest{}, fmt.Errorf("task %d: dispatch requires a nonempty UTF-8 brief", i+1)
+		}
+		if len(task.Brief) > maxBriefBytes {
+			return DispatchRequest{}, fmt.Errorf("task %d: brief exceeds maximum length of %d bytes", i+1, maxBriefBytes)
+		}
+		tasks = append(tasks, task)
+	}
+
+	var messages []HumanMessage
+	if len(raw.HumanMessages) > 0 {
+		messages = make([]HumanMessage, 0, len(raw.HumanMessages))
+	}
+	for i, item := range raw.HumanMessages {
+		kind := strings.ToLower(strings.TrimSpace(item.Kind))
+		if kind == "" {
+			kind = HumanMessageKindNote
+		}
+		switch kind {
+		case HumanMessageKindNote, HumanMessageKindQuestion:
+		default:
+			return DispatchRequest{}, fmt.Errorf("humanMessages[%d]: invalid kind %q (expected %q or %q)", i+1, item.Kind, HumanMessageKindNote, HumanMessageKindQuestion)
+		}
+		text := strings.TrimSpace(item.Text)
+		if text == "" || !utf8.ValidString(text) {
+			return DispatchRequest{}, fmt.Errorf("humanMessages[%d]: text must be nonempty valid UTF-8", i+1)
+		}
+		if len(text) > maxHumanMessageBytes {
+			return DispatchRequest{}, fmt.Errorf("humanMessages[%d]: text exceeds maximum length of %d bytes", i+1, maxHumanMessageBytes)
+		}
+		messages = append(messages, HumanMessage{Kind: kind, Text: text})
+	}
+
+	return DispatchRequest{
+		Tasks:         tasks,
+		HumanMessages: messages,
+		Summary:       summary,
+	}, nil
+}
+
+func formatDispatchReply(created []CreatedItem) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Committed %d inbox item(s):", len(created))
+	for _, item := range created {
+		switch item.Target {
+		case "human":
+			if item.Kind != "" {
+				fmt.Fprintf(&b, "\n- #%d -> human (%s)", item.ID, item.Kind)
+			} else {
+				fmt.Fprintf(&b, "\n- #%d -> human", item.ID)
+			}
+		case "worker":
+			fmt.Fprintf(&b, "\n- #%d -> worker", item.ID)
+		default:
+			fmt.Fprintf(&b, "\n- #%d -> staff %q", item.ID, item.Target)
+		}
+	}
+	b.WriteString("\nYou may update your desk notes in /home/pact/workspace with these item IDs and finish your turn.")
+	return b.String()
+}
+
+func (h *Handler) runWriteDecision(w http.ResponseWriter, r *http.Request, id jsontext.Value, run func(context.Context) (string, error)) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -344,24 +509,32 @@ func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, raw
 	writeToolResult(w, id, message, false)
 }
 
-func SystemPrompt(customPrompt, defaultHarness string, hasStaff bool) string {
+func SystemPrompt(customPrompt, defaultHarness string, hasStaff bool, maxDispatches, maxHumanMessages int) string {
 	if defaultHarness == "" {
 		defaultHarness = "pi"
 	}
+	if maxDispatches <= 0 {
+		maxDispatches = DefaultMaxDispatchesPerTurn
+	}
+	if maxHumanMessages <= 0 {
+		maxHumanMessages = DefaultMaxHumanMessagesPerTurn
+	}
+
 	var b strings.Builder
 	b.WriteString("# Chief of Staff\n\n")
-	b.WriteString("You are Pact's Chief of Staff. Your job is to quickly triage one incoming inbox item and decide whether to queue work for a worker agent, queue a question for the human operator, or dismiss it.\n\n")
+	b.WriteString("You are Pact's Chief of Staff. Your job is to quickly triage one incoming inbox item and decide whether to dispatch work to agent(s) (optionally with an operator note or question), escalate to the human operator, or dismiss it.\n\n")
 	b.WriteString("## Persistent desk\n\n")
-	b.WriteString("`/home/pact/workspace` persists across triage runs. Check existing notes there when relevant to recall operator preferences, active projects, or routing patterns, and keep brief, organized notes when something is worth remembering.\n\n")
+	b.WriteString("`/home/pact/workspace` persists across triage runs. Check existing notes there when relevant to recall operator preferences, active projects, or routing patterns, and keep brief, organized notes (including created child item IDs returned by your decision tool) when something is worth remembering.\n\n")
 	b.WriteString("## Decision contract\n\n")
-	b.WriteString("Do not implement the task yourself. Before finishing your turn, call **exactly one** tool from the `pact_chief` MCP server:\n")
+	b.WriteString("Do not implement the task yourself. Before finishing your turn, commit **exactly one** write decision from `pact_chief` (`dispatch`, `needs_human_input`, or `dismiss`):\n")
 	if hasStaff {
-		fmt.Fprintf(&b, "- `dispatch`: Queue a brief for one configured `staff` member from the roster in the triage prompt. Each staff member owns a persistent workspace and runs one execution at a time; if they are busy, Pact runs their queued items in order once their current execution stops. Supply `staff` and a clear, self-contained `brief` (workers have their own role prompt and persistent workspace, but do not see your Chief desk notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`), `model`, and `effort` (omitting `harness`/`model`/`effort` uses that staff member's defaults, then `%s`).\n", defaultHarness)
+		fmt.Fprintf(&b, "- `dispatch`: Atomically completes this item and queues `1` to `%d` tasks in `tasks` for configured `staff` members, plus up to `%d` optional operator message(s) in `humanMessages` (`kind: \"note\"` for non-blocking breakdowns/caveats or `kind: \"question\"` when some groundwork can start while one decision needs operator input), and an optional triage `summary`. Tasks assigned to **distinct staff members run in parallel**, while multiple tasks assigned to the **same staff member serialize FIFO** on that member's persistent workspace; spread independent work across distinct idle staff when parallelism is desired. Each task requires `staff` and a clear, self-contained `brief` (workers have their own role prompt and persistent workspace, but do not see your Chief desk notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`), `model`, and `effort` (omitting them uses that staff member's defaults, then `%s`).\n", maxDispatches, maxHumanMessages, defaultHarness)
 	} else {
-		fmt.Fprintf(&b, "- `dispatch`: Queue a brief for the `worker` target in a fresh managed workspace. Supply a clear, self-contained `brief` (the worker does not see your workspace notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`, default `%s`), `model`, and `effort`.\n", defaultHarness)
+		fmt.Fprintf(&b, "- `dispatch`: Atomically completes this item and queues `1` to `%d` tasks in `tasks` for the `worker` target in fresh managed workspaces (anonymous `worker` items run sequentially FIFO), plus up to `%d` optional operator message(s) in `humanMessages` (`kind: \"note\"` or `\"question\"`), and an optional triage `summary`. Each task requires a clear, self-contained `brief` (workers do not see your workspace notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`, default `%s`), `model`, and `effort`.\n", maxDispatches, maxHumanMessages, defaultHarness)
 	}
-	b.WriteString("- `needs_human_input`: Queue a question or request for the `human` inbox when the item appears important but requires missing context or an operator decision before useful groundwork can begin.\n")
-	b.WriteString("- `dismiss`: Dismiss the item when no worker or human follow-up is needed (noise, FYI, or duplicate of active work).\n")
+	b.WriteString("- `needs_human_input`: Queue a standalone blocking question or request in the `human` inbox when no groundwork can safely begin until the operator provides missing context or a decision.\n")
+	b.WriteString("- `dismiss`: Mutually exclusive with `dispatch` and `needs_human_input`. Dismiss the item when no worker or human follow-up is needed (noise, FYI, or duplicate of active work).\n")
+	fmt.Fprintf(&b, "\nNever target `chief` recursively. If a request requires more than %d tasks, consolidate related work or ask the human operator how to prioritize.\n", maxDispatches)
 
 	if trimmed := strings.TrimSpace(customPrompt); trimmed != "" {
 		b.WriteString("\n## Operator instructions\n\n")
@@ -410,7 +583,7 @@ func UserPrompt(signal Signal, staff []StaffMember, recent []RecentItem) string 
 			}
 		}
 	}
-	b.WriteString("\nCall exactly one `pact_chief` tool (`dispatch`, `needs_human_input`, or `dismiss`) and then finish.")
+	b.WriteString("\nCommit exactly one `pact_chief` decision (`dispatch`, `needs_human_input`, or `dismiss`) and finish.")
 	return b.String()
 }
 
@@ -466,20 +639,21 @@ func truncateSummary(text string, limit int) string {
 	return string(runes[:limit-1]) + "…"
 }
 
-func toolDefinitions(staff []string) []map[string]any {
-	dispatchDesc := "Queue a brief into the worker inbox for Pact's worker scheduler to run. Call at most one decision tool per triage."
-	required := []string{"brief"}
+func toolDefinitions(staff []string, maxDispatches, maxHumanMessages int) []map[string]any {
+	dispatchDesc := fmt.Sprintf("Atomically complete this triage item and queue 1..%d worker task(s) (plus up to %d optional operator message(s)). Call at most one write decision tool per triage.", maxDispatches, maxHumanMessages)
+	taskRequired := []string{"brief"}
 	harnessDesc := "Worker harness to run. Omit to use Pact's defaultHarness."
 	modelDesc := "Model name for the selected harness. Omit to use the harness default."
 	effortDesc := "Reasoning effort for the selected harness (e.g. low, medium, high, xhigh, max). Omit to use the harness default."
 	if len(staff) > 0 {
-		dispatchDesc = "Queue a brief for a configured persistent staff profile. Runs immediately if idle, or in FIFO order once busy work finishes. Call at most one decision tool per triage."
-		required = []string{"staff", "brief"}
+		dispatchDesc = fmt.Sprintf("Atomically complete this triage item and queue 1..%d staff task(s) (plus up to %d optional operator message(s)). Tasks for distinct staff run in parallel; multiple tasks for the same staff serialize FIFO. Call at most one write decision tool per triage.", maxDispatches, maxHumanMessages)
+		taskRequired = []string{"staff", "brief"}
 		harnessDesc = "Optional harness override. Omit to use the staff member's default harness (or Pact's defaultHarness)."
 		modelDesc = "Optional model override. Omit to use the staff member's default model."
 		effortDesc = "Optional reasoning effort override (e.g. low, medium, high, xhigh, max). Omit to use the staff member's default effort."
 	}
-	properties := map[string]any{
+
+	taskProperties := map[string]any{
 		"brief": map[string]any{
 			"type":        "string",
 			"description": "Self-contained actionable instructions for the worker session.",
@@ -499,12 +673,13 @@ func toolDefinitions(staff []string) []map[string]any {
 		},
 	}
 	if len(staff) > 0 {
-		properties["staff"] = map[string]any{
+		taskProperties["staff"] = map[string]any{
 			"type":        "string",
 			"enum":        staff,
-			"description": "Configured staff profile name to assign this work to.",
+			"description": "Configured staff profile name to assign this task to.",
 		}
 	}
+
 	return []map[string]any{
 		{
 			"name":        "dispatch",
@@ -512,13 +687,51 @@ func toolDefinitions(staff []string) []map[string]any {
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
-				"required":             required,
-				"properties":           properties,
+				"required":             []string{"tasks"},
+				"properties": map[string]any{
+					"tasks": map[string]any{
+						"type":        "array",
+						"minItems":    1,
+						"maxItems":    maxDispatches,
+						"description": fmt.Sprintf("Tasks to enqueue atomically (1 to %d).", maxDispatches),
+						"items": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"required":             taskRequired,
+							"properties":           taskProperties,
+						},
+					},
+					"humanMessages": map[string]any{
+						"type":        "array",
+						"maxItems":    maxHumanMessages,
+						"description": fmt.Sprintf("Optional operator messages to enqueue atomically alongside tasks (up to %d).", maxHumanMessages),
+						"items": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"required":             []string{"text"},
+							"properties": map[string]any{
+								"kind": map[string]any{
+									"type":        "string",
+									"enum":        []string{HumanMessageKindNote, HumanMessageKindQuestion},
+									"description": "Message kind: \"note\" (default, non-blocking breakdown/caveat) or \"question\" (blocking operator input).",
+								},
+								"text": map[string]any{
+									"type":        "string",
+									"description": "Message body for the operator's human inbox.",
+								},
+							},
+						},
+					},
+					"summary": map[string]any{
+						"type":        "string",
+						"description": "Optional brief triage summary recorded in the parent inbox item's detail.",
+					},
+				},
 			},
 		},
 		{
 			"name":        "dismiss",
-			"description": "Dismiss the current inbox item without queueing worker or human follow-up. The item and reason remain recorded in the database.",
+			"description": "Dismiss the current inbox item without queueing worker or human follow-up. Mutually exclusive with dispatch and needs_human_input.",
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -526,14 +739,14 @@ func toolDefinitions(staff []string) []map[string]any {
 				"properties": map[string]any{
 					"reason": map[string]any{
 						"type":        "string",
-						"description": "Brief explanation of why no worker should be started.",
+						"description": "Brief explanation of why no worker or human follow-up is needed.",
 					},
 				},
 			},
 		},
 		{
 			"name":        "needs_human_input",
-			"description": "Queue a follow-up item in the human inbox when operator clarification or a decision is needed before a worker can act.",
+			"description": "Queue a standalone blocking question in the human inbox when operator clarification or a decision is needed before any worker can act.",
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -542,6 +755,10 @@ func toolDefinitions(staff []string) []map[string]any {
 					"reason": map[string]any{
 						"type":        "string",
 						"description": "What information, clarification, or decision is needed from the operator.",
+					},
+					"summary": map[string]any{
+						"type":        "string",
+						"description": "Optional brief triage summary recorded in the parent inbox item's detail.",
 					},
 				},
 			},

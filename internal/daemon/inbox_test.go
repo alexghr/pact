@@ -423,7 +423,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		t.Fatalf("human parent = %+v, %v", item, err)
 	}
 	if child := findInboxChild(t, ctx, store, itemHuman.ID); child.Target != state.InboxTargetHuman || child.Source != state.InboxSourceChief ||
-		child.Status != state.InboxStatusQueued || child.Text != "confirm maintenance window" {
+		child.Status != state.InboxStatusQueued || child.Text != "[question] confirm maintenance window" {
 		t.Fatalf("human child = %+v", child)
 	}
 
@@ -434,19 +434,24 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, client, endpoint = startChiefBridge(t, ctx, hDispatch)
-	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{"staff": "bob", "brief": "Wrong mode"}); err != nil || !strings.Contains(body, "staff is not configured") {
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"tasks": []map[string]any{{"staff": "bob", "brief": "Wrong mode"}},
+	}); err != nil || !strings.Contains(body, "staff is not configured") {
 		t.Fatalf("anonymous staff arg reply = %q, %v", body, err)
 	}
-	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{"harness": "codex", "brief": "Wrong harness"}); err != nil || !strings.Contains(body, "invalid harness") {
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"tasks": []map[string]any{{"harness": "codex", "brief": "Wrong harness"}},
+	}); err != nil || !strings.Contains(body, "invalid harness") {
 		t.Fatalf("invalid harness reply = %q, %v", body, err)
 	}
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
-		"harness": "agy", "model": "gpt-6.2-sol", "effort": "high", "brief": "Investigate bug 1 and open a draft PR.",
+		"tasks":   []map[string]any{{"harness": "agy", "model": "gpt-6.2-sol", "effort": "high", "brief": "Investigate bug 1 and open a draft PR."}},
+		"summary": "dispatched bug 1 to worker",
 	}); err != nil || strings.Contains(body, `"isError":true`) {
 		t.Fatalf("valid dispatch = %q, %v", body, err)
 	}
 	scheduler.finishTriage(ctx, ctx, hDispatch, itemDispatch.ID, nil)
-	if item, err := store.InboxItem(ctx, itemDispatch.ID); err != nil || item.Status != state.InboxStatusCompleted || !drainWorkerWake() {
+	if item, err := store.InboxItem(ctx, itemDispatch.ID); err != nil || item.Status != state.InboxStatusCompleted || item.Detail != "dispatched bug 1 to worker" || !drainWorkerWake() {
 		t.Fatalf("dispatched parent = %+v, %v", item, err)
 	}
 	if child := findInboxChild(t, ctx, store, itemDispatch.ID); child.Target != state.InboxTargetWorker || child.Source != state.InboxSourceChief ||
@@ -462,7 +467,9 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, client, endpoint = startChiefBridge(t, ctx, hDefault)
-	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{"brief": "Reproduce flaky lint."}); err != nil || strings.Contains(body, `"isError":true`) {
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"tasks": []map[string]any{{"brief": "Reproduce flaky lint."}},
+	}); err != nil || strings.Contains(body, `"isError":true`) {
 		t.Fatalf("default dispatch = %q, %v", body, err)
 	}
 	scheduler.finishTriage(ctx, ctx, hDefault, itemDefault.ID, nil)
@@ -507,7 +514,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		name string
 		args map[string]any
 	}{
-		{name: "dispatch", args: map[string]any{"brief": "Late worker"}},
+		{name: "dispatch", args: map[string]any{"tasks": []map[string]any{{"brief": "Late worker"}}}},
 		{name: "dismiss", args: map[string]any{"reason": "Late dismiss"}},
 		{name: "needs_human_input", args: map[string]any{"reason": "Late human"}},
 	} {
@@ -586,7 +593,7 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 				defer close(dispatchReqDone)
 				for {
 					body, err := postChiefToolHTTP(t.Context(), client, endpoint, "dispatch", map[string]any{
-						"harness": "pi", "brief": "Investigate teardown race",
+						"tasks": []map[string]any{{"harness": "pi", "brief": "Investigate teardown race"}},
 					})
 					if err == nil && strings.Contains(body, "another decision call is already in progress") {
 						continue
@@ -597,7 +604,9 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 
 			probeDeadline := time.After(5 * time.Second)
 			for {
-				body, err := postChiefToolHTTP(t.Context(), client, endpoint, "dispatch", map[string]any{"harness": "codex", "brief": "probe"})
+				body, err := postChiefToolHTTP(t.Context(), client, endpoint, "dispatch", map[string]any{
+					"tasks": []map[string]any{{"harness": "codex", "brief": "probe"}},
+				})
 				if err == nil && strings.Contains(body, "another decision call is already in progress") {
 					break
 				}
@@ -821,10 +830,14 @@ func TestChiefTriageStaffRoutingOverHostBridge(t *testing.T) {
 	}
 
 	_, client, endpoint := startChiefBridge(t, ctx, h1)
-	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{"brief": "Missing staff"}); err != nil || !strings.Contains(body, "dispatch requires staff") {
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"tasks": []map[string]any{{"brief": "Missing staff"}},
+	}); err != nil || !strings.Contains(body, "dispatch requires staff") {
 		t.Fatalf("missing staff reply = %q, %v", body, err)
 	}
-	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{"staff": "bob", "brief": "Refactor API handler cleanly."}); err != nil || strings.Contains(body, `"isError":true`) || !strings.Contains(body, `for staff \"bob\"`) {
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"tasks": []map[string]any{{"staff": "bob", "brief": "Refactor API handler cleanly."}},
+	}); err != nil || strings.Contains(body, `"isError":true`) || !strings.Contains(body, `-> staff \"bob\"`) {
 		t.Fatalf("valid staff dispatch = %q, %v", body, err)
 	}
 	scheduler.finishTriage(ctx, ctx, h1, item1.ID, nil)
@@ -854,7 +867,7 @@ func TestChiefTriageStaffRoutingOverHostBridge(t *testing.T) {
 	}
 	_, client, endpoint = startChiefBridge(t, ctx, h2)
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
-		"staff": "bob", "harness": "agy", "brief": "Run with agy default model.",
+		"tasks": []map[string]any{{"staff": "bob", "harness": "agy", "brief": "Run with agy default model."}},
 	}); err != nil || strings.Contains(body, `"isError":true`) {
 		t.Fatalf("override staff dispatch = %q, %v", body, err)
 	}
@@ -1581,4 +1594,114 @@ func TestRecentInboxContextNewestFirst(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("recentInboxContext IDs = %v, want %v", got, want)
 	}
+}
+
+func TestChiefMultiDispatchAndFreshConfigCapsOverHostBridge(t *testing.T) {
+	ctx := t.Context()
+	base := t.TempDir()
+	chiefWorkspace := filepath.Join(base, "chief")
+	bobWorkspace := filepath.Join(base, "bob")
+	lexyWorkspace := filepath.Join(base, "lexy")
+	samWorkspace := filepath.Join(base, "sam")
+	for _, dir := range []string{chiefWorkspace, bobWorkspace, lexyWorkspace, samWorkspace} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	configPath, cfg, store := newInboxTestEnv(t, &config.Chief{
+		Harness:   "agy",
+		Workspace: chiefWorkspace,
+	})
+	cfg.Staff = map[string]config.Staff{
+		"bob":  {Description: "Backend", Harness: "pi", Model: "gpt-5", Effort: "high", Workspace: bobWorkspace},
+		"lexy": {Description: "QA", Harness: "agy", Workspace: lexyWorkspace},
+		"sam":  {Description: "Infra", Harness: "pi", Workspace: samWorkspace},
+	}
+	writeHostConfig(t, configPath, cfg)
+	loadedCfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetInboxEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	scheduler := newTestInboxScheduler(loadedCfg, store)
+
+	parent := claimChiefInbox(t, ctx, store, "Ship auth fix and QA tests")
+	handler, _, err := scheduler.prepareTriage(ctx, loadedCfg, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, client, endpoint := startChiefBridge(t, ctx, handler)
+
+	// Host config lowered mid-triage (maxDispatchesPerTurn: 2) rejects a 3-task commit with zero children.
+	updatedCfg := cfg
+	updatedCfg.Chief.MaxDispatchesPerTurn = new(2)
+	writeHostConfig(t, configPath, updatedCfg)
+
+	overCapBody, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"staff": "bob", "brief": "Task 1"},
+			{"staff": "lexy", "brief": "Task 2"},
+			{"staff": "sam", "brief": "Task 3"},
+		},
+	})
+	if err != nil || !strings.Contains(overCapBody, `"isError":true`) ||
+		!strings.Contains(overCapBody, "limit is 2") || handler.Decided() {
+		t.Fatalf("over-cap fresh config dispatch = %q, err=%v decided=%v", overCapBody, err, handler.Decided())
+	}
+	if children, err := store.InboxChildren(ctx, parent.ID); err != nil || len(children) != 0 {
+		t.Fatalf("children created on rejected over-cap dispatch: %+v, %v", children, err)
+	}
+
+	// Valid multi-dispatch + human note commits atomically, returns child IDs, wakes staff only.
+	commitBody, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"staff": "bob", "brief": "Implement auth fix"},
+			{"staff": "lexy", "brief": "Write QA tests for auth fix"},
+		},
+		"humanMessages": []map[string]any{
+			{"kind": "note", "text": "Split across bob and lexy in parallel."},
+		},
+		"summary": "split auth fix across bob and lexy",
+	})
+	if err != nil || strings.Contains(commitBody, `"isError":true`) || !handler.Decided() {
+		t.Fatalf("multi-dispatch commit = %q, err=%v decided=%v", commitBody, err, handler.Decided())
+	}
+
+	select {
+	case <-scheduler.wakeStaff:
+	default:
+		t.Fatal("multi-dispatch did not wake staff scheduler")
+	}
+	select {
+	case <-scheduler.wakeWorker:
+		t.Fatal("staff multi-dispatch unexpectedly woke anonymous worker scheduler")
+	default:
+	}
+
+	gotParent, err := store.InboxItem(ctx, parent.ID)
+	if err != nil || gotParent.Status != state.InboxStatusCompleted || gotParent.Detail != "split auth fix across bob and lexy" {
+		t.Fatalf("completed parent = (%+v, %v)", gotParent, err)
+	}
+	if _, err := store.RetryInbox(ctx, parent.ID); err == nil {
+		t.Fatal("completed parent must not be retryable")
+	}
+	children, err := store.InboxChildren(ctx, parent.ID)
+	if err != nil || len(children) != 3 {
+		t.Fatalf("InboxChildren = (%+v, %v), want 3", children, err)
+	}
+	if children[0].Target != "bob" || children[0].Harness != "pi" || children[0].Model != "gpt-5" || children[0].Effort != "high" ||
+		children[1].Target != "lexy" || children[1].Harness != "agy" ||
+		children[2].Target != state.InboxTargetHuman || children[2].Text != "[note] Split across bob and lexy in parallel." {
+		t.Fatalf("unexpected children: %+v", children)
+	}
+	for _, child := range children {
+		if !strings.Contains(commitBody, fmt.Sprintf("#%d", child.ID)) {
+			t.Fatalf("dispatch reply missing child ID #%d: %q", child.ID, commitBody)
+		}
+	}
+
+	scheduler.finishTriage(ctx, ctx, handler, parent.ID, nil)
 }

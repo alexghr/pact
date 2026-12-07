@@ -253,38 +253,112 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 	}
 	recent := recentInboxContext(ctx, s.store, item.ID, recentInboxLimit)
 
+	maxDispatches := cfg.Chief.EffectiveMaxDispatchesPerTurn()
+	maxHumanMessages := cfg.Chief.EffectiveMaxHumanMessagesPerTurn()
+
 	handler := chief.NewHandler(chief.Actions{
-		Staff: staffNames,
-		Dispatch: func(callCtx context.Context, req chief.DispatchRequest) (int64, error) {
+		Staff:                   staffNames,
+		MaxDispatchesPerTurn:    maxDispatches,
+		MaxHumanMessagesPerTurn: maxHumanMessages,
+		Dispatch: func(callCtx context.Context, req chief.DispatchRequest) ([]chief.CreatedItem, error) {
 			if err := ctx.Err(); err != nil {
-				return 0, err
+				return nil, err
 			}
 			if err := callCtx.Err(); err != nil {
-				return 0, err
+				return nil, err
 			}
-			target := state.InboxTargetWorker
-			wake := s.wakeWorker
-			if req.Staff != "" {
-				target = req.Staff
-				wake = s.wakeStaff
-			}
-			backend, model, effort, err := cfg.ResolveTargetSettings(target, req.Harness, req.Model, req.Effort)
+			freshCfg, err := loadInboxConfig(s.startupCfg)
 			if err != nil {
-				return 0, err
+				return nil, fmt.Errorf("reload host config: %w", err)
 			}
-			childIDs, err := s.store.CompleteInboxAndEnqueueMany(ctx, item.ID, "", []state.EnqueueInboxItem{{
-				Target:  target,
-				Source:  state.InboxSourceChief,
-				Text:    req.Brief,
-				Harness: backend,
-				Model:   model,
-				Effort:  effort,
-			}})
+			if freshCfg.Chief == nil {
+				return nil, errors.New("chief is no longer configured")
+			}
+			freshMaxDispatches := freshCfg.Chief.EffectiveMaxDispatchesPerTurn()
+			freshMaxHuman := freshCfg.Chief.EffectiveMaxHumanMessagesPerTurn()
+			if len(req.Tasks) == 0 {
+				return nil, errors.New("dispatch requires at least one task")
+			}
+			if len(req.Tasks) > freshMaxDispatches {
+				return nil, fmt.Errorf("too many tasks in one turn: requested %d, limit is %d (chief.maxDispatchesPerTurn); consolidate tasks or ask the human operator", len(req.Tasks), freshMaxDispatches)
+			}
+			if len(req.HumanMessages) > freshMaxHuman {
+				return nil, fmt.Errorf("too many humanMessages in one turn: requested %d, limit is %d (chief.maxHumanMessagesPerTurn); combine into fewer messages", len(req.HumanMessages), freshMaxHuman)
+			}
+
+			freshStaffNames := slices.Sorted(maps.Keys(freshCfg.Staff))
+			children := make([]state.EnqueueInboxItem, 0, len(req.Tasks)+len(req.HumanMessages))
+			created := make([]chief.CreatedItem, 0, len(req.Tasks)+len(req.HumanMessages))
+			var wakeStaff, wakeWorker bool
+
+			for i, task := range req.Tasks {
+				var target string
+				if len(freshStaffNames) == 0 {
+					if task.Staff != "" {
+						return nil, fmt.Errorf("task %d: staff is not configured; omit the staff parameter", i+1)
+					}
+					target = state.InboxTargetWorker
+					wakeWorker = true
+				} else {
+					if task.Staff == "" {
+						return nil, fmt.Errorf("task %d: dispatch requires staff (available: %s)", i+1, strings.Join(freshStaffNames, ", "))
+					}
+					if strings.EqualFold(task.Staff, state.InboxTargetChief) {
+						return nil, fmt.Errorf("task %d: target %q is forbidden (no recursive fan-out)", i+1, task.Staff)
+					}
+					if _, ok := freshCfg.Staff[task.Staff]; !ok {
+						return nil, fmt.Errorf("task %d: unknown staff %q (available: %s)", i+1, task.Staff, strings.Join(freshStaffNames, ", "))
+					}
+					target = task.Staff
+					wakeStaff = true
+				}
+
+				backend, model, effort, err := freshCfg.ResolveTargetSettings(target, task.Harness, task.Model, task.Effort)
+				if err != nil {
+					return nil, fmt.Errorf("task %d (%s): %w", i+1, target, err)
+				}
+				children = append(children, state.EnqueueInboxItem{
+					Target:  target,
+					Source:  state.InboxSourceChief,
+					Text:    task.Brief,
+					Harness: backend,
+					Model:   model,
+					Effort:  effort,
+				})
+				created = append(created, chief.CreatedItem{Target: target})
+			}
+
+			for _, msg := range req.HumanMessages {
+				children = append(children, state.EnqueueInboxItem{
+					Target: state.InboxTargetHuman,
+					Source: state.InboxSourceChief,
+					Text:   chief.FormatHumanMessage(msg.Kind, msg.Text),
+				})
+				created = append(created, chief.CreatedItem{
+					Target: state.InboxTargetHuman,
+					Kind:   msg.Kind,
+				})
+			}
+
+			detail := req.Summary
+			if detail == "" {
+				detail = summarizeDispatch(req.Tasks, req.HumanMessages)
+			}
+
+			childIDs, err := s.store.CompleteInboxAndEnqueueMany(ctx, item.ID, detail, children)
 			if err != nil {
-				return 0, err
+				return nil, err
 			}
-			signalWake(wake)
-			return childIDs[0], nil
+			for i, id := range childIDs {
+				created[i].ID = id
+			}
+			if wakeStaff {
+				signalWake(s.wakeStaff)
+			}
+			if wakeWorker {
+				signalWake(s.wakeWorker)
+			}
+			return created, nil
 		},
 		Dismiss: func(callCtx context.Context, reason string) error {
 			if err := ctx.Err(); err != nil {
@@ -295,17 +369,28 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			}
 			return s.store.FinishInboxItem(ctx, item.ID, state.InboxStatusDismissed, reason)
 		},
-		NeedsHumanInput: func(callCtx context.Context, reason string) (int64, error) {
+		NeedsHumanInput: func(callCtx context.Context, reason, summary string) (int64, error) {
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
 			if err := callCtx.Err(); err != nil {
 				return 0, err
 			}
-			childIDs, err := s.store.CompleteInboxAndEnqueueMany(ctx, item.ID, "", []state.EnqueueInboxItem{{
+			freshCfg, err := loadInboxConfig(s.startupCfg)
+			if err != nil {
+				return 0, fmt.Errorf("reload host config: %w", err)
+			}
+			if freshCfg.Chief == nil {
+				return 0, errors.New("chief is no longer configured")
+			}
+			detail := summary
+			if detail == "" {
+				detail = "requested human input"
+			}
+			childIDs, err := s.store.CompleteInboxAndEnqueueMany(ctx, item.ID, detail, []state.EnqueueInboxItem{{
 				Target: state.InboxTargetHuman,
 				Source: state.InboxSourceChief,
-				Text:   reason,
+				Text:   chief.FormatHumanMessage(chief.HumanMessageKindQuestion, reason),
 			}})
 			if err != nil {
 				return 0, err
@@ -322,7 +407,7 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 		Model:        chiefModel,
 		Effort:       chiefEffort,
 		ConfigPath:   cfg.Path,
-		SystemPrompt: chief.SystemPrompt(cfg.Chief.Prompt, defaultWorkerBackend, hasStaff),
+		SystemPrompt: chief.SystemPrompt(cfg.Chief.Prompt, defaultWorkerBackend, hasStaff, maxDispatches, maxHumanMessages),
 		Prompt: chief.UserPrompt(chief.Signal{
 			ID:        item.ID,
 			ParentID:  item.ParentID,
@@ -504,6 +589,24 @@ func finishWorkerItem(daemonCtx context.Context, store *state.Store, itemID int6
 	if err := store.FinishInboxItem(cleanupCtx, itemID, status, detail); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		fmt.Fprintf(os.Stderr, "finish worker item %d: %v\n", itemID, err)
 	}
+}
+
+func summarizeDispatch(tasks []chief.DispatchTask, humanMessages []chief.HumanMessage) string {
+	targets := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		target := task.Staff
+		if target == "" {
+			target = state.InboxTargetWorker
+		}
+		if !slices.Contains(targets, target) {
+			targets = append(targets, target)
+		}
+	}
+	summary := fmt.Sprintf("dispatched %d task(s) (%s)", len(tasks), strings.Join(targets, ", "))
+	if len(humanMessages) > 0 {
+		summary += fmt.Sprintf(" + %d human message(s)", len(humanMessages))
+	}
+	return summary
 }
 
 func recentInboxContext(ctx context.Context, store *state.Store, excludeID int64, limit int) []chief.RecentItem {

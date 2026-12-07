@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,11 +93,10 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 
 		listW := postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
-		if listW.Code != http.StatusOK ||
-			!strings.Contains(listW.Body.String(), `"dispatch"`) ||
-			!strings.Contains(listW.Body.String(), `"dismiss"`) ||
-			!strings.Contains(listW.Body.String(), `"needs_human_input"`) {
-			t.Fatalf("tools/list = %d %s", listW.Code, listW.Body.String())
+		for _, tool := range []string{`"dispatch"`, `"dismiss"`, `"needs_human_input"`} {
+			if listW.Code != http.StatusOK || !strings.Contains(listW.Body.String(), tool) {
+				t.Fatalf("tools/list missing %s: %d %s", tool, listW.Code, listW.Body.String())
+			}
 		}
 
 		dupW := postMCP(t, h, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"a","reason":"b"}}}`)
@@ -105,17 +105,22 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 	})
 
-	t.Run("dispatch validation retry and single decision", func(t *testing.T) {
+	t.Run("dispatch validation caps retry and single commit", func(t *testing.T) {
 		var calls int
 		var got DispatchRequest
 		h := NewHandler(Actions{
-			Dispatch: func(_ context.Context, req DispatchRequest) (int64, error) {
+			MaxDispatchesPerTurn:    2,
+			MaxHumanMessagesPerTurn: 1,
+			Dispatch: func(_ context.Context, req DispatchRequest) ([]CreatedItem, error) {
 				calls++
-				if req.Harness == "codex" {
-					return 0, errors.New("unsupported harness \"codex\"")
+				if req.Tasks[0].Harness == "codex" {
+					return nil, errors.New(`unsupported harness "codex"`)
 				}
 				got = req
-				return 42, nil
+				return []CreatedItem{
+					{ID: 42, Target: "worker"},
+					{ID: 43, Target: "human", Kind: HumanMessageKindNote},
+				}, nil
 			},
 			Dismiss: func(_ context.Context, _ string) error {
 				t.Error("dismiss should not be called after dispatch")
@@ -123,38 +128,43 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			},
 		})
 
-		// Anonymous mode rejects staff (nonempty or empty string) without committing.
-		for _, args := range []string{`{"staff":"bob","brief":"Fix CI"}`, `{"staff":"","brief":"Fix CI"}`} {
+		for _, args := range []string{
+			`{"tasks":[]}`,
+			`{"tasks":[{"brief":"a"},{"brief":"b"},{"brief":"c"}]}`,
+			`{"tasks":[{"brief":"a"}],"humanMessages":[{"kind":"note","text":"1"},{"kind":"question","text":"2"}]}`,
+			`{"tasks":[{"brief":"a","extra":true}]}`,
+			`{"tasks":[{"staff":"bob","brief":"Fix CI"}]}`,
+			`{"tasks":[{"staff":"","brief":"Fix CI"}]}`,
+			`{"tasks":[{"brief":"  "}]}`,
+			`{"tasks":[{"brief":"a"}],"humanMessages":[{"kind":"alert","text":"hi"}]}`,
+			`{"tasks":[{"brief":"a"}],"humanMessages":[{"kind":"note","text":"   "}]}`,
+		} {
 			resp := decodeToolResponse(t, postMCP(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"dispatch","arguments":%s}}`, args)))
 			if !resp.Result.IsError || h.Decided() || calls != 0 {
-				t.Fatalf("anonymous staff arg %s = %+v decided=%v calls=%d", args, resp, h.Decided(), calls)
+				t.Fatalf("invalid dispatch %s = %+v decided=%v calls=%d", args, resp, h.Decided(), calls)
 			}
 		}
 
-		// Empty brief fails without committing.
-		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"brief":"  "}}}`))
-		if !resp.Result.IsError || h.Decided() || calls != 0 {
-			t.Fatalf("empty brief = %+v decided=%v calls=%d", resp, h.Decided(), calls)
-		}
-
-		// Callback validation error rolls back pending state so the model can retry.
-		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"harness":"codex","brief":"Fix CI"}}}`))
+		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"harness":"codex","brief":"Fix CI"}]}}}`))
 		if !resp.Result.IsError || h.Decided() || calls != 1 {
 			t.Fatalf("failed dispatch = %+v decided=%v calls=%d", resp, h.Decided(), calls)
 		}
 
-		// Valid retry succeeds and commits.
-		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch","arguments":{"harness":"agy","model":"gpt-6.2-sol","effort":"medium","brief":"Draft PR for issue 10"}}}`))
-		if resp.Result.IsError || !h.Decided() || calls != 2 || got != (DispatchRequest{
-			Harness: "agy", Model: "gpt-6.2-sol", Effort: "medium", Brief: "Draft PR for issue 10",
-		}) {
-			t.Fatalf("valid dispatch = %+v decided=%v calls=%d got=%+v", resp, h.Decided(), calls, got)
+		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"harness":"agy","model":"gpt-6.2-sol","effort":"medium","brief":"Draft PR for issue 10"}],"humanMessages":[{"text":"Dispatched issue 10."}],"summary":"routed issue 10"}}}`))
+		want := DispatchRequest{
+			Tasks:         []DispatchTask{{Harness: "agy", Model: "gpt-6.2-sol", Effort: "medium", Brief: "Draft PR for issue 10"}},
+			HumanMessages: []HumanMessage{{Kind: HumanMessageKindNote, Text: "Dispatched issue 10."}},
+			Summary:       "routed issue 10",
 		}
-		if len(resp.Result.Content) != 1 || !strings.Contains(resp.Result.Content[0].Text, "item #42") {
+		if resp.Result.IsError || !h.Decided() || calls != 2 || !reflect.DeepEqual(got, want) {
+			t.Fatalf("valid dispatch = %+v decided=%v calls=%d got=%+v want=%+v", resp, h.Decided(), calls, got, want)
+		}
+		if len(resp.Result.Content) != 1 ||
+			!strings.Contains(resp.Result.Content[0].Text, "#42 -> worker") ||
+			!strings.Contains(resp.Result.Content[0].Text, "#43 -> human (note)") {
 			t.Fatalf("unexpected dispatch reply: %+v", resp.Result.Content)
 		}
 
-		// Second decision is rejected without invoking callbacks.
 		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"changed mind"}}}`))
 		if !resp.Result.IsError || calls != 2 {
 			t.Fatalf("second decision = %+v calls=%d", resp, calls)
@@ -168,27 +178,36 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 				dismissed = reason
 				return nil
 			},
+			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
+				t.Error("dispatch must be rejected after dismiss")
+				return nil, nil
+			},
 		})
 		resp := decodeToolResponse(t, postMCP(t, h1, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"duplicate alert"}}}`))
 		if resp.Result.IsError || !h1.Decided() || dismissed != "duplicate alert" {
 			t.Fatalf("dismiss = %+v decided=%v reason=%q", resp, h1.Decided(), dismissed)
 		}
+		resp = decodeToolResponse(t, postMCP(t, h1, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"brief":"late"}]}}}`))
+		if !resp.Result.IsError {
+			t.Fatalf("dispatch after dismiss = %+v, want error", resp)
+		}
 
-		var needed string
+		var needed, gotSummary string
 		h2 := NewHandler(Actions{
-			NeedsHumanInput: func(_ context.Context, reason string) (int64, error) {
+			NeedsHumanInput: func(_ context.Context, reason, summary string) (int64, error) {
 				needed = reason
+				gotSummary = summary
 				return 99, nil
 			},
 		})
-		resp = decodeToolResponse(t, postMCP(t, h2, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"needs_human_input","arguments":{"reason":"which target branch?"}}}`))
-		if resp.Result.IsError || !h2.Decided() || needed != "which target branch?" ||
+		resp = decodeToolResponse(t, postMCP(t, h2, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"needs_human_input","arguments":{"reason":"which target branch?","summary":"asked target branch"}}}`))
+		if resp.Result.IsError || !h2.Decided() || needed != "which target branch?" || gotSummary != "asked target branch" ||
 			len(resp.Result.Content) != 1 || !strings.Contains(resp.Result.Content[0].Text, "item #99") {
-			t.Fatalf("needs_human_input = %+v decided=%v reason=%q", resp, h2.Decided(), needed)
+			t.Fatalf("needs_human_input = %+v decided=%v reason=%q summary=%q", resp, h2.Decided(), needed, gotSummary)
 		}
 	})
 
-	t.Run("concurrent calls commit at most once", func(t *testing.T) {
+	t.Run("concurrent write calls commit at most once", func(t *testing.T) {
 		var calls atomic.Int32
 		entered := make(chan struct{})
 		release := make(chan struct{})
@@ -227,10 +246,10 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		h := NewHandler(Actions{
-			Dispatch: func(_ context.Context, _ DispatchRequest) (int64, error) {
+			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
 				close(entered)
 				<-release
-				return 99, nil
+				return []CreatedItem{{ID: 99, Target: "worker"}}, nil
 			},
 			Dismiss: func(_ context.Context, _ string) error {
 				dismissCalls.Add(1)
@@ -240,7 +259,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 
 		dispatchDone := make(chan rpcToolResponse, 1)
 		go func() {
-			dispatchDone <- decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"brief":"Investigate"}}}`))
+			dispatchDone <- decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"brief":"Investigate"}]}}}`))
 		}()
 		<-entered
 
@@ -250,7 +269,6 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			close(closeDone)
 		}()
 
-		// Wait until Close marks the handler closed before verifying it still waits on dispatch.
 		deadline := time.After(2 * time.Second)
 		for {
 			resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"late"}}}`))
@@ -283,15 +301,18 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 	})
 
-	t.Run("staff mode schema validation and dispatch", func(t *testing.T) {
+	t.Run("staff mode schema validation and multi-dispatch", func(t *testing.T) {
 		var calls int
 		var got DispatchRequest
 		h := NewHandler(Actions{
 			Staff: []string{"lexy", "bob"},
-			Dispatch: func(_ context.Context, req DispatchRequest) (int64, error) {
+			Dispatch: func(_ context.Context, req DispatchRequest) ([]CreatedItem, error) {
 				calls++
 				got = req
-				return 42, nil
+				return []CreatedItem{
+					{ID: 42, Target: "bob"},
+					{ID: 43, Target: "lexy"},
+				}, nil
 			},
 		})
 
@@ -306,7 +327,13 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 					InputSchema struct {
 						Required   []string `json:"required"`
 						Properties map[string]struct {
-							Enum []string `json:"enum"`
+							MaxItems int `json:"maxItems"`
+							Items    struct {
+								Required   []string `json:"required"`
+								Properties map[string]struct {
+									Enum []string `json:"enum"`
+								} `json:"properties"`
+							} `json:"items"`
 						} `json:"properties"`
 					} `json:"inputSchema"`
 				} `json:"tools"`
@@ -318,30 +345,48 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		if len(listed.Result.Tools) == 0 || listed.Result.Tools[0].Name != "dispatch" {
 			t.Fatalf("unexpected tools/list: %+v", listed)
 		}
-		schema := listed.Result.Tools[0].InputSchema
-		if strings.Join(schema.Required, ",") != "staff,brief" || strings.Join(schema.Properties["staff"].Enum, ",") != "bob,lexy" {
-			t.Fatalf("dispatch schema = %+v", schema)
+		tasksSchema := listed.Result.Tools[0].InputSchema.Properties["tasks"]
+		if tasksSchema.MaxItems != DefaultMaxDispatchesPerTurn ||
+			strings.Join(tasksSchema.Items.Required, ",") != "staff,brief" ||
+			strings.Join(tasksSchema.Items.Properties["staff"].Enum, ",") != "bob,lexy" {
+			t.Fatalf("dispatch tasks schema = %+v", tasksSchema)
 		}
 
-		// Missing or unknown staff fails without committing so the model can retry.
-		for _, args := range []string{`{"brief":"Fix bug"}`, `{"staff":"  ","brief":"Fix bug"}`, `{"staff":"charlie","brief":"Fix bug"}`} {
+		for _, args := range []string{
+			`{"tasks":[{"brief":"Fix bug"}]}`,
+			`{"tasks":[{"staff":"  ","brief":"Fix bug"}]}`,
+			`{"tasks":[{"staff":"chief","brief":"Recurse"}]}`,
+			`{"tasks":[{"staff":"charlie","brief":"Fix bug"}]}`,
+		} {
 			resp := decodeToolResponse(t, postMCP(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":%s}}`, args)))
 			if !resp.Result.IsError || h.Decided() || calls != 0 {
 				t.Fatalf("invalid staff %s = %+v decided=%v calls=%d", args, resp, h.Decided(), calls)
 			}
 		}
 
-		// Valid staff dispatch commits and reports queued inbox item + staff name.
-		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch","arguments":{"staff":"bob","brief":"Fix Foo"}}}`))
-		if resp.Result.IsError || !h.Decided() || calls != 1 || got.Staff != "bob" || got.Brief != "Fix Foo" {
+		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"bob","brief":"Fix Foo"},{"staff":"lexy","brief":"Test Foo"}]}}}`))
+		if resp.Result.IsError || !h.Decided() || calls != 1 || len(got.Tasks) != 2 || got.Tasks[0].Staff != "bob" || got.Tasks[1].Staff != "lexy" {
 			t.Fatalf("valid staff dispatch = %+v decided=%v calls=%d got=%+v", resp, h.Decided(), calls, got)
 		}
-		if len(resp.Result.Content) != 1 || !strings.Contains(resp.Result.Content[0].Text, `Queued inbox item #42 for staff "bob".`) {
+		if len(resp.Result.Content) != 1 ||
+			!strings.Contains(resp.Result.Content[0].Text, `#42 -> staff "bob"`) ||
+			!strings.Contains(resp.Result.Content[0].Text, `#43 -> staff "lexy"`) {
 			t.Fatalf("unexpected staff dispatch reply: %+v", resp.Result.Content)
 		}
 	})
 
-	t.Run("staff roster prompt formatting", func(t *testing.T) {
+	t.Run("prompts cover parallel staff vs FIFO and roster formatting", func(t *testing.T) {
+		sys := SystemPrompt("Prefer small PRs.", "pi", true, 3, 1)
+		for _, want := range []string{
+			"distinct staff members run in parallel",
+			"same staff member serialize FIFO",
+			"`1` to `3` tasks", "up to `1` optional operator message",
+		} {
+			if !strings.Contains(sys, want) {
+				t.Fatalf("SystemPrompt missing %q:\n%s", want, sys)
+			}
+		}
+
 		prompt := UserPrompt(
 			Signal{ID: 9, Source: "manual", Text: "Add Foo tests"},
 			[]StaffMember{
@@ -388,10 +433,10 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 	var dispatched DispatchRequest
 	var dispatchCalls atomic.Int32
 	chiefHandler := NewHandler(Actions{
-		Dispatch: func(_ context.Context, req DispatchRequest) (int64, error) {
+		Dispatch: func(_ context.Context, req DispatchRequest) ([]CreatedItem, error) {
 			dispatchCalls.Add(1)
 			dispatched = req
-			return 77, nil
+			return []CreatedItem{{ID: 77, Target: "worker"}}, nil
 		},
 	})
 	mcpServer := httptest.NewServer(chiefHandler)
@@ -409,7 +454,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		if turn.Add(1) == 1 {
 			arguments, _ := json.Marshal(map[string]string{
-				"code": `text(await tools.mcp__pact_chief__dispatch({harness: "agy", model: "gpt-6.2-sol", effort: "high", brief: "Prepare a draft PR"}));`,
+				"code": `text(await tools.mcp__pact_chief__dispatch({tasks: [{harness: "agy", model: "gpt-6.2-sol", effort: "high", brief: "Prepare a draft PR"}], summary: "routed flaky test"}));`,
 			})
 			chunk := map[string]any{
 				"id": "chief-turn-1",
@@ -446,7 +491,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	systemPrompt := SystemPrompt("Prefer draft PRs for bugs.", "agy", false)
+	systemPrompt := SystemPrompt("Prefer draft PRs for bugs.", "agy", false, 3, 1)
 	userPrompt := UserPrompt(Signal{ID: 1, Source: "manual", Text: "Fix flaky test", CreatedAt: time.Now().UnixMilli()}, nil, nil)
 	options := harness.Options{
 		Model:        "local-llama/gpt-oss-20b",
@@ -506,8 +551,11 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 	if dispatchCalls.Load() != 1 || !chiefHandler.Decided() {
 		t.Fatalf("dispatchCalls = %d, decided = %v", dispatchCalls.Load(), chiefHandler.Decided())
 	}
-	want := DispatchRequest{Harness: "agy", Model: "gpt-6.2-sol", Effort: "high", Brief: "Prepare a draft PR"}
-	if dispatched != want {
+	want := DispatchRequest{
+		Tasks:   []DispatchTask{{Harness: "agy", Model: "gpt-6.2-sol", Effort: "high", Brief: "Prepare a draft PR"}},
+		Summary: "routed flaky test",
+	}
+	if !reflect.DeepEqual(dispatched, want) {
 		t.Fatalf("dispatched = %+v, want %+v", dispatched, want)
 	}
 
@@ -516,7 +564,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		t.Fatalf("model request missing chief system prompt or signal: %s", firstReq)
 	}
 	secondReq := <-requests
-	if !bytes.Contains(secondReq, []byte("Queued worker inbox item #77")) {
+	if !bytes.Contains(secondReq, []byte("#77 -> worker")) {
 		t.Fatalf("second model turn did not receive host dispatch reply: %s", secondReq)
 	}
 }
