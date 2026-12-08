@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"os"
@@ -42,7 +43,14 @@ type response struct {
 }
 
 // Serve owns all live sessions until cancellation.
-func Serve(ctx context.Context, cfg config.HostConfig) error {
+func Serve(ctx context.Context, cfg config.HostConfig, logger *slog.Logger) error {
+	logger = defaultLogger(logger)
+	daemonLog := logger.With("component", "daemon")
+	sessionLog := logger.With("component", "session")
+	setupLog := logger.With("component", "setup")
+	inboxLog := logger.With("component", "inbox")
+	recoveryLog := logger.With("component", "recovery")
+
 	socket, err := socketPath(true)
 	if err != nil {
 		return err
@@ -68,7 +76,7 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 		return err
 	}
 	defer lock.Close()
-	if err := session.RecoverExecutions(ctx, store); err != nil {
+	if err := session.RecoverExecutions(ctx, store, recoveryLog); err != nil {
 		return fmt.Errorf("reconcile executions: %w", err)
 	}
 	if err := store.RecoverInbox(ctx); err != nil {
@@ -76,6 +84,7 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 	}
 
 	var workers sync.WaitGroup
+	defer daemonLog.Info("daemon stopped")
 	defer workers.Wait()
 	defer cancel()
 	var mu sync.Mutex
@@ -83,6 +92,8 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 	scheduler := inboxScheduler{
 		startupCfg: cfg,
 		store:      store,
+		logger:     inboxLog,
+		sessionLog: sessionLog,
 		mu:         &mu,
 		sessions:   sessions,
 		workers:    &workers,
@@ -96,13 +107,15 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 	onSessionDone := func() { signalWake(scheduler.wakeStaff) }
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	fmt.Fprintf(os.Stderr, "Pact daemon listening on %s\n", socket)
+	daemonLog.Info("daemon listening", "socket", socket, "database", store.Path(), "workspace_root", cfg.WorkspaceRoot)
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
+				daemonLog.Info("daemon stopping")
 				return nil
 			}
+			daemonLog.Error("daemon accept failed", "err", err)
 			return err
 		}
 		workers.Go(func() {
@@ -112,10 +125,13 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 			decoder, encoder := json.NewDecoder(conn), json.NewEncoder(conn)
 			var req request
 			if err := decoder.Decode(&req); err != nil {
+				if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && ctx.Err() == nil {
+					daemonLog.Debug("failed to decode client request", "err", err)
+				}
 				return
 			}
 			if req.Setup != "" {
-				serveSetup(ctx, cfg, &workers, decoder, encoder, req)
+				serveSetup(ctx, cfg, setupLog, &workers, decoder, encoder, req)
 				return
 			}
 			if req.ResumeID != nil && req.Options != nil {
@@ -131,13 +147,14 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 				var err error
 				requested, err = validateSessionConfig(cfg, configPath)
 				if err != nil {
+					daemonLog.Debug("client config validation failed", "err", err)
 					_ = encoder.Encode(response{Error: err.Error()})
 					return
 				}
 			}
 			// Serialize provisioning; the actual executions run independently.
 			mu.Lock()
-			id, current, err := provision(ctx, store, cfg, requested, sessions, &workers, req, onSessionDone)
+			id, current, err := provision(ctx, store, cfg, requested, sessions, &workers, req, onSessionDone, sessionLog)
 			mu.Unlock()
 			req.SessionID = id
 			if err == nil && current != nil {
@@ -154,6 +171,7 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 				err = closedSessionError(ctx, store, req.SessionID)
 			}
 			if err != nil {
+				daemonLog.Debug("client request failed", "session_id", req.SessionID, "err", err)
 				_ = encoder.Encode(response{Error: err.Error()})
 				return
 			}
@@ -169,7 +187,7 @@ func Serve(ctx context.Context, cfg config.HostConfig) error {
 
 // Called under the registry lock: a retry observes the committed identity even
 // if the first connection disappeared during allocation or after launch.
-func provision(ctx context.Context, store *state.Store, daemonCfg, requested config.HostConfig, sessions map[int64]*liveSession, workers *sync.WaitGroup, req request, onDone func()) (int64, *liveSession, error) {
+func provision(ctx context.Context, store *state.Store, daemonCfg, requested config.HostConfig, sessions map[int64]*liveSession, workers *sync.WaitGroup, req request, onDone func(), logger *slog.Logger) (int64, *liveSession, error) {
 	var run *session.Session
 	var err error
 	switch {
@@ -227,6 +245,7 @@ func provision(ctx context.Context, store *state.Store, daemonCfg, requested con
 	current.id = run.Record.ID
 	current.workspace = run.Record.Workspace
 	current.onDone = onDone
+	current.logger = sessionLogger(logger, run.Record, 0, "")
 	sessions[current.id] = current
 	workers.Go(func() { startLiveSession(current, ctx, run, req.Size) })
 	return current.id, current, nil
@@ -239,7 +258,7 @@ func resolveStaffConfig(daemonCfg, requested config.HostConfig) (config.HostConf
 	return loadInboxConfig(daemonCfg)
 }
 
-func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoot string, mu *sync.Mutex, sessions map[int64]*liveSession, workers *sync.WaitGroup, opts session.Options) (*liveSession, error) {
+func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoot string, mu *sync.Mutex, sessions map[int64]*liveSession, workers *sync.WaitGroup, opts session.Options, logger *slog.Logger, target string) (*liveSession, error) {
 	if err := runCtx.Err(); err != nil {
 		return nil, err
 	}
@@ -262,11 +281,33 @@ func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoo
 	current.id = run.Record.ID
 	current.workspace = run.Record.Workspace
 	current.idleTimeout = automatedIdleTimeout
+	current.logger = sessionLogger(logger, run.Record, opts.InboxItemID, target)
 	sessions[current.id] = current
 	mu.Unlock()
 
 	workers.Go(func() { startLiveSession(current, runCtx, run, docker.TerminalSize{Rows: 24, Cols: 80}) })
 	return current, nil
+}
+
+func sessionLogger(base *slog.Logger, rec state.Session, inboxID int64, target string) *slog.Logger {
+	attrs := []any{
+		"session_id", rec.ID,
+		"execution_id", rec.ExecutionID,
+		"backend", rec.Backend,
+	}
+	if inboxID > 0 {
+		attrs = append(attrs, "inbox_id", inboxID)
+	}
+	if target != "" {
+		attrs = append(attrs, "target", target)
+		if target != state.InboxTargetChief && target != state.InboxTargetWorker && target != state.InboxTargetHuman {
+			attrs = append(attrs, "staff", target)
+		}
+	}
+	if base == nil {
+		base = defaultLogger(nil).With("component", "session")
+	}
+	return base.With(attrs...)
 }
 
 func staffWorkspacePath(cfg config.HostConfig, name string, profile config.Staff) string {
@@ -333,7 +374,7 @@ func checkStaffWorkspaceFree(ctx context.Context, store *state.Store, cfg config
 	return nil
 }
 
-func serveSetup(ctx context.Context, cfg config.HostConfig, workers *sync.WaitGroup, decoder *json.Decoder, encoder *json.Encoder, req request) {
+func serveSetup(ctx context.Context, cfg config.HostConfig, logger *slog.Logger, workers *sync.WaitGroup, decoder *json.Decoder, encoder *json.Encoder, req request) {
 	if req.Options != nil || req.ResumeID != nil || req.SessionID != 0 || req.Detach {
 		_ = encoder.Encode(response{Error: "setup must be an interactive standalone request"})
 		return
@@ -359,6 +400,7 @@ func serveSetup(ctx context.Context, cfg config.HostConfig, workers *sync.WaitGr
 
 	current := newLiveSession()
 	current.ephemeral = true
+	current.logger = defaultLogger(logger).With("backend", setupRun.Backend)
 	workers.Go(func() { current.runSetup(runCtx, setupRun, req.Size) })
 	if err := encoder.Encode(response{}); err != nil {
 		return
@@ -481,7 +523,7 @@ type liveSession struct {
 	checking          bool
 	stopping          bool
 	shutdown          chan struct{}
-	logWriter         io.Writer
+	logger            *slog.Logger
 }
 
 const (
@@ -503,7 +545,21 @@ func newLiveSession() *liveSession {
 	}
 }
 
+func (s *liveSession) sessionLog() *slog.Logger {
+	s.mu.Lock()
+	logger := s.logger
+	id := s.id
+	s.mu.Unlock()
+	if logger != nil {
+		return logger
+	}
+	return defaultLogger(nil).With("component", "session", "session_id", id)
+}
+
 func (s *liveSession) run(ctx context.Context, run *session.Session, size docker.TerminalSize) {
+	log := s.sessionLog()
+	log.Info("session started", "workspace", run.Record.Workspace)
+
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	exited := make(chan struct{})
@@ -526,10 +582,19 @@ func (s *liveSession) run(ctx context.Context, run *session.Session, size docker
 	s.mu.Unlock()
 	err = errors.Join(err, run.Cleanup(err, stopReason))
 	if err != nil {
-		s.mu.Lock()
-		logOut := s.logWriter
-		s.mu.Unlock()
-		writeSessionLogs(logOut, []string{fmt.Sprintf("Pact session %d ended with error: %v (%s)", run.Record.ID, err, s.activitySummary())})
+		attrs := make([]slog.Attr, 0, 12)
+		attrs = append(attrs, slog.Any("err", err))
+		if stopReason != "" {
+			attrs = append(attrs, slog.String("stop_reason", string(stopReason)))
+		}
+		attrs = append(attrs, s.activityAttrs()...)
+		log.LogAttrs(context.Background(), slog.LevelError, "session ended with error", attrs...)
+	} else {
+		var attrs []slog.Attr
+		if stopReason != "" {
+			attrs = append(attrs, slog.String("stop_reason", string(stopReason)))
+		}
+		log.LogAttrs(context.Background(), slog.LevelInfo, "session ended", attrs...)
 	}
 	s.mu.Lock()
 	s.err = err
@@ -544,9 +609,13 @@ func (s *liveSession) run(ctx context.Context, run *session.Session, size docker
 }
 
 func (s *liveSession) runSetup(ctx context.Context, setup *session.Setup, size docker.TerminalSize) {
+	log := s.sessionLog()
+	log.Info("setup started")
 	err := s.runTerminal(ctx, size, false, setup.StartTerminal)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Pact %s setup ended with error: %v\n", setup.Backend, err)
+		log.Error("setup ended with error", "err", err)
+	} else {
+		log.Info("setup ended")
 	}
 	s.mu.Lock()
 	s.container = ""
@@ -656,14 +725,23 @@ func (s *liveSession) attach(ctx context.Context, decoder *json.Decoder, encoder
 	updates := make(chan []byte, 64)
 	s.client = updates
 	history := append([]byte(nil), s.output...)
+	ephemeral := s.ephemeral
 	s.mu.Unlock()
+	if !ephemeral {
+		s.sessionLog().Info("terminal attached")
+	}
 	defer func() {
+		var detached bool
 		s.mu.Lock()
 		if s.client == updates {
 			s.client = nil
 			s.idleSince = time.Time{}
+			detached = true
 		}
 		s.mu.Unlock()
+		if detached && !ephemeral {
+			s.sessionLog().Info("terminal detached")
+		}
 	}()
 	if err := encoder.Encode(response{Data: history}); err != nil {
 		return err

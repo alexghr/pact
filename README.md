@@ -73,7 +73,10 @@ for configuration and credential lifetime details.
 The daemon keeps live sessions in memory and replays up to 1 MiB of raw
 terminal output on attachment. Screen restoration, especially after a resize,
 is experimental. One terminal can attach to each session. Build and startup
-diagnostics appear in the daemon terminal. Stopping the daemon stops its agent
+diagnostics appear in the daemon terminal; daemon logs write timestamped
+structured records to stderr (default `text` format at `info` level; pass
+`--log-level debug|info|warn|error` or `--log-format text|json` to `pact daemon`
+to adjust). Stopping the daemon stops its agent
 containers; workspace files and saved conversations remain. A daemon restart
 does not recover live sessions. All session and setup execution runs through the daemon.
 

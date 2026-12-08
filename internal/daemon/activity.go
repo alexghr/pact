@@ -1,11 +1,11 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -23,16 +23,24 @@ type activeCall struct {
 	started time.Time
 }
 
+type activityLog struct {
+	level slog.Level
+	msg   string
+	attrs []slog.Attr
+}
+
 func (s *liveSession) report(activity harness.Activity) (harness.Control, error) {
-	var logs []string
-	var logOut io.Writer
+	var logs []activityLog
+	var logger *slog.Logger
+	var sessionID int64
 	defer func() {
-		writeSessionLogs(logOut, logs)
+		emitActivityLogs(logger, sessionID, logs)
 	}()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	logOut = s.logWriter
+	logger = s.logger
+	sessionID = s.id
 
 	select {
 	case <-s.done:
@@ -44,12 +52,31 @@ func (s *liveSession) report(activity harness.Activity) (harness.Control, error)
 			return harness.Control{}, nil
 		}
 		err := errors.New("execution is stopping")
-		logs = append(logs, fmt.Sprintf("Pact session %d: rejected activity report (seq=%d, rev=%d, state=%s): %v", s.id, activity.Sequence, activity.Revision, activity.State, err))
+		logs = append(logs, activityLog{
+			level: slog.LevelWarn,
+			msg:   "activity report rejected",
+			attrs: []slog.Attr{
+				slog.Uint64("seq", activity.Sequence),
+				slog.Uint64("rev", activity.Revision),
+				slog.String("state", string(activity.State)),
+				slog.Any("err", err),
+			},
+		})
 		return harness.Control{}, err
 	}
 	if activity.Sequence <= s.sequence {
 		err := errors.New("stale activity report")
-		logs = append(logs, fmt.Sprintf("Pact session %d: rejected activity report (seq=%d, rev=%d, state=%s, lastSeq=%d): %v", s.id, activity.Sequence, activity.Revision, activity.State, s.sequence, err))
+		logs = append(logs, activityLog{
+			level: slog.LevelWarn,
+			msg:   "activity report rejected",
+			attrs: []slog.Attr{
+				slog.Uint64("seq", activity.Sequence),
+				slog.Uint64("rev", activity.Revision),
+				slog.String("state", string(activity.State)),
+				slog.Uint64("last_seq", s.sequence),
+				slog.Any("err", err),
+			},
+		})
 		return harness.Control{}, err
 	}
 	s.sequence = activity.Sequence
@@ -61,22 +88,40 @@ func (s *liveSession) report(activity harness.Activity) (harness.Control, error)
 	if activity.State == harness.ActivityStopping {
 		if !s.checking || s.client != nil || len(s.activeCalls) != 0 {
 			err := errors.New("idle shutdown was not requested")
-			logs = append(logs, fmt.Sprintf("Pact session %d: rejected activity report (seq=%d, rev=%d, state=%s, checking=%t, attached=%t, pendingCalls=%d): %v",
-				s.id, activity.Sequence, activity.Revision, activity.State, s.checking, s.client != nil, len(s.activeCalls), err))
+			logs = append(logs, activityLog{
+				level: slog.LevelWarn,
+				msg:   "activity report rejected",
+				attrs: []slog.Attr{
+					slog.Uint64("seq", activity.Sequence),
+					slog.Uint64("rev", activity.Revision),
+					slog.String("state", string(activity.State)),
+					slog.Bool("checking", s.checking),
+					slog.Bool("attached", s.client != nil),
+					slog.Int("pending_count", len(s.activeCalls)),
+					slog.Any("err", err),
+				},
+			})
 			return harness.Control{}, err
 		}
 		s.lastState = activity.State
 		s.lastDetail = activity.Detail
 		s.stopping = true
 		close(s.shutdown)
-		logs = append(logs, formatActivityTransition(s.id, prevState, activity))
+		logs = append(logs, activityTransitionLog(prevState, activity))
 		return harness.Control{}, nil
 	}
 	// A normal report declines an outstanding offer. Pi may have started work
 	// while the HTTP reply was in flight; only its synchronous recheck can accept.
 	if s.checking {
 		s.idleSince = time.Time{}
-		logs = append(logs, fmt.Sprintf("Pact session %d: idle shutdown offer declined (rev=%d, state=%s)", s.id, activity.Revision, activity.State))
+		logs = append(logs, activityLog{
+			level: slog.LevelInfo,
+			msg:   "idle shutdown offer declined",
+			attrs: []slog.Attr{
+				slog.Uint64("rev", activity.Revision),
+				slog.String("state", string(activity.State)),
+			},
+		})
 	}
 	s.checking = false
 	s.stopFailure = nil
@@ -84,7 +129,23 @@ func (s *liveSession) report(activity harness.Activity) (harness.Control, error)
 	s.lastState = activity.State
 	s.lastDetail = activity.Detail
 	if activity.State != prevState || (activity.Revision != prevRev && strings.HasPrefix(activity.Detail, "Stop(")) {
-		logs = append(logs, formatActivityTransition(s.id, prevState, activity))
+		logs = append(logs, activityTransitionLog(prevState, activity))
+	} else if logger != nil && logger.Enabled(context.Background(), slog.LevelDebug) {
+		attrs := []slog.Attr{
+			slog.Uint64("seq", activity.Sequence),
+			slog.Uint64("rev", activity.Revision),
+			slog.String("state", string(activity.State)),
+			slog.Bool("attached", s.client != nil),
+			slog.Int("pending_count", len(s.activeCalls)),
+		}
+		if activity.Detail != "" {
+			attrs = append(attrs, slog.String("detail", activity.Detail))
+		}
+		logs = append(logs, activityLog{
+			level: slog.LevelDebug,
+			msg:   "activity heartbeat",
+			attrs: attrs,
+		})
 	}
 	if activity.Revision != prevRev || now.Sub(s.lastReport) > activityLease || activity.State != harness.ActivityIdle || s.client != nil || len(s.activeCalls) != 0 {
 		s.idleSince = time.Time{}
@@ -94,7 +155,14 @@ func (s *liveSession) report(activity harness.Activity) (harness.Control, error)
 	if activity.State == harness.ActivityIdle && s.client == nil && len(s.activeCalls) != 0 {
 		if !s.idleBlockedLogged {
 			s.idleBlockedLogged = true
-			logs = append(logs, fmt.Sprintf("Pact session %d: idle shutdown blocked by pendingCalls=%s", s.id, formatActiveCalls(s.activeCalls, now)))
+			logs = append(logs, activityLog{
+				level: slog.LevelInfo,
+				msg:   "idle shutdown blocked",
+				attrs: []slog.Attr{
+					slog.Int("pending_count", len(s.activeCalls)),
+					slog.String("pending_calls", formatActiveCalls(s.activeCalls, now)),
+				},
+			})
 		}
 		return harness.Control{}, nil
 	}
@@ -111,23 +179,36 @@ func (s *liveSession) report(activity harness.Activity) (harness.Control, error)
 	// Reserve the execution under the attachment lock. No terminal input can be
 	// admitted between this decision and Pi accepting or declining the offer.
 	s.checking = true
-	logs = append(logs, fmt.Sprintf("Pact session %d: requesting idle shutdown (rev=%d, idleFor=%s)", s.id, activity.Revision, now.Sub(s.idleSince).Round(time.Millisecond)))
+	logs = append(logs, activityLog{
+		level: slog.LevelInfo,
+		msg:   "requesting idle shutdown",
+		attrs: []slog.Attr{
+			slog.Uint64("rev", activity.Revision),
+			slog.Duration("idle_for", now.Sub(s.idleSince).Round(time.Millisecond)),
+		},
+	})
 	s.checkTimer = time.AfterFunc(s.shutdownTimeout, func() {
-		var msg string
-		var out io.Writer
+		var stopErr error
+		var timerLogger *slog.Logger
+		var timerSessionID int64
 		s.mu.Lock()
-		out = s.logWriter
+		timerLogger = s.logger
+		timerSessionID = s.id
 		select {
 		case <-s.done:
 		default:
 			if s.checking && !s.stopping && s.sequence == activity.Sequence {
 				s.stopFailure = errors.New("native idle shutdown was not acknowledged; activity is unknown")
-				msg = fmt.Sprintf("Pact session %d: %v", s.id, s.stopFailure)
+				stopErr = s.stopFailure
 			}
 		}
 		s.mu.Unlock()
-		if msg != "" {
-			writeSessionLogs(out, []string{msg})
+		if stopErr != nil {
+			emitActivityLogs(timerLogger, timerSessionID, []activityLog{{
+				level: slog.LevelWarn,
+				msg:   "idle shutdown acknowledgement timed out",
+				attrs: []slog.Attr{slog.Any("err", stopErr)},
+			}})
 		}
 	})
 	return harness.Control{Shutdown: true}, nil
@@ -164,7 +245,20 @@ func (s *liveSession) beginCall(label string) (func(), bool) {
 	}, true
 }
 
-func (s *liveSession) activitySummary() string {
+type activitySnapshot struct {
+	state        string
+	detail       string
+	seq          uint64
+	rev          uint64
+	lastReport   string
+	idleSince    string
+	attached     bool
+	checking     bool
+	stopping     bool
+	pendingCalls string
+}
+
+func (s *liveSession) snapshotActivity() activitySnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -180,13 +274,49 @@ func (s *liveSession) activitySummary() string {
 	if !s.idleSince.IsZero() {
 		idleSince = now.Sub(s.idleSince).Round(time.Second).String() + " ago"
 	}
+	return activitySnapshot{
+		state:        state,
+		detail:       s.lastDetail,
+		seq:          s.sequence,
+		rev:          s.revision,
+		lastReport:   lastReport,
+		idleSince:    idleSince,
+		attached:     s.client != nil,
+		checking:     s.checking,
+		stopping:     s.stopping,
+		pendingCalls: formatActiveCalls(s.activeCalls, now),
+	}
+}
+
+func (s *liveSession) activityAttrs() []slog.Attr {
+	snap := s.snapshotActivity()
+	attrs := make([]slog.Attr, 0, 10)
+	attrs = append(attrs, slog.String("state", snap.state))
+	if snap.detail != "" {
+		attrs = append(attrs, slog.String("detail", snap.detail))
+	}
+	attrs = append(attrs,
+		slog.Uint64("seq", snap.seq),
+		slog.Uint64("rev", snap.rev),
+		slog.String("last_report", snap.lastReport),
+		slog.String("idle_since", snap.idleSince),
+		slog.Bool("attached", snap.attached),
+		slog.Bool("checking", snap.checking),
+		slog.Bool("stopping", snap.stopping),
+		slog.String("pending_calls", snap.pendingCalls),
+	)
+	return attrs
+}
+
+func (s *liveSession) activitySummary() string {
+	snap := s.snapshotActivity()
 	var b strings.Builder
-	fmt.Fprintf(&b, "activity: state=%s", state)
-	if s.lastDetail != "" {
-		fmt.Fprintf(&b, ", detail=%s", s.lastDetail)
+	fmt.Fprintf(&b, "activity: state=%s", snap.state)
+	if snap.detail != "" {
+		fmt.Fprintf(&b, ", detail=%s", snap.detail)
 	}
 	fmt.Fprintf(&b, ", seq=%d, rev=%d, lastReport=%s, idleSince=%s, attached=%t, checking=%t, stopping=%t, pendingCalls=%s",
-		s.sequence, s.revision, lastReport, idleSince, s.client != nil, s.checking, s.stopping, formatActiveCalls(s.activeCalls, now))
+		snap.seq, snap.rev, snap.lastReport, snap.idleSince, snap.attached, snap.checking, snap.stopping, snap.pendingCalls)
 	return b.String()
 }
 
@@ -203,22 +333,37 @@ func (s *liveSession) awaitShutdown(exited <-chan struct{}, force func(error)) {
 	select {
 	case <-exited:
 	case <-timer.C:
-		force(fmt.Errorf("native idle shutdown did not exit within %s", s.shutdownTimeout))
+		s.mu.Lock()
+		logger := s.logger
+		sessionID := s.id
+		timeout := s.shutdownTimeout
+		s.mu.Unlock()
+		emitActivityLogs(logger, sessionID, []activityLog{{
+			level: slog.LevelWarn,
+			msg:   "escalating unresponsive idle shutdown",
+			attrs: []slog.Attr{slog.Duration("shutdown_timeout", timeout)},
+		}})
+		force(fmt.Errorf("native idle shutdown did not exit within %s", timeout))
 	}
 }
 
-func formatActivityTransition(sessionID int64, prev harness.ActivityState, activity harness.Activity) string {
-	var b strings.Builder
-	if prev == "" {
-		fmt.Fprintf(&b, "Pact session %d: activity %s (rev=%d", sessionID, activity.State, activity.Revision)
-	} else {
-		fmt.Fprintf(&b, "Pact session %d: activity %s -> %s (rev=%d", sessionID, prev, activity.State, activity.Revision)
+func activityTransitionLog(prev harness.ActivityState, activity harness.Activity) activityLog {
+	attrs := make([]slog.Attr, 0, 4)
+	if prev != "" {
+		attrs = append(attrs, slog.String("prev_state", string(prev)))
 	}
+	attrs = append(attrs,
+		slog.String("state", string(activity.State)),
+		slog.Uint64("rev", activity.Revision),
+	)
 	if activity.Detail != "" {
-		fmt.Fprintf(&b, ", detail=%s", activity.Detail)
+		attrs = append(attrs, slog.String("detail", activity.Detail))
 	}
-	b.WriteByte(')')
-	return b.String()
+	return activityLog{
+		level: slog.LevelInfo,
+		msg:   "activity transition",
+		attrs: attrs,
+	}
 }
 
 func formatActiveCalls(calls map[uint64]activeCall, now time.Time) string {
@@ -234,14 +379,14 @@ func formatActiveCalls(calls map[uint64]activeCall, now time.Time) string {
 	return fmt.Sprintf("%d [%s]", len(calls), strings.Join(parts, ", "))
 }
 
-func writeSessionLogs(w io.Writer, lines []string) {
-	if len(lines) == 0 {
+func emitActivityLogs(logger *slog.Logger, sessionID int64, entries []activityLog) {
+	if len(entries) == 0 {
 		return
 	}
-	if w == nil {
-		w = os.Stderr
+	if logger == nil {
+		logger = defaultLogger(nil).With("component", "session", "session_id", sessionID)
 	}
-	for _, line := range lines {
-		fmt.Fprintln(w, line)
+	for _, entry := range entries {
+		logger.LogAttrs(context.Background(), entry.level, entry.msg, entry.attrs...)
 	}
 }

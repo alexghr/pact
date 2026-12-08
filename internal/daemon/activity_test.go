@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -463,9 +464,13 @@ func TestIdleShutdownHostCallsAndEscalation(t *testing.T) {
 		t.Fatal("a notification stream or JSON-RPC notification prevented idle shutdown")
 	}
 	var logs bytes.Buffer
+	testLog, err := NewLogger(&logs, slog.LevelInfo, LogFormatText)
+	if err != nil {
+		t.Fatal(err)
+	}
 	current.mu.Lock()
 	current.id = 28
-	current.logWriter = &logs
+	current.logger = testLog.With("component", "session", "session_id", current.id)
 	current.mu.Unlock()
 	report("working")
 	// Partial Stop (fullyIdle=false) keeps working but still logs its detail once.
@@ -549,9 +554,13 @@ func TestIdleShutdownIgnoresPassiveMCPRequests(t *testing.T) {
 	defer cancel()
 
 	var logs bytes.Buffer
+	testLog, err := NewLogger(&logs, slog.LevelInfo, LogFormatText)
+	if err != nil {
+		t.Fatal(err)
+	}
 	current := newLiveSession()
 	current.id = 86
-	current.logWriter = &logs
+	current.logger = testLog.With("component", "session", "session_id", current.id)
 	current.idleTimeout, current.shutdownTimeout = time.Nanosecond, 10*time.Millisecond
 	var sequence uint64
 	report := func(rev uint64, state harness.ActivityState, detail string) harness.Control {

@@ -98,7 +98,7 @@ func TestRecoverExecutionsOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := RecoverExecutions(ctx, store); err != nil {
+	if err := RecoverExecutions(ctx, store, nil); err != nil {
 		t.Fatal(err)
 	}
 

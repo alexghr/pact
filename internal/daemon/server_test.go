@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -47,7 +48,7 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 	if _, _, err := resumeTarget(t.Context(), store, sessions, saved.ID); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {
 		t.Fatalf("resume with unfinished execution = %v, want unconfirmed stop", err)
 	}
-	if _, live, err := provision(t.Context(), store, config.HostConfig{}, config.HostConfig{}, sessions, nil, request{SessionID: saved.ID}, nil); err != nil || live != nil {
+	if _, live, err := provision(t.Context(), store, config.HostConfig{}, config.HostConfig{}, sessions, nil, request{SessionID: saved.ID}, nil, nil); err != nil || live != nil {
 		t.Fatalf("attach with finished liveSession = (%p, %v), want (nil, nil)", live, err)
 	}
 	if err := closedSessionError(t.Context(), store, saved.ID); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {
@@ -115,7 +116,7 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 	// A contender using this runtime directory must leave the listener usable.
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := Serve(ctx, cfg); err == nil {
+	if err := Serve(ctx, cfg, slog.New(slog.DiscardHandler)); err == nil {
 		t.Fatal("second daemon took over a live socket")
 	}
 	for _, id := range []int64{0, 999} {
@@ -330,7 +331,7 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	short, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	if err := Serve(short, cfg); err == nil || !strings.Contains(err.Error(), cfg.DatabasePath) {
+	if err := Serve(short, cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), cfg.DatabasePath) {
 		t.Fatalf("a second daemon must not reconcile this catalogue: %v", err)
 	}
 	item, err := store.InboxItem(ctx, queuedID)
@@ -375,6 +376,11 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 
 func serveTestDaemon(t *testing.T, cfg config.HostConfig) (string, func()) {
 	t.Helper()
+	return serveTestDaemonWithLogger(t, cfg, slog.New(slog.DiscardHandler))
+}
+
+func serveTestDaemonWithLogger(t *testing.T, cfg config.HostConfig, logger *slog.Logger) (string, func()) {
+	t.Helper()
 	socket, err := socketPath(true)
 	if err != nil {
 		t.Fatal(err)
@@ -382,7 +388,7 @@ func serveTestDaemon(t *testing.T, cfg config.HostConfig) (string, func()) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	done := make(chan error, 1)
 	go func() {
-		done <- Serve(ctx, cfg)
+		done <- Serve(ctx, cfg, logger)
 		close(done)
 	}()
 	stop := sync.OnceFunc(func() {

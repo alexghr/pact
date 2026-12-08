@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -778,7 +779,7 @@ func TestInboxClaimErrorAndWorkerOutcomes(t *testing.T) {
 		if err != nil || !ok || item.ID != wid {
 			t.Fatalf("ClaimInbox = (%+v, %v, %v)", item, ok, err)
 		}
-		finishWorkerItem(ctx, store, item.ID, tc.runErr)
+		finishWorkerItem(ctx, store, slog.New(slog.DiscardHandler), state.InboxTargetWorker, item.ID, tc.runErr)
 		if got, err := store.InboxItem(ctx, item.ID); err != nil || got.Status != tc.want || got.Detail != tc.detail {
 			t.Fatalf("finishWorkerItem(%q) = %+v, %v", tc.text, got, err)
 		}
@@ -1163,34 +1164,34 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 
 		if _, _, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
 			Options: &session.Options{Workspace: bobLink, ConfigPath: configPath},
-		}, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+		}, nil, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
 			t.Fatalf("concurrent -w via symlink error = %v, want busy error", err)
 		}
 		if _, _, err := provision(ctx, store, loadedCfg, clientCfg, sessions, &workers, request{
 			Options: &session.Options{Workspace: bobWorkspace, ConfigPath: clientConfigPath},
-		}, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+		}, nil, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
 			t.Fatalf("concurrent -w with client config lacking staff error = %v, want busy error", err)
 		}
 		stoppedID := stoppedSessRecord.ID
 		if _, _, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
 			ResumeID: &stoppedID, ConfigPath: configPath,
-		}, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+		}, nil, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
 			t.Fatalf("cold resume of other bob session error = %v, want busy error", err)
 		}
 		if _, _, err := provision(ctx, store, loadedCfg, clientCfg, sessions, &workers, request{
 			ResumeID: &stoppedID, ConfigPath: clientConfigPath,
-		}, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+		}, nil, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
 			t.Fatalf("cold resume with client config lacking staff error = %v, want busy error", err)
 		}
 		if _, _, err := provision(ctx, store, brokenDaemonCfg, clientCfg, sessions, &workers, request{
 			Options: &session.Options{Workspace: bobWorkspace, ConfigPath: clientConfigPath},
-		}, nil); err == nil {
+		}, nil, nil); err == nil {
 			t.Fatal("provision with unreadable daemon config succeeded, want fail-closed error")
 		}
 		liveID := liveSessRecord.ID
 		gotID, gotLive, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
 			ResumeID: &liveID, ConfigPath: configPath,
-		}, nil)
+		}, nil, nil)
 		if err != nil || gotID != liveID || gotLive != live {
 			t.Fatalf("live reattach via resume = (%d, %p, %v), want (%d, %p, nil)", gotID, gotLive, err, liveID, live)
 		}
@@ -1209,12 +1210,12 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		}
 		if _, _, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
 			Options: &session.Options{Workspace: bobWorkspace, ConfigPath: configPath},
-		}, nil); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
+		}, nil, nil); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
 			t.Fatalf("start -w while bob running error = %v, want running inbox error", err)
 		}
 		if _, _, err := provision(ctx, store, loadedCfg, clientCfg, sessions, &workers, request{
 			ResumeID: &stoppedID, ConfigPath: clientConfigPath,
-		}, nil); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
+		}, nil, nil); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
 			t.Fatalf("resume while bob running with client config lacking staff error = %v, want running inbox error", err)
 		}
 
@@ -1571,7 +1572,7 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 	manualID, _, err := provision(runCtx, store, loadedCfg, loadedCfg, scheduler.sessions, scheduler.workers, request{
 		Options: &session.Options{Workspace: manualWorkspace, Backend: "pi", ConfigPath: configPath},
 		Detach:  true,
-	}, nil)
+	}, nil, nil)
 	scheduler.mu.Unlock()
 	if err != nil {
 		t.Fatalf("provision manual: %v", err)
@@ -1585,7 +1586,7 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 		ResumeID:   &manualID,
 		ConfigPath: configPath,
 		Detach:     true,
-	}, nil)
+	}, nil, nil)
 	scheduler.mu.Unlock()
 	if err != nil || resumedID != manualID {
 		t.Fatalf("provision resume = (%d, %v), want %d", resumedID, err, manualID)
@@ -1609,7 +1610,7 @@ func TestRecentInboxContextNewestFirst(t *testing.T) {
 	}
 
 	// Exclude the 4th item and request the 3 most recent others: expect [5, 3, 2].
-	recent := recentInboxContext(ctx, store, ids[3], 3)
+	recent := recentInboxContext(ctx, store, slog.New(slog.DiscardHandler), ids[3], 3)
 	got := make([]int64, len(recent))
 	for i, item := range recent {
 		got[i] = item.ID

@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/alexghr/pact/internal/docker"
@@ -11,7 +12,10 @@ import (
 
 // RecoverExecutions reconciles unowned runs before daemon admission or resume.
 // The caller holds the catalogue lock, so another Pact daemon cannot own them.
-func RecoverExecutions(ctx context.Context, store *state.Store) error {
+func RecoverExecutions(ctx context.Context, store *state.Store, logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	executions, err := store.UnfinishedExecutions(ctx)
 	if err != nil {
 		return err
@@ -57,6 +61,21 @@ func RecoverExecutions(ctx context.Context, store *state.Store) error {
 		}
 		if err := store.RecoverExecution(ctx, execution.ID, stopped, detail); err != nil {
 			return fmt.Errorf("session %d, execution %d: %w", execution.SessionID, execution.ID, err)
+		}
+		if stopped {
+			logger.Info("recovered unfinished execution",
+				"session_id", execution.SessionID,
+				"execution_id", execution.ID,
+				"status", state.Interrupted,
+				"detail", detail,
+			)
+		} else {
+			logger.Warn("execution stop unconfirmed",
+				"session_id", execution.SessionID,
+				"execution_id", execution.ID,
+				"status", state.StopUnconfirmed,
+				"detail", detail,
+			)
 		}
 	}
 	return nil
