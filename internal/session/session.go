@@ -66,6 +66,7 @@ type Session struct {
 	broker                       *gitbroker.Broker
 	auth                         *pi.HostAuth
 	agyAuth                      *agy.HostAuth
+	mcpCleanup                   func()
 	containerID                  string
 	backendCleanup               func() error
 	dindCleanup                  func() error
@@ -141,10 +142,14 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		}
 		approvalTimeout = int(approvals.Timeout.Seconds())
 	}
-	servers, err := mcpServers(settings.MCP, approvals)
+	if err := prepareOAuthStorage(&settings, s.Record.Workspace); err != nil {
+		return err
+	}
+	servers, mcpCleanup, err := mcpServers(settings, approvals)
 	if err != nil {
 		return err
 	}
+	s.mcpCleanup = mcpCleanup
 	extraNames := slices.Sorted(maps.Keys(s.extraMCP))
 	for _, name := range extraNames {
 		servers = append(servers, hostbridge.Server{Path: "/harness/" + name, Handler: s.extraMCP[name]})
@@ -343,6 +348,9 @@ func (s *Session) Cleanup(runErr error, stopReason state.StopReason) error {
 	}
 	if s.agyAuth != nil {
 		s.agyAuth.Close()
+	}
+	if s.mcpCleanup != nil {
+		s.mcpCleanup()
 	}
 	if s.broker != nil {
 		s.cleanupErr = errors.Join(s.cleanupErr, s.broker.Close())

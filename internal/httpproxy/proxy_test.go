@@ -2,7 +2,6 @@ package httpproxy_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -38,11 +37,10 @@ func TestHostCredentialsAndDestination(t *testing.T) {
 	defer upstream.Close()
 
 	var credentials atomic.Int32
-	proxy, err := httpproxy.NewHTTP(upstream.URL+"/private/mcp?tenant=host", func(context.Context) (http.Header, error) {
-		return http.Header{
-			"Authorization": {fmt.Sprintf("Bearer host-%d", credentials.Add(1))},
-			"X-Api-Key":     {"host-key"},
-		}, nil
+	proxy, err := httpproxy.NewHTTP(upstream.URL+"/private/mcp?tenant=host", func(r *http.Request) error {
+		r.Header.Set("Authorization", fmt.Sprintf("Bearer host-%d", credentials.Add(1)))
+		r.Header.Set("X-Api-Key", "host-key")
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -83,9 +81,9 @@ func TestProxyErrorsDoNotExposeCredentials(t *testing.T) {
 	var calls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
 	defer upstream.Close()
-	checkError := func(endpoint string, headers httpproxy.HeadersFunc) {
+	checkError := func(endpoint string, authenticate httpproxy.Authenticator) {
 		t.Helper()
-		proxy, err := httpproxy.NewHTTP(endpoint, headers)
+		proxy, err := httpproxy.NewHTTP(endpoint, authenticate)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,8 +102,8 @@ func TestProxyErrorsDoNotExposeCredentials(t *testing.T) {
 			t.Fatalf("proxy failure exposed credentials: %s %s (logs %s)", res.Status, body, &logs)
 		}
 	}
-	checkError(upstream.URL, func(context.Context) (http.Header, error) {
-		return nil, errors.New("credential provider failed: secret-value")
+	checkError(upstream.URL, func(*http.Request) error {
+		return errors.New("credential provider failed: secret-value")
 	})
 	if calls.Load() != 0 {
 		t.Fatal("credential failure reached upstream")

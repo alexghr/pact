@@ -3,7 +3,6 @@
 package httpproxy
 
 import (
-	"context"
 	"errors"
 	"io"
 	"log"
@@ -12,21 +11,20 @@ import (
 	"net/url"
 )
 
-// HeadersFunc supplies host-owned headers for each upstream request. It may be
-// called concurrently and must return headers that remain unchanged while the
-// request is being prepared. A failure prevents the request from reaching the
+// Authenticator applies host credentials to an outgoing request. It may be
+// called concurrently. A failure prevents the request from reaching the
 // upstream; its error text is never returned to the client or logged.
-type HeadersFunc func(context.Context) (http.Header, error)
+type Authenticator func(*http.Request) error
 
 // NewHTTP forwards to the exact endpoint, including its path and query. Incoming
 // URLs cannot change that destination. Credentials belong in headers, not URL
-// userinfo. A nil headers callback is valid for an unauthenticated upstream.
+// userinfo. A nil authenticator is valid for an unauthenticated upstream.
 //
 // Client authorization and cookies are removed before host headers are applied.
 // Other end-to-end headers and bodies pass through, including streaming replies.
 // The upstream is trusted not to reflect credentials in its responses; response
 // payloads are not inspected or redacted.
-func NewHTTP(endpoint string, headers HeadersFunc) (http.Handler, error) {
+func NewHTTP(endpoint string, authenticate Authenticator) (http.Handler, error) {
 	target, err := url.Parse(endpoint)
 	if err != nil || target.Hostname() == "" ||
 		(target.Scheme != "http" && target.Scheme != "https") ||
@@ -43,7 +41,7 @@ func NewHTTP(endpoint string, headers HeadersFunc) (http.Handler, error) {
 			r.Out.Header.Del("Proxy-Authorization")
 			r.Out.Header.Del("Cookie")
 		},
-		Transport:     &credentialTransport{headers: headers},
+		Transport:     &credentialTransport{authenticate: authenticate},
 		FlushInterval: -1,
 		// Transport errors can contain credential-provider errors or URL queries.
 		ErrorLog: log.New(io.Discard, "", 0),
@@ -54,24 +52,17 @@ func NewHTTP(endpoint string, headers HeadersFunc) (http.Handler, error) {
 }
 
 type credentialTransport struct {
-	headers HeadersFunc
+	authenticate Authenticator
 }
 
 func (t *credentialTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if t.headers != nil {
-		headers, err := t.headers(r.Context())
-		if err != nil {
+	if t.authenticate != nil {
+		r = r.Clone(r.Context())
+		if err := t.authenticate(r); err != nil {
 			if r.Body != nil {
 				_ = r.Body.Close()
 			}
 			return nil, err
-		}
-		r = r.Clone(r.Context())
-		for name, values := range headers {
-			r.Header.Del(name)
-			for _, value := range values {
-				r.Header.Add(name, value)
-			}
 		}
 	}
 	return http.DefaultTransport.RoundTrip(r)

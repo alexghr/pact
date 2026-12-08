@@ -30,29 +30,32 @@ func TestWorkspaceRootLayout(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
-		name, workspaceRoot, databasePath, harnessStateRoot string
-		defaultHarness                                      harness.Name
-		configFile, wantError                               string
+		name, workspaceRoot, databasePath, harnessStateRoot, oauthDir string
+		defaultHarness                                                harness.Name
+		configFile, wantError                                         string
 	}{
-		{"first launch", "../new/workspaces", "../state/store.sqlite", "../state/harness", "", "config.yaml", ""},
-		{"relative paths", "managed", "state/store.sqlite", "state/harness", "agy", "config.yaml", ""},
-		{"sibling with shared prefix", "../workspaces", "../workspaces-state/store.sqlite", "../workspaces-harness", "pi", "config.yaml", ""},
-		{"nested database", "../workspaces", "../workspaces/new/store.sqlite", "../state/harness", "", "config.yaml", "must not contain databasePath"},
-		{"database equals root", "../workspaces", "../workspaces", "../state/harness", "", "config.yaml", "must not contain databasePath"},
-		{"nested harness state", "../workspaces", "../state/store.sqlite", "../workspaces/harness", "", "config.yaml", "must not contain harnessStateRoot"},
-		{"harness state symlink", "../workspaces", "../state/store.sqlite", "../database-link/harness", "", "config.yaml", "must not contain harnessStateRoot"},
-		{"invalid default harness", "../new/workspaces", "../state/store.sqlite", "../state/harness", "codex", "config.yaml", "invalid defaultHarness"},
-		{"config directory", ".", "../state/store.sqlite", "../state/harness", "", "config.yaml", "must not contain config directory"},
-		{"root symlink", "../config-link", "../state/store.sqlite", "../state/harness", "", "config.yaml", "must not contain config directory"},
-		{"database parent symlink", "../workspaces", "../database-link/store.sqlite", "../state/harness", "", "config.yaml", "must not contain databasePath"},
-		{"config file symlink", "../workspaces", "../state/store.sqlite", "../state/harness", "", "linked.yaml", "must not contain config file"},
-		{"dangling root symlink", "../dangling", "../state/store.sqlite", "../state/harness", "", "config.yaml", "resolve workspaceRoot"},
+		{"first launch", "../new/workspaces", "../state/store.sqlite", "../state/harness", "../state/mcp-oauth", "", "config.yaml", ""},
+		{"relative paths", "managed", "state/store.sqlite", "state/harness", "state/mcp-oauth", "agy", "config.yaml", ""},
+		{"sibling with shared prefix", "../workspaces", "../workspaces-state/store.sqlite", "../workspaces-harness", "../workspaces-oauth", "pi", "config.yaml", ""},
+		{"nested database", "../workspaces", "../workspaces/new/store.sqlite", "../state/harness", "../state/mcp-oauth", "", "config.yaml", "must not contain databasePath"},
+		{"database equals root", "../workspaces", "../workspaces", "../state/harness", "../state/mcp-oauth", "", "config.yaml", "must not contain databasePath"},
+		{"nested harness state", "../workspaces", "../state/store.sqlite", "../workspaces/harness", "../state/mcp-oauth", "", "config.yaml", "must not contain harnessStateRoot"},
+		{"harness state symlink", "../workspaces", "../state/store.sqlite", "../database-link/harness", "../state/mcp-oauth", "", "config.yaml", "must not contain harnessStateRoot"},
+		{"nested oauth dir", "../workspaces", "../state/store.sqlite", "../state/harness", "../workspaces/mcp-oauth", "", "config.yaml", "must not contain oauthDir"},
+		{"oauth dir symlink", "../workspaces", "../state/store.sqlite", "../state/harness", "../database-link/mcp-oauth", "", "config.yaml", "must not contain oauthDir"},
+		{"invalid default harness", "../new/workspaces", "../state/store.sqlite", "../state/harness", "../state/mcp-oauth", "codex", "config.yaml", "invalid defaultHarness"},
+		{"config directory", ".", "../state/store.sqlite", "../state/harness", "../state/mcp-oauth", "", "config.yaml", "must not contain config directory"},
+		{"root symlink", "../config-link", "../state/store.sqlite", "../state/harness", "../state/mcp-oauth", "", "config.yaml", "must not contain config directory"},
+		{"database parent symlink", "../workspaces", "../database-link/store.sqlite", "../state/harness", "../state/mcp-oauth", "", "config.yaml", "must not contain databasePath"},
+		{"config file symlink", "../workspaces", "../state/store.sqlite", "../state/harness", "../state/mcp-oauth", "", "linked.yaml", "must not contain config file"},
+		{"dangling root symlink", "../dangling", "../state/store.sqlite", "../state/harness", "../state/mcp-oauth", "", "config.yaml", "resolve workspaceRoot"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := HostConfig{
 				DatabasePath:     tt.databasePath,
 				WorkspaceRoot:    tt.workspaceRoot,
 				HarnessStateRoot: tt.harnessStateRoot,
+				OAuthDir:         tt.oauthDir,
 				DefaultHarness:   tt.defaultHarness,
 			}
 			data, err := yaml.Dump(cfg)
@@ -77,6 +80,7 @@ func TestWorkspaceRootLayout(t *testing.T) {
 			if loaded.DatabasePath != filepath.Join(configDir, tt.databasePath) ||
 				loaded.WorkspaceRoot != filepath.Join(configDir, tt.workspaceRoot) ||
 				loaded.HarnessStateRoot != filepath.Join(configDir, tt.harnessStateRoot) ||
+				loaded.OAuthDir != filepath.Join(configDir, tt.oauthDir) ||
 				loaded.DefaultHarness != tt.defaultHarness {
 				t.Fatalf("paths did not resolve against config directory: %+v", loaded)
 			}
@@ -97,6 +101,10 @@ func TestWorkspaceRootLayout(t *testing.T) {
 		want := filepath.Join(stateHome, "pact", "harness")
 		if loaded.HarnessStateRoot != want {
 			t.Fatalf("HarnessStateRoot = %q, want %q", loaded.HarnessStateRoot, want)
+		}
+		wantOAuth := filepath.Join(stateHome, "pact", "mcp-oauth")
+		if loaded.OAuthDir != wantOAuth {
+			t.Fatalf("OAuthDir = %q, want %q", loaded.OAuthDir, wantOAuth)
 		}
 		if loaded.Chief != nil {
 			t.Fatalf("Chief = %+v, want nil", loaded.Chief)
@@ -643,6 +651,17 @@ mcp:
     tokenFile: forgejo-token
     allowedTools:
       - '^(get|list)_.*$'
+  linear:
+    url: https://mcp.linear.app/mcp
+    oauth:
+      clientId: linear-client
+      clientSecretFile: linear-secret
+      callbackPort: 8767
+      scopes:
+        - read
+      clientInfo:
+        name: custom-pact
+        version: 2.0.0
 `
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
@@ -665,6 +684,28 @@ mcp:
 		}
 		if got := loaded.MCP["forgejo"].TokenFile; got != filepath.Join(configDir, "forgejo-token") {
 			t.Fatalf("MCP[forgejo].TokenFile = %q", got)
+		}
+		linear := loaded.MCP["linear"]
+		if linear.OAuth == nil || linear.OAuth.ClientID != "linear-client" ||
+			linear.OAuth.ClientSecretFile != filepath.Join(configDir, "linear-secret") ||
+			linear.OAuth.CallbackPort != 8767 ||
+			len(linear.OAuth.Scopes) != 1 || linear.OAuth.Scopes[0] != "read" ||
+			linear.OAuth.ClientInfo.Name != "custom-pact" || linear.OAuth.ClientInfo.Version != "2.0.0" {
+			t.Fatalf("MCP[linear].OAuth = %+v", linear.OAuth)
+		}
+	})
+
+	t.Run("invalid mcp server names rejected", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		for _, bad := range []string{"../escape", "a/b", "has space", ".hidden"} {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			raw := "mcp:\n  " + `"` + bad + `"` + ":\n    url: https://mcp.example.com/mcp\n"
+			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "invalid mcp server name") {
+				t.Fatalf("Load() for %q error = %v, want invalid mcp server name", bad, err)
+			}
 		}
 	})
 

@@ -237,7 +237,7 @@ for all sessions, `--status STATUS` (repeatable or comma-separated) to filter by
 The catalogue defaults to `~/.local/state/pact/store.sqlite`; managed workspaces
 default to `~/.local/state/pact/workspaces/`. `XDG_STATE_HOME` overrides
 `~/.local/state`.
-Set `databasePath`, `workspaceRoot`, `harnessStateRoot`, and optional
+Set `databasePath`, `workspaceRoot`, `harnessStateRoot`, `oauthDir`, and optional
 `defaultHarness` (`"pi"` or `"agy"`) in `~/.config/pact/config.yaml`
 (or the file selected by `pact --config PATH daemon`) to choose other locations
 and defaults:
@@ -246,13 +246,15 @@ and defaults:
 databasePath: ~/.local/state/pact/store.sqlite
 workspaceRoot: ~/.local/state/pact/workspaces
 harnessStateRoot: ~/.local/state/pact/harness
+oauthDir: ~/.local/state/pact/mcp-oauth
 defaultHarness: pi
 ```
 
 Relative paths resolve against the config directory. The managed workspace root
-must not contain the database, harness state root, or Pact config. For `-w PATH`, you choose everything
-exposed to the agent; Pact does not check for host config or credential files
-inside that directory.
+must not contain the database, harness state root, OAuth grant directory, or
+Pact config. For `-w PATH`, you choose everything exposed to the agent, except
+that workspaces are rejected if they contain `oauthDir` when OAuth MCP servers
+are configured.
 
 The daemon selects storage locations at startup. Start clients with the same
 config, or another config with matching `databasePath` and `workspaceRoot`.
@@ -343,9 +345,14 @@ is safe to repeat and requires no restart.
 ## MCP
 
 Configure MCP forwarding with named entries under `mcp` in your Pact config. See
-[the MCP bridge documentation](docs/mcp-bridge.md) for endpoints, credentials, and
-tool permission regexes. Use `allowedTools` for automatic allowance and
-`approvalTools` for per-call decisions from an external service over a host Unix
-socket. Other tool calls are denied.
+[the MCP bridge documentation](docs/mcp-bridge.md) for endpoints, credentials
+(`oauth`, `token`, or `tokenFile`), and tool permission regexes. For OAuth MCP
+servers, run `pact mcp login [--config PATH] NAME` on the host (and
+`pact mcp status` or `pact mcp logout NAME` to inspect or remove local grants):
+grants are stored host-only under `oauthDir` (default `~/.local/state/pact/mcp-oauth`),
+refresh automatically on the host, and take effect immediately in running
+sessions without entering containers. Use `allowedTools` for automatic allowance
+and `approvalTools` for per-call decisions from an external service over a host
+Unix socket. Other tool calls are denied.
 
 See [the approval protocol](docs/approval-protocol.md) for setup.

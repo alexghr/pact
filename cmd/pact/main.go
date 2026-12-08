@@ -49,6 +49,8 @@ func run(ctx context.Context, args []string) error {
 			return attachSession(ctx, args[1:])
 		case "setup":
 			return setupHarness(ctx, args[1:])
+		case "mcp":
+			return manageMCP(ctx, args[1:])
 		case "help", "-help", "--help", "-h":
 			printUsage(os.Stderr,
 				daemonUsage,
@@ -65,6 +67,9 @@ func run(ctx context.Context, args []string) error {
 				enableInboxUsage,
 				pauseInboxUsage,
 				retryInboxUsage,
+				mcpLoginUsage,
+				mcpLogoutUsage,
+				mcpStatusUsage,
 				approvalUsage,
 			)
 			return nil

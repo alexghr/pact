@@ -36,12 +36,13 @@ func TestMCPTokenRotationAndFailure(t *testing.T) {
 		}
 	}
 	writeToken("first\n")
-	servers, err := mcpServers(map[string]config.MCPServer{"example": {
+	servers, cleanup, err := mcpServers(config.HostConfig{MCP: map[string]config.MCPServer{"example": {
 		URL: upstream.URL, TokenFile: tokenFile, AllowedTools: []string{"^get_issue$"},
-	}}, nil)
+	}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cleanup()
 	proxy := httptest.NewServer(servers[0].Handler)
 	defer proxy.Close()
 	request := func(want int) {
@@ -71,8 +72,54 @@ func TestMCPTokenRotationAndFailure(t *testing.T) {
 	request(http.StatusNoContent)
 	writeToken("\n")
 	request(http.StatusBadGateway)
+	writeToken("bad\ntoken")
+	request(http.StatusBadGateway)
 	if len(authorizations) != 2 || authorizations[0] != "Bearer first" || authorizations[1] != "Bearer second" {
 		t.Fatalf("unexpected upstream authorizations: %v", authorizations)
+	}
+
+	// Auth precedence: oauth -> token -> tokenFile -> unauthenticated.
+	oauthDir := t.TempDir()
+	grantJSON := `{"endpoint":"` + upstream.URL + `","boundScopes":null,"clientId":"cid","tokenUrl":"` + upstream.URL + `/token","token":{"access_token":"oauth-tok","token_type":"Bearer"}}`
+	if err := os.WriteFile(filepath.Join(oauthDir, "example.json"), []byte(grantJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name   string
+		server config.MCPServer
+		want   string
+	}{
+		{
+			name:   "oauth beats token and tokenFile",
+			server: config.MCPServer{URL: upstream.URL, OAuth: &config.MCPOAuth{}, Token: "literal", TokenFile: filepath.Join(t.TempDir(), "missing")},
+			want:   "Bearer oauth-tok",
+		},
+		{
+			name:   "token beats missing tokenFile",
+			server: config.MCPServer{URL: upstream.URL, Token: "literal", TokenFile: filepath.Join(t.TempDir(), "missing")},
+			want:   "Bearer literal",
+		},
+		{
+			name:   "unauthenticated server omits Authorization",
+			server: config.MCPServer{URL: upstream.URL},
+			want:   "",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			servers, closeServers, err := mcpServers(config.HostConfig{
+				OAuthDir: oauthDir,
+				MCP:      map[string]config.MCPServer{"example": tt.server},
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeServers()
+			response := httptest.NewRecorder()
+			servers[0].Handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+			if response.Code != http.StatusNoContent || authorizations[len(authorizations)-1] != tt.want {
+				t.Fatalf("got status %d auth %q, want 204 %q", response.Code, authorizations[len(authorizations)-1], tt.want)
+			}
+		})
 	}
 }
 
@@ -125,12 +172,13 @@ func TestMCPToolPermissions(t *testing.T) {
 		{name: "non-string name", policy: []string{".*"}, body: `{"method":"tools/call","params":{"name":123}}`, status: http.StatusBadRequest},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			servers, err := mcpServers(map[string]config.MCPServer{"example": {
+			servers, cleanup, err := mcpServers(config.HostConfig{MCP: map[string]config.MCPServer{"example": {
 				URL: upstream.URL, Token: "host-token", AllowedTools: tt.policy,
-			}}, nil)
+			}}}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer cleanup()
 			method := tt.method
 			if method == "" {
 				method = http.MethodPost
@@ -173,9 +221,9 @@ func TestMCPInvalidToolPolicy(t *testing.T) {
 		{approval: []string{"["}, error: "approvalTools[0]"},
 		{approval: []string{".*"}, error: "approvalTools requires approvals.socket"},
 	} {
-		_, err := mcpServers(map[string]config.MCPServer{"example": {
+		_, _, err := mcpServers(config.HostConfig{MCP: map[string]config.MCPServer{"example": {
 			URL: "http://127.0.0.1/mcp", Token: "host-token", AllowedTools: tt.allowed, ApprovalTools: tt.approval,
-		}}, nil)
+		}}}, nil)
 		if err == nil || !strings.Contains(err.Error(), "mcp.example: "+tt.error) {
 			t.Fatalf("invalid policy did not fail with config context: %v", err)
 		}
@@ -251,12 +299,13 @@ func TestMCPApprovals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		servers, err := mcpServers(map[string]config.MCPServer{"forgejo": {
+		servers, cleanup, err := mcpServers(config.HostConfig{MCP: map[string]config.MCPServer{"forgejo": {
 			URL: upstream.URL, Token: "host-secret", AllowedTools: []string{"^get_", "^create_overlap$"}, ApprovalTools: []string{"^create_"},
-		}}, client)
+		}}}, client)
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(cleanup)
 		return servers[0].Handler
 	}
 	proxy := newProxy(settings)
@@ -428,5 +477,68 @@ func TestMCPApprovals(t *testing.T) {
 	response := invoke(ctx, newProxy(settings), call("create_issue"))
 	if w := awaitResponse(response); w.Code != http.StatusServiceUnavailable || upstreamCalls.Load() != before {
 		t.Fatal("unavailable approval service allowed a call")
+	}
+}
+
+func TestOAuthStorageOutsideWorkspace(t *testing.T) {
+	workspace, host := t.TempDir(), t.TempDir()
+	linkToHost := filepath.Join(workspace, "storage")
+	if err := os.Symlink(host, linkToHost); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.HostConfig{
+		OAuthDir: linkToHost,
+		MCP:      map[string]config.MCPServer{"example": {OAuth: &config.MCPOAuth{}}},
+	}
+	if err := prepareOAuthStorage(&cfg, workspace); err != nil {
+		t.Fatal(err)
+	}
+	// Replacing an agent-owned symlink must not redirect future credential I/O.
+	if err := os.Remove(linkToHost); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(workspace, linkToHost); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.OAuthDir, "grant"), []byte("host credential"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(host, "grant")); err != nil {
+		t.Fatalf("credential write left the pinned host directory: %v", err)
+	}
+
+	// Non-existent oauthDir outside workspace is allowed so sessions can start
+	// before pact mcp login and pick up grants on the next request.
+	cfg.OAuthDir = filepath.Join(host, "not-yet-created")
+	if err := prepareOAuthStorage(&cfg, workspace); err != nil {
+		t.Fatalf("non-existent host oauthDir rejected: %v", err)
+	}
+
+	// Workspaces containing oauthDir (directly, nested, non-existent, or via symlink) are rejected.
+	linkIntoWorkspace := filepath.Join(host, "escape")
+	if err := os.Symlink(workspace, linkIntoWorkspace); err != nil {
+		t.Fatal(err)
+	}
+	for _, badDir := range []string{
+		workspace,
+		filepath.Join(workspace, "mcp-oauth"),
+		linkToHost,
+		linkIntoWorkspace,
+		filepath.Join(linkIntoWorkspace, "mcp-oauth"),
+	} {
+		cfg.OAuthDir = badDir
+		if err := prepareOAuthStorage(&cfg, workspace); err == nil {
+			t.Fatalf("workspace-contained OAuth directory %q was accepted", badDir)
+		}
+	}
+
+	// Servers without OAuth skip the boundary check.
+	nonOAuthCfg := config.HostConfig{
+		OAuthDir: workspace,
+		MCP:      map[string]config.MCPServer{"example": {URL: "http://127.0.0.1/mcp", Token: "tok"}},
+	}
+	if err := prepareOAuthStorage(&nonOAuthCfg, workspace); err != nil {
+		t.Fatalf("non-OAuth MCP server rejected: %v", err)
 	}
 }

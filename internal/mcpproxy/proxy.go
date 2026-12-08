@@ -25,7 +25,7 @@ type Policy struct {
 // New forwards Streamable HTTP MCP with a deny-by-default tool allow-list.
 // Patterns use Go regexp syntax and match against the upstream tool name.
 // Non-tool messages and streaming responses pass through without filtering.
-func New(endpoint string, headers httpproxy.HeadersFunc, policy Policy) (http.Handler, error) {
+func New(endpoint string, authenticate httpproxy.Authenticator, policy Policy) (http.Handler, error) {
 	allowed, err := compilePatterns("allowedTools", policy.AllowedTools)
 	if err != nil {
 		return nil, err
@@ -37,7 +37,7 @@ func New(endpoint string, headers httpproxy.HeadersFunc, policy Policy) (http.Ha
 	if len(approval) != 0 && policy.Approve == nil {
 		return nil, errors.New("approvalTools requires approvals.socket")
 	}
-	proxy, err := httpproxy.NewHTTP(endpoint, headers)
+	proxy, err := httpproxy.NewHTTP(endpoint, authenticate)
 	if err != nil {
 		return nil, fmt.Errorf("url: %w", err)
 	}

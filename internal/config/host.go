@@ -26,6 +26,7 @@ type HostConfig struct {
 	DatabasePath     string               `yaml:"databasePath,omitempty"`
 	WorkspaceRoot    string               `yaml:"workspaceRoot,omitempty"`
 	HarnessStateRoot string               `yaml:"harnessStateRoot,omitempty"`
+	OAuthDir         string               `yaml:"oauthDir,omitempty"`
 	DefaultHarness   harness.Name         `yaml:"defaultHarness,omitempty"`
 	Path             string               `yaml:"-"`
 }
@@ -69,11 +70,26 @@ type Staff struct {
 }
 
 type MCPServer struct {
-	URL           string   `yaml:"url"`
-	Token         string   `yaml:"token,omitempty"`
-	TokenFile     string   `yaml:"tokenFile,omitempty"`
-	AllowedTools  []string `yaml:"allowedTools,omitempty"`
-	ApprovalTools []string `yaml:"approvalTools,omitempty"`
+	URL           string    `yaml:"url"`
+	Token         string    `yaml:"token,omitempty"`
+	TokenFile     string    `yaml:"tokenFile,omitempty"`
+	OAuth         *MCPOAuth `yaml:"oauth,omitempty"`
+	AllowedTools  []string  `yaml:"allowedTools,omitempty"`
+	ApprovalTools []string  `yaml:"approvalTools,omitempty"`
+}
+
+type MCPOAuth struct {
+	ClientInfo       MCPClientInfo `yaml:"clientInfo,omitempty"`
+	ClientID         string        `yaml:"clientId,omitempty"`
+	ClientSecret     string        `yaml:"clientSecret,omitempty"`
+	ClientSecretFile string        `yaml:"clientSecretFile,omitempty"`
+	CallbackPort     int           `yaml:"callbackPort,omitempty"`
+	Scopes           []string      `yaml:"scopes,omitempty"`
+}
+
+type MCPClientInfo struct {
+	Name    string `yaml:"name,omitempty"`
+	Version string `yaml:"version,omitempty"`
 }
 
 type Approvals struct {
@@ -172,16 +188,22 @@ func Load(path string) (HostConfig, error) {
 			return HostConfig{}, fmt.Errorf("resolve approvals.socket: %w", err)
 		}
 	}
-	for name, server := range cfg.MCP {
-		if name == "pact_chief" {
-			return HostConfig{}, errors.New("mcp.pact_chief is reserved")
+	for _, name := range slices.Sorted(maps.Keys(cfg.MCP)) {
+		if err := ValidateMCPName(name); err != nil {
+			return HostConfig{}, err
 		}
-		if server.TokenFile == "" {
-			continue
+		server := cfg.MCP[name]
+		if server.TokenFile != "" {
+			server.TokenFile, err = resolvePath(path, server.TokenFile)
+			if err != nil {
+				return HostConfig{}, fmt.Errorf("resolve mcp.%s.tokenFile: %w", name, err)
+			}
 		}
-		server.TokenFile, err = resolvePath(path, server.TokenFile)
-		if err != nil {
-			return HostConfig{}, fmt.Errorf("resolve mcp.%s.tokenFile: %w", name, err)
+		if server.OAuth != nil && server.OAuth.ClientSecretFile != "" {
+			server.OAuth.ClientSecretFile, err = resolvePath(path, server.OAuth.ClientSecretFile)
+			if err != nil {
+				return HostConfig{}, fmt.Errorf("resolve mcp.%s.oauth.clientSecretFile: %w", name, err)
+			}
 		}
 		cfg.MCP[name] = server
 	}
@@ -218,7 +240,7 @@ func Load(path string) (HostConfig, error) {
 		}
 	}
 
-	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" || cfg.HarnessStateRoot == "" {
+	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" || cfg.HarnessStateRoot == "" || cfg.OAuthDir == "" {
 		dir, err := defaultStateDir()
 		if err != nil {
 			return HostConfig{}, err
@@ -232,6 +254,9 @@ func Load(path string) (HostConfig, error) {
 		if cfg.HarnessStateRoot == "" {
 			cfg.HarnessStateRoot = filepath.Join(dir, "harness")
 		}
+		if cfg.OAuthDir == "" {
+			cfg.OAuthDir = filepath.Join(dir, "mcp-oauth")
+		}
 	}
 	for _, setting := range []struct {
 		name  string
@@ -240,6 +265,7 @@ func Load(path string) (HostConfig, error) {
 		{"databasePath", &cfg.DatabasePath},
 		{"workspaceRoot", &cfg.WorkspaceRoot},
 		{"harnessStateRoot", &cfg.HarnessStateRoot},
+		{"oauthDir", &cfg.OAuthDir},
 	} {
 		*setting.value, err = resolvePath(path, *setting.value)
 		if err != nil {
@@ -374,6 +400,25 @@ func applyProfileDefaults(overrideHarness harness.Name, model, effort string, pr
 	return overrideHarness, model, effort
 }
 
+// ValidateMCPName reports whether name is a valid, non-reserved MCP server
+// identifier (ASCII letters, digits, '-' or '_').
+func ValidateMCPName(name string) error {
+	if name == "pact_chief" {
+		return errors.New("mcp.pact_chief is reserved")
+	}
+	if name == "" {
+		return fmt.Errorf("invalid mcp server name %q (expected ASCII letters, digits, '-' or '_')", name)
+	}
+	for i := range len(name) {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '_' {
+			return fmt.Errorf("invalid mcp server name %q (expected ASCII letters, digits, '-' or '_')", name)
+		}
+	}
+	return nil
+}
+
 // ValidateStaffName reports whether name is a valid, non-reserved staff
 // identifier (ASCII letters, digits, '-' or '_', starting with an ASCII letter
 // or digit, and not matching the built-in targets "chief", "worker", or "human").
@@ -442,6 +487,7 @@ func (cfg HostConfig) validatePaths(configPath string) error {
 	for _, target := range []struct{ name, path string }{
 		{"databasePath", cfg.DatabasePath},
 		{"harnessStateRoot", cfg.HarnessStateRoot},
+		{"oauthDir", cfg.OAuthDir},
 		{"config directory", filepath.Dir(configPath)},
 		{"config file", configPath},
 	} {

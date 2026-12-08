@@ -5,10 +5,9 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"net/http"
-	"os"
+	"maps"
+	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/alexghr/pact/internal/approval"
 	"github.com/alexghr/pact/internal/config"
@@ -16,54 +15,69 @@ import (
 	"github.com/alexghr/pact/internal/mcpproxy"
 )
 
-func mcpServers(settings map[string]config.MCPServer, approvals *approval.Client) ([]hostbridge.Server, error) {
-	names := make([]string, 0, len(settings))
-	for name := range settings {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+func mcpServers(cfg config.HostConfig, approvals *approval.Client) ([]hostbridge.Server, func(), error) {
+	names := slices.Sorted(maps.Keys(cfg.MCP))
 	servers := make([]hostbridge.Server, 0, len(names))
+	closers := make([]func(), 0, len(names))
+	closeAll := func() {
+		for _, closeFn := range closers {
+			closeFn()
+		}
+	}
 	for _, name := range names {
-		proxy, err := mcpProxy(name, settings[name], approvals)
+		server := cfg.MCP[name]
+		authenticate, closeAuth, err := mcpproxy.NewAuthenticator(cfg, name)
 		if err != nil {
-			return nil, fmt.Errorf("mcp.%s: %w", name, err)
+			closeAll()
+			return nil, nil, fmt.Errorf("mcp.%s: %w", name, err)
+		}
+		closers = append(closers, closeAuth)
+
+		policy := mcpproxy.Policy{AllowedTools: server.AllowedTools, ApprovalTools: server.ApprovalTools}
+		if approvals != nil {
+			policy.Approve = func(ctx context.Context, tool string, arguments jsontext.Value, rule string) (bool, error) {
+				return approvals.Approve(ctx, approval.ToolCall{Server: name, Tool: tool, Arguments: arguments, Rule: rule})
+			}
+		}
+		proxy, err := mcpproxy.New(server.URL, authenticate, policy)
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("mcp.%s: %w", name, err)
 		}
 		servers = append(servers, hostbridge.Server{Path: "/mcp/" + name, Handler: proxy})
 	}
-	return servers, nil
+	return servers, closeAll, nil
 }
 
-func mcpProxy(name string, server config.MCPServer, approvals *approval.Client) (http.Handler, error) {
-	if (server.Token == "") == (server.TokenFile == "") {
-		return nil, errors.New("requires exactly one of token or tokenFile")
-	}
-	headers := func(context.Context) (http.Header, error) {
-		token := server.Token
-		if server.TokenFile != "" {
-			data, err := os.ReadFile(server.TokenFile)
-			if err != nil {
-				return nil, errors.New("cannot read tokenFile")
-			}
-			token = string(data)
-		}
-		token = strings.TrimSpace(token)
-		if token == "" || strings.ContainsAny(token, "\r\n") {
-			return nil, errors.New("token must be nonempty and contain no line breaks")
-		}
-		return http.Header{"Authorization": {"Bearer " + token}}, nil
-	}
-	policy := mcpproxy.Policy{AllowedTools: server.AllowedTools, ApprovalTools: server.ApprovalTools}
-	if approvals != nil {
-		policy.Approve = func(ctx context.Context, tool string, arguments jsontext.Value, rule string) (bool, error) {
-			return approvals.Approve(ctx, approval.ToolCall{Server: name, Tool: tool, Arguments: arguments, Rule: rule})
+// prepareOAuthStorage enforces the explicit -w workspace boundary at session
+// start and pins cfg.OAuthDir to its canonical host path before authenticators
+// open grant or lock files.
+func prepareOAuthStorage(cfg *config.HostConfig, workspace string) error {
+	hasOAuth := false
+	for _, server := range cfg.MCP {
+		if server.OAuth != nil {
+			hasOAuth = true
+			break
 		}
 	}
-	proxy, err := mcpproxy.New(server.URL, headers, policy)
+	if !hasOAuth {
+		return nil
+	}
+	if cfg.OAuthDir == "" {
+		return errors.New("oauthDir is required for OAuth MCP servers")
+	}
+	root, err := config.CanonicalPath(workspace)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("resolve workspace: %w", err)
 	}
-	if _, err := headers(context.Background()); err != nil {
-		return nil, err
+	dir, err := config.CanonicalPath(cfg.OAuthDir)
+	if err != nil {
+		return fmt.Errorf("resolve oauthDir: %w", err)
 	}
-	return proxy, nil
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || rel == "." || filepath.IsLocal(rel) {
+		return errors.New("OAuth credentials must be outside the mounted workspace")
+	}
+	cfg.OAuthDir = dir
+	return nil
 }

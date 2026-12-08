@@ -16,15 +16,82 @@ mcp:
     allowedTools:
       - '^get_.*$'
       - '^list_.*$'
+  linear:
+    url: https://mcp.linear.app/mcp
+    oauth: {}
+    allowedTools:
+      - '^list_.*$'
 ```
 
 `url` is the complete MCP endpoint, rather than a web or REST API URL.
-Specify exactly one of `token` (the literal bearer token) or `tokenFile`.
-Relative file paths resolve against the config directory; `~/` resolves against
-the host user's home directory. Whitespace around tokens is trimmed. The file
-is checked at startup and read again on every request to support token rotation.
-Credentials remain in the host proxy and are not passed to the container.
-Keep the config and token file outside the mounted workspace.
+Authentication selects `oauth`, `token` (a literal bearer token), or `tokenFile`
+in that order; omitting all three forwards requests without an `Authorization`
+header. Relative file paths (`tokenFile`, `oauth.clientSecretFile`) resolve
+against the config directory; `~/` resolves against the host user's home
+directory. Whitespace around tokens and client secrets is trimmed, and line
+breaks are rejected. `tokenFile` is checked at startup and read again on every
+request to support token rotation. Credentials remain in the host proxy and are
+not passed to the container. Keep the config, token files, and OAuth grant
+directory outside the mounted workspace.
+
+### OAuth MCP servers
+
+Add an `oauth` block to configure host-side OAuth 2.1 authorization code + PKCE
+(`S256`) for a remote Streamable HTTP MCP server:
+
+```yaml
+mcp:
+  example:
+    url: https://mcp.example.com/mcp
+    oauth:
+      clientId: my-client-id          # optional; omit for Dynamic Client Registration
+      clientSecretFile: example-secret # optional; mutually exclusive with clientSecret
+      callbackPort: 8766              # optional; redirect URI port (default 8766)
+      scopes:                         # optional; overrides discovered scopes
+        - read
+      clientInfo:                     # optional; sent during discovery initialize probe
+        name: pact
+        version: 1.0.0
+    allowedTools:
+      - '^list_.*$'
+```
+
+Sign in, inspect status, or remove a local grant on the host:
+
+```sh
+pact mcp login [--config PATH] example
+pact mcp status [--config PATH] [example]
+pact mcp logout [--config PATH] example
+```
+
+`pact mcp login` discovers Protected Resource Metadata (RFC 9728) and
+Authorization Server Metadata (RFC 8414), performs Dynamic Client Registration
+(RFC 7591) unless `clientId` is set, and prints the authorization URL. Open the
+URL in any browser, approve consent, and paste the final `http://127.0.0.1:<port>/callback?...`
+URL from the address bar into the terminal (no local HTTP port is opened, so the
+flow works identically over SSH and on headless daemon hosts).
+
+Grants are stored on the host at `<oauthDir>/<name>.json` (default
+`~/.local/state/pact/mcp-oauth/<name>.json`, mode `0700` directory and `0600`
+atomic temp-file writes, refusing symlinks via `O_NOFOLLOW`). Each grant binds
+the server's `url`, configured `clientId`, and `scopes`: changing any of those
+requires running `pact mcp login` again, while moving `config.yaml` or changing
+`callbackPort`/`clientInfo` keeps the existing grant valid. File-backed
+`clientSecretFile` secrets are read dynamically on login and refresh rather than
+copied into the grant file.
+
+Running sessions read the grant per request so `pact mcp login` and
+`pact mcp logout` take effect immediately. Valid tokens are served without
+taking an exclusive lock; expiring or expired tokens coalesce in memory and
+serialize across processes on `<name>.json.lock` via `internal/oauth`,
+preserving RFC 8707 `resource` parameters and existing refresh tokens when a
+provider omits rotation. OAuth endpoints require HTTPS (HTTP is permitted on
+loopback only), redirects are disabled, and provider error bodies and secrets
+are never logged or returned to the container.
+
+`config.Load` rejects `workspaceRoot` containing `oauthDir`, and session startup
+additionally verifies that explicit `-w PATH` workspaces do not contain
+`oauthDir` when any OAuth MCP server is configured.
 
 `mcp` is a map of server names to configurations. Add any number of servers using
 the same fields; names may contain letters, digits, underscores, or hyphens.
@@ -68,12 +135,17 @@ through unchanged, including GET for streaming and DELETE for session cleanup.
 `internal/hostbridge` owns the private host/container HTTP listener, access
 control, path routing, and cleanup. Register handlers with
 `hostbridge.Server`. `internal/httpproxy` provides `NewHTTP` to forward requests
-to a fixed upstream endpoint and apply host-held credentials. Neither package
-interprets MCP. `internal/mcpproxy` inspects client messages and enforces tool
-permissions before delegating to the HTTP proxy.
-`internal/session/mcp.go` adapts MCP configuration into these handlers; the
-launcher advertises only configured MCP servers to Pi. The Git broker uses
-the same bridge as an ordinary HTTP handler.
+to a fixed upstream endpoint and apply host-held credentials via an
+`Authenticator` callback. Neither package interprets MCP. `internal/mcpoauth`
+implements host-side OAuth discovery, copy-paste login, grant persistence, and
+serialized refresh on top of `internal/oauth` and the MCP Go SDK.
+`internal/mcpproxy` selects `oauth` → `token` → `tokenFile` authentication via
+`NewAuthenticator`, inspects client messages, and enforces tool permissions
+before delegating to the HTTP proxy. `internal/session/mcp.go` checks the
+explicit workspace boundary for OAuth storage and adapts MCP configuration into
+these handlers; `Session.Cleanup` drains and closes OAuth refreshers after
+stopping the bridge. The Git broker uses the same bridge as an ordinary HTTP
+handler.
 
 Configured MCP servers use `/mcp/<name>`. Container helpers use `/harness/git`
 for Git brokering and `/harness/binding` for the initial backend reference. The wrapper
@@ -112,9 +184,9 @@ credentials in their responses.
 
 Local Linux Docker daemons use the Unix socket bridge; macOS Docker Desktop uses
 the TCP bridge. Remote daemons, Docker Desktop on Linux, stdio upstreams, and
-legacy HTTP+SSE transport translation are not supported. OAuth login and credential storage
-belong to the host integration. Registration code is trusted host code; do not
-put credentials or their files in the mounted workspace.
+legacy HTTP+SSE transport translation are not supported. OAuth grants and
+credentials remain strictly on the host; do not put credentials, token files, or
+`oauthDir` inside the mounted workspace.
 
 ## Checking an integration
 
