@@ -284,9 +284,8 @@ An empty reference starts the session's first conversation. A missing or
 unavailable saved reference produces a backend error, rather than selecting
 another native conversation.
 
-`pact sessions list` shows Pact IDs, harnesses, initial titles, execution outcomes, and
-catalogue update times, defaulting to active (`starting`, `running`, `stopUnconfirmed`) sessions. `show ID` also exposes the saved reference. The JSON field for the harness is `backend`.
-`--json` supports automation; listing supports `--workspace PATH`, `--status STATUS`, `-s`/`--since TIME`, and `-a`/`--all`. Native thread
+`pact sessions list` shows Pact IDs, harnesses, execution outcomes, catalogue update times, and work summaries, defaulting to active (`starting`, `running`, `stopUnconfirmed`) sessions. Manual sessions display their normalized title; inbox-linked sessions resolve their direct inbox item and originating root item (walking `parent_id`) in batched queries and display `<target> (#<id>): <preview>` or `<target> (#<id> ← #<rootId>): <originating preview>` truncated to 80 runes. `show ID` also exposes the saved reference, linked inbox item and brief preview, and originating root item and preview when different. The JSON field for the harness is `backend`; `--json` on both `list` and `show` preserves all session fields and adds an optional `inbox` object (`id`, `parentId`, `target`, `source`, `status`, `text`, and optional `root` with the same item fields) when the session is linked to an inbox item.
+Listing supports `--workspace PATH`, `--status STATUS`, `-s`/`--since TIME`, and `-a`/`--all`. Native thread
 listings, combined `ID:THREAD_ID` targeting, and native-title synchronization have
 been removed.
 

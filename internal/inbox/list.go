@@ -12,7 +12,8 @@ import (
 	"github.com/alexghr/pact/internal/state"
 )
 
-const listPromptMaxRunes = 80
+// PreviewMaxRunes is the default rune budget for single-line inbox previews.
+const PreviewMaxRunes = 80
 
 // WriteList writes inbox items as either machine-readable JSON or a
 // human-readable table with single-line, truncated prompt previews.
@@ -34,14 +35,16 @@ func WriteList(out io.Writer, items []state.InboxItem, asJSON bool) error {
 			sess = strconv.FormatInt(item.SessionID, 10)
 		}
 		if _, err := fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%s\t%s\t%q\n",
-			item.ID, parent, item.Target, item.Source, item.Status, sess, previewPrompt(item.Text, listPromptMaxRunes)); err != nil {
+			item.ID, parent, item.Target, item.Source, item.Status, sess, PreviewText(item.Text, PreviewMaxRunes)); err != nil {
 			return err
 		}
 	}
 	return writer.Flush()
 }
 
-func previewPrompt(text string, limit int) string {
+// PreviewText collapses whitespace to single spaces and truncates text to at
+// most limit runes, appending an ellipsis when truncated.
+func PreviewText(text string, limit int) string {
 	normalized := strings.Join(strings.Fields(text), " ")
 	if limit <= 0 {
 		return ""

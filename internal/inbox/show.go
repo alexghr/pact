@@ -65,7 +65,7 @@ func WriteShow(out io.Writer, item state.InboxItem, children []state.InboxItem, 
 				sess = strconv.FormatInt(child.SessionID, 10)
 			}
 			fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\t%q\n",
-				child.ID, child.Target, child.Source, child.Status, sess, previewPrompt(child.Text, listPromptMaxRunes))
+				child.ID, child.Target, child.Source, child.Status, sess, PreviewText(child.Text, PreviewMaxRunes))
 		}
 		if err := tw.Flush(); err != nil {
 			return err

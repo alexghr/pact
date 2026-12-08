@@ -230,7 +230,7 @@ space is used efficiently.
 
 Each new session prints its Pact ID. Find sessions from any directory with
 `pact sessions list`, or inspect one with `pact sessions show 42`. Both show the session’s harness (`backend` in JSON) and accept
-`--config PATH` and `--json`. `sessions list` shows active (`starting`, `running`, `stopUnconfirmed`) sessions by default; pass `-a`/`--all`
+`--config PATH` and `--json`. For inbox-driven sessions, `sessions list` summarizes the target, inbox item lineage (e.g. `cleo (#87 ← #85)`), and a bounded preview of the originating request instead of the raw session title; `sessions show` displays both the linked inbox item and originating root item when present (and `--json` exposes them under an additive `inbox` object). `sessions list` shows active (`starting`, `running`, `stopUnconfirmed`) sessions by default; pass `-a`/`--all`
 for all sessions, `--status STATUS` (repeatable or comma-separated) to filter by status, `-s`/`--since TIME` (`today`, `yesterday`, durations like `2h` or `7d`, `YYYY-MM-DD`, or RFC3339) to show sessions updated since that time across all statuses, and `--workspace PATH` to filter by workspace.
 The catalogue defaults to `~/.local/state/pact/store.sqlite`; managed workspaces
 default to `~/.local/state/pact/workspaces/`. `XDG_STATE_HOME` overrides

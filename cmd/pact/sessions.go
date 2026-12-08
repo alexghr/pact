@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,10 +10,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/alexghr/pact/internal/session"
+	"github.com/alexghr/pact/internal/sessions"
 	"github.com/alexghr/pact/internal/state"
 )
 
@@ -66,23 +65,21 @@ func listSessions(ctx context.Context, args []string) (runErr error) {
 
 	defer func() { runErr = errors.Join(runErr, store.Close()) }()
 
-	sessions, err := store.Sessions(ctx, opts.filter)
+	records, err := store.Sessions(ctx, opts.filter)
 	if err != nil {
 		return err
 	}
 
-	if opts.json {
-		return json.NewEncoder(os.Stdout).Encode(sessions)
+	sessionIDs := make([]int64, len(records))
+	for i, rec := range records {
+		sessionIDs[i] = rec.ID
+	}
+	inboxes, err := store.SessionInboxes(ctx, sessionIDs)
+	if err != nil {
+		return err
 	}
 
-	writer := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(writer, "SESSION\tHARNESS\tSTATUS\tUPDATED\tTITLE")
-	for _, session := range sessions {
-		fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%s\n", session.ID, session.Backend, session.Status,
-			time.UnixMilli(session.UpdatedAt).UTC().Format(time.RFC3339), strings.Join(strings.Fields(session.Title), " "))
-	}
-
-	return writer.Flush()
+	return sessions.WriteList(os.Stdout, records, inboxes, opts.json)
 }
 
 func showSession(ctx context.Context, args []string) (runErr error) {
@@ -103,34 +100,26 @@ func showSession(ctx context.Context, args []string) (runErr error) {
 
 	defer func() { runErr = errors.Join(runErr, store.Close()) }()
 
-	session, err := store.Session(ctx, opts.sessionID)
+	rec, err := store.Session(ctx, opts.sessionID)
 	if err != nil {
 		return err
 	}
 
-	if opts.json {
-		return json.NewEncoder(os.Stdout).Encode(session)
+	var linked *state.SessionInbox
+	if info, ok, err := store.SessionInbox(ctx, rec.ID); err != nil {
+		return err
+	} else if ok {
+		linked = &info
 	}
 
-	fmt.Fprintf(os.Stdout, "Session: %d\nTitle: %s\nUpdated: %s\nWorkspace: %s\nHarness: %s\nBackend ref: %s\nStatus: %s\n",
-		session.ID, session.Title, time.UnixMilli(session.UpdatedAt).UTC().Format(time.RFC3339), session.Workspace, session.Backend, session.BackendRef, session.Status)
-	fmt.Fprintf(os.Stdout, "Workspace managed: %t\nWorkspace status: %s\n", session.WorkspaceManaged, session.WorkspaceStatus)
-
-	if session.StopReason != "" {
-		fmt.Fprintf(os.Stdout, "Stop reason: %s\nStopped: %s\n", session.StopReason, time.UnixMilli(session.StoppedAt).UTC().Format(time.RFC3339))
-	}
-
-	if session.Error != "" {
-		fmt.Fprintln(os.Stdout, "Last error:", session.Error)
-	}
-	if blocking, ok, err := store.UnfinishedSessionExecution(ctx, session.ID); err == nil && ok && blocking.ID != session.ExecutionID {
-		fmt.Fprintf(os.Stdout, "Blocking execution: %d (%s)\n", blocking.ID, blocking.Status)
-		if blocking.Error != "" {
-			fmt.Fprintln(os.Stdout, "Blocking error:", blocking.Error)
+	var blocking *state.UnfinishedExecution
+	if !opts.json {
+		if exec, ok, err := store.UnfinishedSessionExecution(ctx, rec.ID); err == nil && ok && exec.ID != rec.ExecutionID {
+			blocking = &exec
 		}
 	}
 
-	return nil
+	return sessions.WriteShow(os.Stdout, rec, linked, blocking, opts.json)
 }
 
 func parseListSessionsOptions(args []string, out io.Writer) (listSessionsOptions, error) {
