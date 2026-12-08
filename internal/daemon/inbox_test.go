@@ -802,7 +802,8 @@ func TestChiefTriageStaffRoutingOverHostBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceChief, Text: "Follow up auth tests"}); err != nil {
+	queuedBobID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceChief, Text: "Follow up auth tests"})
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -814,7 +815,8 @@ func TestChiefTriageStaffRoutingOverHostBridge(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Staff roster:",
-		fmt.Sprintf(`- bob: Owns backend (defaults: harness=pi, model=gpt-5, effort=high) — busy (session %d: "Fix auth bug", 1 queued)`, bobSess.ID),
+		fmt.Sprintf(`- bob: Owns backend (defaults: harness=pi, model=gpt-5, effort=high) — busy (inbox #%d, session %d: "Fix auth bug", 1 queued)`, runningBobID, bobSess.ID),
+		fmt.Sprintf(`  queued: #%d "Follow up auth tests"`, queuedBobID),
 		"- lexy: Owns QA (defaults: harness=agy) — idle",
 	} {
 		if !strings.Contains(opts1.Prompt, want) {
@@ -1890,5 +1892,197 @@ func TestChiefPrepareTriageHopLimitAndLateWakeup(t *testing.T) {
 	schedBody := postChiefToolDirect(handler, "schedule_wakeup", map[string]any{"delay": "5m", "note": "hop 4"})
 	if !strings.Contains(schedBody, `"error"`) && !strings.Contains(schedBody, `"isError":true`) {
 		t.Fatalf("hop-3 schedule_wakeup should be rejected: %s", schedBody)
+	}
+}
+
+func TestStaffRosterEnrichmentAndResumedSessions(t *testing.T) {
+	ctx := t.Context()
+	base := t.TempDir()
+	mkDir := func(name string) (string, string) {
+		t.Helper()
+		dir := filepath.Join(base, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		canonical, err := config.CanonicalPath(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dir, canonical
+	}
+	chiefWS, _ := mkDir("chief")
+	bramWS, bramCanonical := mkDir("bram")
+	bobWS, bobCanonical := mkDir("bob")
+	lexyWS, lexyCanonical := mkDir("lexy")
+	samWS, samCanonical := mkDir("sam")
+
+	configPath, cfg, store := newInboxTestEnv(t, &config.Chief{Harness: harness.Agy, Workspace: chiefWS})
+	cfg.Staff = map[string]config.Staff{
+		"bob":  {Description: "Backend", Harness: harness.Pi, Workspace: bobWS},
+		"bram": {Description: "Generalist", Harness: harness.Pi, Workspace: bramWS},
+		"lexy": {Description: "QA", Harness: harness.Agy, Workspace: lexyWS},
+		"sam":  {Description: "Release", Harness: harness.Pi, Workspace: samWS},
+	}
+	writeHostConfig(t, configPath, cfg)
+	loadedCfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := newTestInboxScheduler(loadedCfg, store)
+
+	mustEnqueue := func(target, text string) int64 {
+		t.Helper()
+		id, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: target, Source: state.InboxSourceChief, Text: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	mustClaim := func(target string) {
+		t.Helper()
+		if _, ok, err := store.ClaimInbox(ctx, target); err != nil || !ok {
+			t.Fatalf("ClaimInbox(%s) = (%v, %v)", target, ok, err)
+		}
+	}
+	attachLive := func(id int64, ws string) {
+		live := newLiveSession()
+		live.id, live.workspace = id, ws
+		scheduler.sessions[id] = live
+		t.Cleanup(func() { close(live.done) })
+	}
+
+	// 1. Bram completed inbox item with opaque title "Staff bram item <id>", then resumed interactively.
+	bramItemID := mustEnqueue("bram", "Work on #220\nOAuth token renewal")
+	mustClaim("bram")
+	bramSess, err := store.CreateSession(ctx, state.Workspace{Path: bramCanonical, Status: state.WorkspaceReady}, state.Session{
+		Backend: harness.Pi, Title: fmt.Sprintf("Staff bram item %d", bramItemID),
+	}, bramItemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, bramSess.ExecutionID, state.Succeeded, 0, "PR #225 opened", state.StopReasonDetachedIdle); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateExecution(ctx, bramSess.ID, bramSess.Settings); err != nil {
+		t.Fatal(err)
+	}
+	attachLive(bramSess.ID, bramCanonical)
+
+	// 2. Bob has a prior failed item, 1 running inbox item, and 7 queued items.
+	bobOldID := mustEnqueue("bob", "Old failed task")
+	mustClaim("bob")
+	bobOldSess, err := store.CreateSession(ctx, state.Workspace{Path: bobCanonical, Status: state.WorkspaceReady}, state.Session{Backend: harness.Pi}, bobOldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, bobOldSess.ExecutionID, state.Failed, 1, "exit status 1", ""); err != nil {
+		t.Fatal(err)
+	}
+	bobRunID := mustEnqueue("bob", "Active backend refactor")
+	mustClaim("bob")
+	bobRunSess, err := store.CreateSession(ctx, state.Workspace{Path: bobCanonical, Status: state.WorkspaceReady}, state.Session{Backend: harness.Pi}, bobRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queuedIDs []int64
+	for i := 1; i <= 7; i++ {
+		queuedIDs = append(queuedIDs, mustEnqueue("bob", fmt.Sprintf("Queued task %d", i)))
+	}
+
+	// 3. Lexy has a live manual session not linked to any inbox item.
+	lexySess, err := store.CreateSession(ctx, state.Workspace{Path: lexyCanonical, Status: state.WorkspaceReady}, state.Session{
+		Backend: harness.Agy, Title: "Interactive QA check",
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachLive(lexySess.ID, lexyCanonical)
+
+	// 4. Sam has a running inbox item whose container stop is unconfirmed.
+	samItemID := mustEnqueue("sam", "Verify release artifacts")
+	mustClaim("sam")
+	samSess, err := store.CreateSession(ctx, state.Workspace{Path: samCanonical, Status: state.WorkspaceReady}, state.Session{Backend: harness.Pi}, samItemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, samSess.ExecutionID, state.StopUnconfirmed, 0, "container stop timed out", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	triageItem := claimChiefInbox(t, ctx, store, "Check staff context")
+	handler, opts, err := scheduler.prepareTriage(ctx, loadedCfg, triageItem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scheduler.finishTriage(ctx, ctx, handler, triageItem.ID, nil)
+
+	if strings.Contains(opts.Prompt, fmt.Sprintf("Staff bram item %d", bramItemID)) {
+		t.Fatalf("UserPrompt leaked opaque session title:\n%s", opts.Prompt)
+	}
+	for _, want := range []string{
+		fmt.Sprintf(`- bram: Generalist (defaults: harness=pi) — busy (resumed session %d, inbox #%d completed: "Work on #220 OAuth token renewal")`, bramSess.ID, bramItemID),
+		fmt.Sprintf(`- bob: Backend (defaults: harness=pi) — busy (inbox #%d, session %d: "Active backend refactor", 7 queued)`, bobRunID, bobRunSess.ID),
+		fmt.Sprintf(`  queued: #%d "Queued task 1"; #%d "Queued task 2"; #%d "Queued task 3" (+4 more)`, queuedIDs[0], queuedIDs[1], queuedIDs[2]),
+		fmt.Sprintf(`  last: #%d [failed] (session %d,`, bobOldID, bobOldSess.ID),
+		`— detail: "exit status 1"`,
+		fmt.Sprintf(`- lexy: QA (defaults: harness=agy) — busy (manual session %d: "Interactive QA check")`, lexySess.ID),
+		fmt.Sprintf(`- sam: Release (defaults: harness=pi) — unconfirmed (session %d, inbox #%d running: "Verify release artifacts")`, samSess.ID, samItemID),
+	} {
+		if !strings.Contains(opts.Prompt, want) {
+			t.Fatalf("UserPrompt missing %q:\n%s", want, opts.Prompt)
+		}
+	}
+
+	_, client, endpoint := startChiefBridge(t, ctx, handler)
+	body, err := postChiefToolHTTP(ctx, client, endpoint, "list_staff", map[string]any{})
+	if err != nil || strings.Contains(body, `"isError":true`) {
+		t.Fatalf("list_staff = %q, err=%v", body, err)
+	}
+	var rpc struct {
+		Result struct {
+			Content []struct{ Text string } `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &rpc); err != nil || len(rpc.Result.Content) != 1 {
+		t.Fatalf("decode RPC response: %v (%s)", err, body)
+	}
+	var listed struct {
+		Staff []struct {
+			Name             string                `json:"name"`
+			Status           chief.StaffStatus     `json:"status"`
+			ActiveKind       chief.StaffActiveKind `json:"activeKind"`
+			ActiveItemID     int64                 `json:"activeItemId"`
+			ActiveItemStatus state.InboxStatus     `json:"activeItemStatus"`
+			ActiveSessionID  int64                 `json:"activeSessionId"`
+			ActiveBrief      string                `json:"activeBrief"`
+			QueuedCount      int                   `json:"queuedCount"`
+			Queued           []map[string]any      `json:"queued"`
+			LastItem         map[string]any        `json:"lastItem"`
+		} `json:"staff"`
+	}
+	if err := json.Unmarshal([]byte(rpc.Result.Content[0].Text), &listed); err != nil || len(listed.Staff) != 4 {
+		t.Fatalf("decode list_staff text: %v (%s)", err, rpc.Result.Content[0].Text)
+	}
+	bobView, bramView, lexyView, samView := listed.Staff[0], listed.Staff[1], listed.Staff[2], listed.Staff[3]
+	if bobView.Name != "bob" || bobView.ActiveKind != chief.StaffActiveInbox ||
+		bobView.ActiveItemID != bobRunID || bobView.ActiveItemStatus != state.InboxStatusRunning ||
+		bobView.QueuedCount != 7 || len(bobView.Queued) != chief.MaxStaffQueuedPreview ||
+		bobView.LastItem["detail"] != "exit status 1" {
+		t.Fatalf("bob view = %+v", bobView)
+	}
+	if bramView.Name != "bram" || bramView.Status != chief.StaffStatusBusy || bramView.ActiveKind != chief.StaffActiveResumed ||
+		bramView.ActiveItemID != bramItemID || bramView.ActiveItemStatus != state.InboxStatusCompleted ||
+		bramView.ActiveSessionID != bramSess.ID || bramView.ActiveBrief != "Work on #220 OAuth token renewal" ||
+		bramView.LastItem["detail"] != "PR #225 opened" || bramView.LastItem["timestamp"] == "" {
+		t.Fatalf("bram view = %+v", bramView)
+	}
+	if lexyView.Name != "lexy" || lexyView.ActiveKind != chief.StaffActiveManual ||
+		lexyView.ActiveItemID != 0 || lexyView.ActiveBrief != "Interactive QA check" {
+		t.Fatalf("lexy view = %+v", lexyView)
+	}
+	if samView.Name != "sam" || samView.Status != chief.StaffStatusUnconfirmed ||
+		samView.ActiveKind != chief.StaffActiveUnconfirmed || samView.ActiveItemID != samItemID ||
+		samView.ActiveItemStatus != state.InboxStatusRunning || samView.ActiveSessionID != samSess.ID {
+		t.Fatalf("sam view = %+v", samView)
 	}
 }

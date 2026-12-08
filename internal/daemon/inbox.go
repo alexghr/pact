@@ -670,7 +670,8 @@ func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostCo
 		return nil, err
 	}
 	runningByStaff := make(map[string]state.InboxItem)
-	queuedByStaff := make(map[string]int)
+	queuedCountByStaff := make(map[string]int)
+	queuedByStaff := make(map[string][]chief.StaffQueuedItem)
 	for _, item := range items {
 		switch item.Status {
 		case state.InboxStatusRunning:
@@ -678,8 +679,23 @@ func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostCo
 				runningByStaff[item.Target] = item
 			}
 		case state.InboxStatusQueued:
-			queuedByStaff[item.Target]++
+			queuedCountByStaff[item.Target]++
+			if len(queuedByStaff[item.Target]) < chief.MaxStaffQueuedPreview {
+				queuedByStaff[item.Target] = append(queuedByStaff[item.Target], chief.StaffQueuedItem{
+					ID:    item.ID,
+					Brief: item.Text,
+				})
+			}
 		}
+	}
+
+	terminalItems, err := s.store.LatestTerminalStaffInboxItems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	lastByStaff := make(map[string]state.InboxItem, len(terminalItems))
+	for _, item := range terminalItems {
+		lastByStaff[item.Target] = item
 	}
 
 	roster := make([]chief.StaffMember, 0, len(staffNames))
@@ -689,20 +705,39 @@ func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostCo
 		if harness == "" {
 			harness = defaultWorkerBackend
 		}
+		canonical, err := config.CanonicalPath(staffWorkspacePath(cfg, name, profile))
+		if err != nil {
+			return nil, fmt.Errorf("resolve staff %q workspace: %w", name, err)
+		}
 		entry := chief.StaffMember{
 			Name:        name,
 			Description: profile.Description,
 			Harness:     harness,
 			Model:       profile.Model,
 			Effort:      profile.Effort,
-			QueuedCount: queuedByStaff[name],
+			QueuedCount: queuedCountByStaff[name],
+			Queued:      queuedByStaff[name],
 		}
-		canonical, err := config.CanonicalPath(staffWorkspacePath(cfg, name, profile))
-		if err != nil {
-			return nil, fmt.Errorf("resolve staff %q workspace: %w", name, err)
+		if last, ok := lastByStaff[name]; ok {
+			ts := last.FinishedAt
+			if ts == 0 {
+				ts = last.CreatedAt
+			}
+			entry.LastItem = &chief.StaffLastItem{
+				ID:        last.ID,
+				Status:    last.Status,
+				SessionID: last.SessionID,
+				Timestamp: ts,
+				Brief:     last.Text,
+				Detail:    last.Detail,
+			}
 		}
+
 		if active, ok := runningByStaff[name]; ok {
 			entry.Busy = true
+			entry.ActiveKind = chief.StaffActiveInbox
+			entry.ActiveItemID = active.ID
+			entry.ActiveItemStatus = active.Status
 			entry.ActiveSessionID = active.SessionID
 			entry.ActiveBrief = active.Text
 			unconfirmedID, err := s.store.UnconfirmedWorkspaceSession(ctx, canonical)
@@ -711,6 +746,10 @@ func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostCo
 			}
 			if unconfirmedID != 0 {
 				entry.Unconfirmed = true
+				entry.ActiveKind = chief.StaffActiveUnconfirmed
+				if entry.ActiveSessionID == 0 {
+					entry.ActiveSessionID = unconfirmedID
+				}
 			}
 		} else {
 			s.mu.Lock()
@@ -719,12 +758,8 @@ func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostCo
 			if liveID != 0 {
 				entry.Busy = true
 				entry.ActiveSessionID = liveID
-				sess, err := s.store.Session(ctx, liveID)
-				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				if err := s.populateSessionActivity(ctx, &entry, liveID, false); err != nil {
 					return nil, err
-				}
-				if err == nil {
-					entry.ActiveBrief = sess.Title
 				}
 			}
 			if !entry.Busy {
@@ -736,13 +771,50 @@ func (s *inboxScheduler) buildStaffRoster(ctx context.Context, cfg config.HostCo
 					entry.Busy = true
 					entry.Unconfirmed = true
 					entry.ActiveSessionID = unconfirmedID
-					entry.ActiveBrief = "unconfirmed previous stop"
+					if err := s.populateSessionActivity(ctx, &entry, unconfirmedID, true); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
 		roster = append(roster, entry)
 	}
 	return roster, nil
+}
+
+func (s *inboxScheduler) populateSessionActivity(ctx context.Context, entry *chief.StaffMember, sessionID int64, unconfirmed bool) error {
+	linked, err := s.store.InboxItemBySession(ctx, sessionID)
+	if err == nil {
+		entry.ActiveItemID = linked.ID
+		entry.ActiveItemStatus = linked.Status
+		entry.ActiveBrief = linked.Text
+		switch {
+		case unconfirmed:
+			entry.ActiveKind = chief.StaffActiveUnconfirmed
+		case linked.Status == state.InboxStatusRunning:
+			entry.ActiveKind = chief.StaffActiveInbox
+		default:
+			entry.ActiveKind = chief.StaffActiveResumed
+		}
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if unconfirmed {
+		entry.ActiveKind = chief.StaffActiveUnconfirmed
+		entry.ActiveBrief = "unconfirmed previous stop"
+		return nil
+	}
+	entry.ActiveKind = chief.StaffActiveManual
+	sess, err := s.store.Session(ctx, sessionID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		entry.ActiveBrief = sess.Title
+	}
+	return nil
 }
 
 func (s *inboxScheduler) finishTriage(daemonCtx, triageCtx context.Context, handler *chief.Handler, itemID int64, runErr error) {

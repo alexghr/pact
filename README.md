@@ -199,9 +199,10 @@ path (and cannot share `chief.workspace`).
 
 When `staff` is configured:
 - The Chief receives the staff roster with each member's description, defaults,
-  and live availability (idle vs. busy with active session/brief and queued
-  count) and routes each dispatched child item to a named staff member
-  (`target = "<name>"`), optionally overriding `harness`, `model`, or `effort`.
+  and live availability (idle, busy, or unconfirmed, active task/session brief,
+  queued previews and count, and most recent terminal outcome) and routes each
+  dispatched child item to a named staff member (`target = "<name>"`),
+  optionally overriding `harness`, `model`, or `effort`.
 - Different staff members execute concurrently, while items for the same staff
   member run strictly FIFO one at a time in their persistent workspace; each
   automated run shuts down after 3 seconds of idleness once its turn settles,

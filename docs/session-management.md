@@ -139,8 +139,17 @@ settles so containers are removed and per-target queues advance promptly:
    most one write decision (persisting staged wakeup changes in the same
    transaction and dropping them if no decision commits):
    - `list_staff` (`{}`): reloads `config.yaml` and returns each configured
-     staff member's live status (`idle`, `busy`, or `unconfirmed`),
-     `activeSessionId`, truncated `activeBrief`, and `queuedCount`.
+     staff member's live status (`idle`, `busy`, or `unconfirmed`), active
+     context (`activeKind` in `inbox|resumed|manual|unconfirmed`, optional
+     `activeItemId` and `activeItemStatus`, `activeSessionId`, and normalized
+     truncated `activeBrief`, resolving the linked inbox item's brief for
+     resumed sessions instead of opaque session titles), `queuedCount` plus
+     bounded FIFO `queued` previews (up to 5 items with `id` and `brief`), and
+     most recent terminal `lastItem` (`completed`, `failed`, `interrupted`, or
+     `dismissed`, with `id`, `status`, `sessionId`, RFC3339 `timestamp`,
+     `brief`, and optional `detail`). The same enriched staff roster is
+     rendered in Chief's initial triage prompt (showing up to 3 queued previews
+     per member).
    - `list_inbox` (optional `target`, `status` in
      `queued|running|completed|dismissed|failed|interrupted`, `parentId` >= 1,
      and `limit` in `1..50`, default `20`): returns newest-first matching inbox

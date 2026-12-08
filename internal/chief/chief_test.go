@@ -827,6 +827,114 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("enriched list_staff JSON and prompt roster formatting with bounds", func(t *testing.T) {
+		longBrief := strings.Repeat("a", 300) + "\nsecond line"
+		longDetail := strings.Repeat("d", 300)
+		ts := time.Date(2026, 12, 7, 14, 20, 0, 0, time.UTC).UnixMilli()
+		members := []StaffMember{
+			{
+				Name:             "bram",
+				Description:      "Generalist",
+				Harness:          harness.Pi,
+				Busy:             true,
+				ActiveKind:       StaffActiveResumed,
+				ActiveItemID:     58,
+				ActiveItemStatus: state.InboxStatusCompleted,
+				ActiveSessionID:  77,
+				ActiveBrief:      longBrief,
+				QueuedCount:      7,
+				Queued: []StaffQueuedItem{
+					{ID: 61, Brief: "First\n  queued"},
+					{ID: 62, Brief: "Second queued"},
+					{ID: 63, Brief: "Third queued"},
+					{ID: 64, Brief: "Fourth queued"},
+					{ID: 65, Brief: "Fifth queued"},
+					{ID: 66, Brief: "Sixth queued (dropped)"},
+				},
+				LastItem: &StaffLastItem{
+					ID:        58,
+					Status:    state.InboxStatusCompleted,
+					SessionID: 77,
+					Timestamp: ts,
+					Brief:     "Work on #220\nOAuth renewal",
+					Detail:    longDetail,
+				},
+			},
+			{
+				Name:            "lexy",
+				Harness:         harness.Agy,
+				Busy:            true,
+				ActiveKind:      StaffActiveManual,
+				ActiveSessionID: 80,
+				ActiveBrief:     "Untitled session",
+			},
+			{
+				Name:             "sam",
+				Harness:          harness.Pi,
+				Busy:             true,
+				Unconfirmed:      true,
+				ActiveKind:       StaffActiveUnconfirmed,
+				ActiveItemID:     59,
+				ActiveItemStatus: state.InboxStatusRunning,
+				ActiveSessionID:  81,
+				ActiveBrief:      "Finish release check",
+			},
+		}
+
+		h := NewHandler(Actions{
+			Staff: []string{"bram", "lexy", "sam"},
+			ListStaff: func(_ context.Context) ([]StaffMember, error) {
+				return members, nil
+			},
+		})
+		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_staff","arguments":{}}}`))
+		if resp.Result.IsError || len(resp.Result.Content) != 1 {
+			t.Fatalf("list_staff = %+v", resp)
+		}
+
+		var payload struct {
+			Staff []staffView `json:"staff"`
+		}
+		if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &payload); err != nil {
+			t.Fatalf("decode list_staff payload: %v (%s)", err, resp.Result.Content[0].Text)
+		}
+		if len(payload.Staff) != 3 {
+			t.Fatalf("staff len = %d, want 3", len(payload.Staff))
+		}
+		bram := payload.Staff[0]
+		if bram.Status != StaffStatusBusy || bram.ActiveKind != StaffActiveResumed || bram.ActiveItemID != 58 ||
+			bram.ActiveItemStatus != state.InboxStatusCompleted || bram.ActiveSessionID != 77 ||
+			len([]rune(bram.ActiveBrief)) != readPreviewRunes || !strings.HasSuffix(bram.ActiveBrief, "…") ||
+			bram.QueuedCount != 7 || len(bram.Queued) != MaxStaffQueuedPreview ||
+			bram.Queued[0].Brief != "First queued" ||
+			bram.LastItem == nil || bram.LastItem.ID != 58 || bram.LastItem.Timestamp != "2026-12-07T14:20:00Z" ||
+			bram.LastItem.Brief != "Work on #220 OAuth renewal" || len([]rune(bram.LastItem.Detail)) != readPreviewRunes {
+			t.Fatalf("bram view = %+v", bram)
+		}
+		if payload.Staff[1].ActiveKind != StaffActiveManual ||
+			payload.Staff[2].Status != StaffStatusUnconfirmed ||
+			payload.Staff[2].ActiveKind != StaffActiveUnconfirmed ||
+			payload.Staff[2].ActiveItemID != 59 || payload.Staff[2].ActiveItemStatus != state.InboxStatusRunning {
+			t.Fatalf("lexy/sam views = %+v", payload.Staff[1:])
+		}
+
+		prompt := UserPrompt(Signal{ID: 10, Source: state.InboxSourceManual, Text: "Route next work"}, members, nil)
+		for _, want := range []string{
+			`- bram: Generalist (defaults: harness=pi) — busy (resumed session 77, inbox #58 completed: "`,
+			`  queued: #61 "First queued"; #62 "Second queued"; #63 "Third queued" (+4 more)`,
+			`  last: #58 [completed] (session 77, 2026-12-07T14:20:00Z): "Work on #220 OAuth renewal" — detail: "`,
+			`- lexy (defaults: harness=agy) — busy (manual session 80: "Untitled session")`,
+			`- sam (defaults: harness=pi) — unconfirmed (session 81, inbox #59 running: "Finish release check")`,
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("UserPrompt missing %q:\n%s", want, prompt)
+			}
+		}
+		if strings.Contains(prompt, "Fourth queued") {
+			t.Fatalf("UserPrompt did not cap queued items:\n%s", prompt)
+		}
+	})
 }
 
 // Exercise real pinned Pi calling the Chief MCP server over HTTP and receiving

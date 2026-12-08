@@ -2,6 +2,7 @@ package state
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -789,5 +790,107 @@ func TestDismissInboxItemAndReplyParent(t *testing.T) {
 	}
 	if err := store.DismissInboxItem(ctx, 99999); err == nil {
 		t.Fatal("DismissInboxItem succeeded on unknown item")
+	}
+}
+
+func TestInboxItemBySessionAndLatestTerminalStaffItems(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "store.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	mustEnqueue := func(item EnqueueInboxItem) int64 {
+		t.Helper()
+		id, err := store.EnqueueInbox(ctx, item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	mustClaim := func(target string) {
+		t.Helper()
+		if _, ok, err := store.ClaimInbox(ctx, target); err != nil || !ok {
+			t.Fatalf("ClaimInbox(%s) = (%v, %v)", target, ok, err)
+		}
+	}
+
+	// Non-staff terminal items are ignored; manual sessions return sql.ErrNoRows.
+	chiefID := mustEnqueue(EnqueueInboxItem{Target: InboxTargetChief, Text: "Chief noise"})
+	mustClaim(InboxTargetChief)
+	if err := store.FinishInboxItem(ctx, chiefID, InboxStatusDismissed, "ignored"); err != nil {
+		t.Fatal(err)
+	}
+	manualSess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: WorkspaceReady}, Session{Backend: "pi", Title: "Manual"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InboxItemBySession(ctx, manualSess.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("InboxItemBySession(manual) error = %v, want sql.ErrNoRows", err)
+	}
+
+	// Bram completes item 1, then resumes that session (second execution): InboxItemBySession still resolves bram1.
+	bram1 := mustEnqueue(EnqueueInboxItem{Target: "bram", Source: InboxSourceChief, Text: "Fix OAuth refresh"})
+	mustClaim("bram")
+	bramSess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: WorkspaceReady}, Session{Backend: "pi", Title: "Staff bram item 1"}, bram1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, bramSess.ExecutionID, Succeeded, 0, "PR #220 opened", StopReasonDetachedIdle); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateExecution(ctx, bramSess.ID, bramSess.Settings); err != nil {
+		t.Fatal(err)
+	}
+	linked, err := store.InboxItemBySession(ctx, bramSess.ID)
+	if err != nil || linked.ID != bram1 || linked.Status != InboxStatusCompleted ||
+		linked.Text != "Fix OAuth refresh" || linked.Detail != "PR #220 opened" ||
+		linked.SessionID != bramSess.ID || linked.FinishedAt == 0 {
+		t.Fatalf("InboxItemBySession(bramSess) = (%+v, %v)", linked, err)
+	}
+
+	// Bob completes item 1 (with FinishedAt), fails item 2 without an execution (FinishedAt == 0),
+	// and has item 3 running. Latest terminal must pick bob2 (highest terminal ID).
+	bob1 := mustEnqueue(EnqueueInboxItem{Target: "bob", Source: InboxSourceChief, Text: "First task"})
+	bob2 := mustEnqueue(EnqueueInboxItem{Target: "bob", Source: InboxSourceChief, Text: "Second task"})
+	mustEnqueue(EnqueueInboxItem{Target: "bob", Source: InboxSourceChief, Text: "Third task"})
+	mustClaim("bob")
+	bobSess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: WorkspaceReady}, Session{Backend: "pi"}, bob1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, bobSess.ExecutionID, Succeeded, 0, "", StopReasonDetachedIdle); err != nil {
+		t.Fatal(err)
+	}
+	mustClaim("bob")
+	if err := store.FinishInboxItem(ctx, bob2, InboxStatusFailed, "workspace unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	mustClaim("bob")
+
+	// Cara has a dismissed item; Lexy has only a queued item.
+	cara1 := mustEnqueue(EnqueueInboxItem{Target: "cara", Source: InboxSourceChief, Text: "Stale task"})
+	mustClaim("cara")
+	if err := store.FinishInboxItem(ctx, cara1, InboxStatusDismissed, "superseded"); err != nil {
+		t.Fatal(err)
+	}
+	mustEnqueue(EnqueueInboxItem{Target: "lexy", Source: InboxSourceChief, Text: "Queued only"})
+
+	latest, err := store.LatestTerminalStaffInboxItems(ctx)
+	if err != nil || len(latest) != 3 {
+		t.Fatalf("LatestTerminalStaffInboxItems = (%+v, %v), want 3 items", latest, err)
+	}
+	if latest[0].Target != "bob" || latest[0].ID != bob2 || latest[0].Status != InboxStatusFailed ||
+		latest[0].Detail != "workspace unavailable" || latest[0].FinishedAt != 0 {
+		t.Fatalf("latest[0] = %+v, want bob item %d failed", latest[0], bob2)
+	}
+	if latest[1].Target != "bram" || latest[1].ID != bram1 || latest[1].Status != InboxStatusCompleted ||
+		latest[1].Detail != "PR #220 opened" || latest[1].SessionID != bramSess.ID || latest[1].FinishedAt == 0 {
+		t.Fatalf("latest[1] = %+v, want bram item %d completed", latest[1], bram1)
+	}
+	if latest[2].Target != "cara" || latest[2].ID != cara1 || latest[2].Status != InboxStatusDismissed ||
+		latest[2].Detail != "superseded" {
+		t.Fatalf("latest[2] = %+v, want cara item %d dismissed", latest[2], cara1)
 	}
 }

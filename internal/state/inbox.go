@@ -138,6 +138,7 @@ type InboxItem struct {
 	AcceptedAt  int64        `json:"acceptedAt,omitempty"`
 	LaunchedAt  int64        `json:"launchedAt,omitempty"`
 	DeliveredAt int64        `json:"deliveredAt,omitempty"`
+	FinishedAt  int64        `json:"-"`
 }
 
 type InboxFilter struct {
@@ -163,7 +164,8 @@ const inboxQuery = `
 	SELECT i.id, COALESCE(i.parent_id, 0), i.target, i.source, i.text,
 	       i.harness, i.model, i.effort, i.status, i.detail,
 	       COALESCE(x.session_id, 0), COALESCE(i.execution_id, 0), i.wakeup_hop,
-	       i.created_at, COALESCE(x.created_at, 0), COALESCE(x.started_at, 0), COALESCE(i.delivered_at, 0)
+	       i.created_at, COALESCE(x.created_at, 0), COALESCE(x.started_at, 0), COALESCE(i.delivered_at, 0),
+	       COALESCE(x.finished_at, 0)
 	FROM inbox_items i
 	LEFT JOIN executions x ON x.id = i.execution_id`
 
@@ -335,6 +337,16 @@ func (s *Store) InboxItem(ctx context.Context, id int64) (InboxItem, error) {
 	return scanInboxItem(s.db.QueryRowContext(ctx, inboxQuery+" WHERE i.id = ?", id))
 }
 
+// InboxItemBySession returns the most recent inbox item linked to an execution
+// of sessionID, or sql.ErrNoRows if sessionID was not created for an inbox item.
+func (s *Store) InboxItemBySession(ctx context.Context, sessionID int64) (InboxItem, error) {
+	return scanInboxItem(s.db.QueryRowContext(ctx, inboxQuery+`
+		WHERE x.session_id = ?
+		ORDER BY i.id DESC
+		LIMIT 1
+	`, sessionID))
+}
+
 // InboxChildren returns direct child inbox items of parentID in creation order.
 func (s *Store) InboxChildren(ctx context.Context, parentID int64) ([]InboxItem, error) {
 	rows, err := s.db.QueryContext(ctx, inboxQuery+" WHERE i.parent_id = ? ORDER BY i.id ASC", parentID)
@@ -436,6 +448,40 @@ func (s *Store) ActiveStaffInboxItems(ctx context.Context) ([]InboxItem, error) 
 	return items, rows.Err()
 }
 
+// LatestTerminalStaffInboxItems returns the most recent terminal (completed,
+// failed, interrupted, or dismissed) inbox item per named staff target, ordered
+// by target. Staff items run strictly FIFO by ID per target, so the highest
+// terminal ID is the latest.
+func (s *Store) LatestTerminalStaffInboxItems(ctx context.Context) ([]InboxItem, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		WITH ranked AS (
+			SELECT i.id,
+			       ROW_NUMBER() OVER (PARTITION BY i.target ORDER BY i.id DESC) AS rn
+			FROM inbox_items i
+			WHERE i.target NOT IN (?, ?, ?)
+			  AND i.status IN (?, ?, ?, ?)
+		)
+		`+inboxQuery+`
+		JOIN ranked r ON r.id = i.id AND r.rn = 1
+		ORDER BY i.target
+	`, InboxTargetChief, InboxTargetWorker, InboxTargetHuman,
+		InboxStatusCompleted, InboxStatusFailed, InboxStatusInterrupted, InboxStatusDismissed)
+	if err != nil {
+		return nil, fmt.Errorf("list latest terminal staff inbox items: %w", err)
+	}
+	defer rows.Close()
+
+	items := []InboxItem{}
+	for rows.Next() {
+		item, err := scanInboxItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 // ClaimInbox transitions the oldest queued item for target to running when no
 // other item for target is currently running.
 func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool, error) {
@@ -451,7 +497,7 @@ func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool,
 		WHERE id = (`+nextInboxForTarget+`)
 		RETURNING id, COALESCE(parent_id, 0), target, source, text,
 		          harness, model, effort, status, detail,
-		          0, COALESCE(execution_id, 0), wakeup_hop, created_at, 0, 0, COALESCE(delivered_at, 0)
+		          0, COALESCE(execution_id, 0), wakeup_hop, created_at, 0, 0, COALESCE(delivered_at, 0), 0
 	`, target, target))
 	if errors.Is(err, sql.ErrNoRows) {
 		return InboxItem{}, false, nil
@@ -535,6 +581,7 @@ func scanInboxItem(row interface{ Scan(...any) error }) (InboxItem, error) {
 		&item.Harness, &item.Model, &item.Effort, &item.Status, &item.Detail,
 		&item.SessionID, &item.ExecutionID, &item.WakeupHop,
 		&item.CreatedAt, &item.AcceptedAt, &item.LaunchedAt, &item.DeliveredAt,
+		&item.FinishedAt,
 	)
 	if err != nil {
 		return InboxItem{}, fmt.Errorf("read inbox item: %w", err)

@@ -24,6 +24,9 @@ type HumanMessageKind string
 // StaffStatus reports live availability for a configured staff member.
 type StaffStatus string
 
+// StaffActiveKind classifies why a staff member's workspace is currently active.
+type StaffActiveKind string
+
 const (
 	MCPServerName = "pact_chief"
 
@@ -36,6 +39,7 @@ const (
 	MaxListInboxLimit       = 50
 	DefaultListWakeupsLimit = 20
 	MaxListWakeupsLimit     = 50
+	MaxStaffQueuedPreview   = 5
 
 	HumanMessageKindNote     HumanMessageKind = "note"
 	HumanMessageKindQuestion HumanMessageKind = "question"
@@ -44,12 +48,21 @@ const (
 	StaffStatusBusy        StaffStatus = "busy"
 	StaffStatusUnconfirmed StaffStatus = "unconfirmed"
 
+	StaffActiveInbox       StaffActiveKind = "inbox"
+	StaffActiveResumed     StaffActiveKind = "resumed"
+	StaffActiveManual      StaffActiveKind = "manual"
+	StaffActiveUnconfirmed StaffActiveKind = "unconfirmed"
+
 	maxBriefBytes        = 64 * 1024
 	maxHumanMessageBytes = 16 * 1024
 	maxSummaryBytes      = 4 * 1024
 	readPreviewRunes     = 240
 	maxRequestBodyBytes  = 1 << 20
 	lateWakeupThreshold  = time.Minute
+	queuedPreviewRunes   = 160
+	promptQueuedMax      = 3
+	promptBriefRunes     = 140
+	promptQueuedRunes    = 100
 )
 
 // HumanMessageKinds returns all valid operator message kinds in canonical order.
@@ -83,6 +96,16 @@ func ParseHumanMessageKind(raw string) (HumanMessageKind, error) {
 func (s StaffStatus) Valid() bool {
 	switch s {
 	case StaffStatusIdle, StaffStatusBusy, StaffStatusUnconfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Valid reports whether k is a valid staff activity kind.
+func (k StaffActiveKind) Valid() bool {
+	switch k {
+	case StaffActiveInbox, StaffActiveResumed, StaffActiveManual, StaffActiveUnconfirmed:
 		return true
 	default:
 		return false
@@ -137,17 +160,36 @@ type CreatedItem struct {
 	Kind   HumanMessageKind
 }
 
+type StaffQueuedItem struct {
+	ID    int64
+	Brief string
+}
+
+type StaffLastItem struct {
+	ID        int64
+	Status    state.InboxStatus
+	SessionID int64
+	Timestamp int64
+	Brief     string
+	Detail    string
+}
+
 type StaffMember struct {
-	Name            string
-	Description     string
-	Harness         harness.Name
-	Model           string
-	Effort          string
-	Busy            bool
-	Unconfirmed     bool
-	ActiveSessionID int64
-	ActiveBrief     string
-	QueuedCount     int
+	Name             string
+	Description      string
+	Harness          harness.Name
+	Model            string
+	Effort           string
+	Busy             bool
+	Unconfirmed      bool
+	ActiveKind       StaffActiveKind
+	ActiveItemID     int64
+	ActiveItemStatus state.InboxStatus
+	ActiveSessionID  int64
+	ActiveBrief      string
+	QueuedCount      int
+	Queued           []StaffQueuedItem
+	LastItem         *StaffLastItem
 }
 
 // Status derives the staff member's live availability status.
@@ -421,7 +463,7 @@ func (h *Handler) registerTools(server *mcp.Server) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_staff",
-		Description: "Read-only. Return live staff availability (idle, busy, or unconfirmed), active session ID and brief, queued counts, and defaults.",
+		Description: "Read-only. Return live staff availability (idle, busy, or unconfirmed), active task/session details (running inbox item, resumed session, manual session, or unconfirmed stop), bounded queued task previews and counts, most recent terminal item/outcome, workspace git repos/branches, and defaults.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		InputSchema: &jsonschema.Schema{
 			Type:                 "object",
@@ -713,34 +755,8 @@ func formatDispatchReply(created []CreatedItem) string {
 
 type listStaffInput struct{}
 
-type staffView struct {
-	Name            string       `json:"name"`
-	Description     string       `json:"description,omitempty"`
-	Harness         harness.Name `json:"harness,omitempty"`
-	Model           string       `json:"model,omitempty"`
-	Effort          string       `json:"effort,omitempty"`
-	Status          StaffStatus  `json:"status"`
-	ActiveSessionID int64        `json:"activeSessionId,omitempty"`
-	ActiveBrief     string       `json:"activeBrief,omitempty"`
-	QueuedCount     int          `json:"queuedCount"`
-}
-
 type listStaffOutput struct {
 	Staff []staffView `json:"staff"`
-}
-
-func toStaffView(member StaffMember) staffView {
-	return staffView{
-		Name:            member.Name,
-		Description:     strings.Join(strings.Fields(member.Description), " "),
-		Harness:         member.Harness,
-		Model:           member.Model,
-		Effort:          member.Effort,
-		Status:          member.Status(),
-		ActiveSessionID: member.ActiveSessionID,
-		ActiveBrief:     truncateSummary(member.ActiveBrief, readPreviewRunes),
-		QueuedCount:     member.QueuedCount,
-	}
 }
 
 func (h *Handler) handleListStaff(ctx context.Context, _ *mcp.CallToolRequest, _ listStaffInput) (*mcp.CallToolResult, listStaffOutput, error) {
@@ -1003,6 +1019,77 @@ func (h *Handler) handleCancelWakeup(_ context.Context, _ *mcp.CallToolRequest, 
 	return textResult(fmt.Sprintf("Staged cancellation of wakeup #%d. It will be applied when you commit your triage decision.", raw.ID)), nil, nil
 }
 
+type staffQueuedView struct {
+	ID    int64  `json:"id"`
+	Brief string `json:"brief"`
+}
+
+type staffLastItemView struct {
+	ID        int64             `json:"id"`
+	Status    state.InboxStatus `json:"status"`
+	SessionID int64             `json:"sessionId,omitempty"`
+	Timestamp string            `json:"timestamp,omitempty"`
+	Brief     string            `json:"brief"`
+	Detail    string            `json:"detail,omitempty"`
+}
+
+type staffView struct {
+	Name             string             `json:"name"`
+	Description      string             `json:"description,omitempty"`
+	Harness          harness.Name       `json:"harness,omitempty"`
+	Model            string             `json:"model,omitempty"`
+	Effort           string             `json:"effort,omitempty"`
+	Status           StaffStatus        `json:"status"`
+	ActiveKind       StaffActiveKind    `json:"activeKind,omitempty"`
+	ActiveItemID     int64              `json:"activeItemId,omitempty"`
+	ActiveItemStatus state.InboxStatus  `json:"activeItemStatus,omitempty"`
+	ActiveSessionID  int64              `json:"activeSessionId,omitempty"`
+	ActiveBrief      string             `json:"activeBrief,omitempty"`
+	QueuedCount      int                `json:"queuedCount"`
+	Queued           []staffQueuedView  `json:"queued,omitempty"`
+	LastItem         *staffLastItemView `json:"lastItem,omitempty"`
+}
+
+func toStaffView(member StaffMember) staffView {
+	var queued []staffQueuedView
+	if n := min(len(member.Queued), MaxStaffQueuedPreview); n > 0 {
+		queued = make([]staffQueuedView, 0, n)
+		for _, item := range member.Queued[:n] {
+			queued = append(queued, staffQueuedView{
+				ID:    item.ID,
+				Brief: truncateSummary(item.Brief, queuedPreviewRunes),
+			})
+		}
+	}
+	var lastItem *staffLastItemView
+	if member.LastItem != nil {
+		lastItem = &staffLastItemView{
+			ID:        member.LastItem.ID,
+			Status:    member.LastItem.Status,
+			SessionID: member.LastItem.SessionID,
+			Timestamp: formatTimestamp(member.LastItem.Timestamp),
+			Brief:     truncateSummary(member.LastItem.Brief, readPreviewRunes),
+			Detail:    truncateSummary(member.LastItem.Detail, readPreviewRunes),
+		}
+	}
+	return staffView{
+		Name:             member.Name,
+		Description:      strings.Join(strings.Fields(member.Description), " "),
+		Harness:          member.Harness,
+		Model:            member.Model,
+		Effort:           member.Effort,
+		Status:           member.Status(),
+		ActiveKind:       member.ActiveKind,
+		ActiveItemID:     member.ActiveItemID,
+		ActiveItemStatus: member.ActiveItemStatus,
+		ActiveSessionID:  member.ActiveSessionID,
+		ActiveBrief:      truncateSummary(member.ActiveBrief, readPreviewRunes),
+		QueuedCount:      member.QueuedCount,
+		Queued:           queued,
+		LastItem:         lastItem,
+	}
+}
+
 type inboxSummaryView struct {
 	ID          int64             `json:"id"`
 	ParentID    int64             `json:"parentId,omitempty"`
@@ -1150,13 +1237,13 @@ func SystemPrompt(customPrompt string, defaultHarness harness.Name, hasStaff boo
 	b.WriteString("# Chief of Staff\n\n")
 	b.WriteString("You are Pact's Chief of Staff. Your job is to quickly triage one incoming inbox item: handle small, non-code tasks directly when cheap and safe, or decide whether to dispatch work to agent(s) (optionally with an operator note or question), escalate to the human operator, or dismiss it.\n\n")
 	b.WriteString("## Persistent desk\n\n")
-	b.WriteString("`/home/pact/workspace` persists across triage runs. Check existing notes there when relevant to recall operator preferences, active projects, or routing patterns, and keep brief, organized notes (including created child item IDs returned by your decision tool) when something is worth remembering. Keep this desk clean: use a temporary directory (for example under `/tmp`) for any ephemeral git clone or rebase rather than cloning repositories into `/home/pact/workspace`.\n\n")
+	b.WriteString("`/home/pact/workspace` persists across triage runs. Check existing notes there when relevant to recall operator preferences, active projects, or routing patterns, and keep brief, structured notes (such as active PRs/owners, recorded outcomes, standing preferences, and created child item IDs returned by your decision tool, archiving older history when notes grow long) when something is worth remembering. Keep this desk clean: use a temporary directory (for example under `/tmp`) for any ephemeral git clone or rebase rather than cloning repositories into `/home/pact/workspace`.\n\n")
 	b.WriteString("## Direct handling vs. dispatch\n\n")
 	b.WriteString("You may handle a task directly without dispatching another agent only when it involves no code changes, requires minimal research, and can be completed in roughly one command or action (for example: creating an issue, rebasing a clean PR, updating issue/PR metadata, or answering a brief lookup).\n\n")
 	b.WriteString("Dispatch instead whenever the task involves code changes, non-trivial research, or multi-step engineering—or if a quick task hits surprises (such as rebase conflicts, failing checks, or broader investigation). If a direct attempt hits a surprise, stop and dispatch it with what you learned (or ask the human operator if a decision is needed).\n\n")
 	b.WriteString("## Read-only inspection tools\n\n")
 	b.WriteString("Before or after recording your decision, you may call these read-only `pact_chief` tools as many times as needed:\n")
-	b.WriteString("- `list_staff`: Refresh live staff availability (`idle`, `busy`, or `unconfirmed`), active session ID and brief, queued counts, and defaults.\n")
+	b.WriteString("- `list_staff`: Refresh live staff availability (`idle`, `busy`, or `unconfirmed`), active task/session details (`activeKind`, `activeItemId`, `activeItemStatus`, `activeSessionId`, `activeBrief`), bounded `queued` task previews and `queuedCount`, most recent terminal `lastItem` outcome, and defaults.\n")
 	b.WriteString("- `list_inbox`: Inspect recent or filtered inbox items by `target`, `status`, `parentId`, and `limit` (default 20, max 50).\n")
 	b.WriteString("- `get_inbox_item`: Read the full text, detail, linked session ID, and children of a specific inbox item.\n")
 	b.WriteString("- `list_wakeups`: Inspect scheduled Chief wakeups by `status` (defaults to `pending`) and `limit` (default 20, max 50).\n\n")
@@ -1259,18 +1346,11 @@ func writeStaffLine(b *strings.Builder, member StaffMember) {
 		fmt.Fprintf(b, " (defaults: %s)", strings.Join(defaults, ", "))
 	}
 
-	status := StaffStatusIdle
+	status := member.Status()
 	var details []string
-	if member.Busy {
-		status = StaffStatusBusy
-		brief := truncateSummary(member.ActiveBrief, 140)
-		switch {
-		case member.ActiveSessionID != 0 && brief != "":
-			details = append(details, fmt.Sprintf("session %d: %q", member.ActiveSessionID, brief))
-		case member.ActiveSessionID != 0:
-			details = append(details, fmt.Sprintf("session %d", member.ActiveSessionID))
-		case brief != "":
-			details = append(details, fmt.Sprintf("%q", brief))
+	if status != StaffStatusIdle {
+		if active := formatStaffActiveDetail(member); active != "" {
+			details = append(details, active)
 		}
 	}
 	if member.QueuedCount > 0 {
@@ -1281,6 +1361,99 @@ func writeStaffLine(b *strings.Builder, member StaffMember) {
 	} else {
 		fmt.Fprintf(b, " — %s\n", status)
 	}
+
+	if shown := min(len(member.Queued), promptQueuedMax); shown > 0 {
+		parts := make([]string, 0, shown)
+		for _, item := range member.Queued[:shown] {
+			parts = append(parts, fmt.Sprintf("#%d %q", item.ID, truncateSummary(item.Brief, promptQueuedRunes)))
+		}
+		fmt.Fprintf(b, "  queued: %s", strings.Join(parts, "; "))
+		if extra := member.QueuedCount - shown; extra > 0 {
+			fmt.Fprintf(b, " (+%d more)", extra)
+		}
+		b.WriteByte('\n')
+	}
+
+	if member.LastItem != nil {
+		last := member.LastItem
+		var meta []string
+		if last.SessionID != 0 {
+			meta = append(meta, fmt.Sprintf("session %d", last.SessionID))
+		}
+		if ts := formatTimestamp(last.Timestamp); ts != "" {
+			meta = append(meta, ts)
+		}
+		fmt.Fprintf(b, "  last: #%d [%s]", last.ID, last.Status)
+		if len(meta) > 0 {
+			fmt.Fprintf(b, " (%s)", strings.Join(meta, ", "))
+		}
+		if brief := truncateSummary(last.Brief, promptBriefRunes); brief != "" {
+			fmt.Fprintf(b, ": %q", brief)
+		}
+		if detail := truncateSummary(last.Detail, promptBriefRunes); detail != "" {
+			fmt.Fprintf(b, " — detail: %q", detail)
+		}
+		b.WriteByte('\n')
+	}
+}
+
+func formatStaffActiveDetail(member StaffMember) string {
+	brief := truncateSummary(member.ActiveBrief, promptBriefRunes)
+	var labelParts []string
+	switch member.ActiveKind {
+	case StaffActiveInbox:
+		if member.ActiveItemID != 0 {
+			labelParts = append(labelParts, fmt.Sprintf("inbox #%d", member.ActiveItemID))
+		}
+		if member.ActiveSessionID != 0 {
+			labelParts = append(labelParts, fmt.Sprintf("session %d", member.ActiveSessionID))
+		}
+	case StaffActiveResumed:
+		if member.ActiveSessionID != 0 {
+			labelParts = append(labelParts, fmt.Sprintf("resumed session %d", member.ActiveSessionID))
+		} else {
+			labelParts = append(labelParts, "resumed session")
+		}
+		if member.ActiveItemID != 0 {
+			labelParts = append(labelParts, formatActiveInboxRef(member.ActiveItemID, member.ActiveItemStatus))
+		}
+	case StaffActiveManual:
+		if member.ActiveSessionID != 0 {
+			labelParts = append(labelParts, fmt.Sprintf("manual session %d", member.ActiveSessionID))
+		} else {
+			labelParts = append(labelParts, "manual session")
+		}
+	case StaffActiveUnconfirmed:
+		if member.ActiveSessionID != 0 {
+			labelParts = append(labelParts, fmt.Sprintf("session %d", member.ActiveSessionID))
+		}
+		if member.ActiveItemID != 0 {
+			labelParts = append(labelParts, formatActiveInboxRef(member.ActiveItemID, member.ActiveItemStatus))
+		}
+	default:
+		if member.ActiveSessionID != 0 {
+			labelParts = append(labelParts, fmt.Sprintf("session %d", member.ActiveSessionID))
+		}
+	}
+
+	label := strings.Join(labelParts, ", ")
+	switch {
+	case label != "" && brief != "":
+		return fmt.Sprintf("%s: %q", label, brief)
+	case label != "":
+		return label
+	case brief != "":
+		return fmt.Sprintf("%q", brief)
+	default:
+		return ""
+	}
+}
+
+func formatActiveInboxRef(id int64, status state.InboxStatus) string {
+	if status != "" {
+		return fmt.Sprintf("inbox #%d %s", id, status)
+	}
+	return fmt.Sprintf("inbox #%d", id)
 }
 
 func truncateSummary(text string, limit int) string {
