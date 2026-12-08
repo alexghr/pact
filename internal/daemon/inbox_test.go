@@ -176,6 +176,7 @@ func postChiefToolHTTP(ctx context.Context, client *http.Client, endpoint, name 
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -188,9 +189,28 @@ func postChiefToolHTTP(ctx context.Context, client *http.Client, endpoint, name 
 func postChiefToolDirect(handler http.Handler, name string, args map[string]any) string {
 	req := httptest.NewRequest(http.MethodPost, "/harness/pact_chief", bytes.NewReader(chiefToolPayload(name, args)))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	return w.Body.String()
+}
+
+func chiefToolReplyText(t *testing.T, body string) string {
+	t.Helper()
+	var resp struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("decode chief tool reply %q: %v", body, err)
+	}
+	if len(resp.Result.Content) == 0 {
+		return ""
+	}
+	return resp.Result.Content[0].Text
 }
 
 func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
@@ -460,12 +480,12 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	_, client, endpoint = startChiefBridge(t, ctx, hDispatch)
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
 		"tasks": []map[string]any{{"staff": "bob", "brief": "Wrong mode"}},
-	}); err != nil || !strings.Contains(body, "staff is not configured") {
+	}); err != nil || !strings.Contains(body, `"isError":true`) || !strings.Contains(body, "staff") {
 		t.Fatalf("anonymous staff arg reply = %q, %v", body, err)
 	}
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
 		"tasks": []map[string]any{{"harness": "codex", "brief": "Wrong harness"}},
-	}); err != nil || !strings.Contains(body, "invalid harness") {
+	}); err != nil || !strings.Contains(body, `"isError":true`) || !strings.Contains(body, "harness") {
 		t.Fatalf("invalid harness reply = %q, %v", body, err)
 	}
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
@@ -857,12 +877,12 @@ func TestChiefTriageStaffRoutingOverHostBridge(t *testing.T) {
 	_, client, endpoint := startChiefBridge(t, ctx, h1)
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
 		"tasks": []map[string]any{{"brief": "Missing staff"}},
-	}); err != nil || !strings.Contains(body, "dispatch requires staff") {
+	}); err != nil || !strings.Contains(body, `"isError":true`) || !strings.Contains(body, "staff") {
 		t.Fatalf("missing staff reply = %q, %v", body, err)
 	}
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
 		"tasks": []map[string]any{{"staff": "bob", "brief": "Refactor API handler cleanly."}},
-	}); err != nil || strings.Contains(body, `"isError":true`) || !strings.Contains(body, `-> staff \"bob\"`) {
+	}); err != nil || strings.Contains(body, `"isError":true`) || !strings.Contains(chiefToolReplyText(t, body), `-> staff "bob"`) {
 		t.Fatalf("valid staff dispatch = %q, %v", body, err)
 	}
 	scheduler.finishTriage(ctx, ctx, h1, item1.ID, nil)

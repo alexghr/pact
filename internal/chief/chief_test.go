@@ -29,6 +29,7 @@ func postMCP(t *testing.T, handler http.Handler, body string) *httptest.Response
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/harness/pact_chief", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	return w
@@ -40,12 +41,33 @@ type rpcToolResponse struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
-		IsError bool `json:"isError"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+		IsError           bool            `json:"isError"`
 	} `json:"result"`
 	Error *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+func assertStructuredContentParity(t *testing.T, resp rpcToolResponse) {
+	t.Helper()
+	if len(resp.Result.Content) != 1 || resp.Result.Content[0].Type != "text" {
+		t.Fatalf("expected single text content block, got %+v", resp.Result.Content)
+	}
+	if len(resp.Result.StructuredContent) == 0 {
+		t.Fatalf("missing structuredContent in %+v", resp)
+	}
+	var fromText, fromStructured any
+	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &fromText); err != nil {
+		t.Fatalf("unmarshal content[0].text: %v (%s)", err, resp.Result.Content[0].Text)
+	}
+	if err := json.Unmarshal(resp.Result.StructuredContent, &fromStructured); err != nil {
+		t.Fatalf("unmarshal structuredContent: %v (%s)", err, resp.Result.StructuredContent)
+	}
+	if fromStructured == nil || !reflect.DeepEqual(fromText, fromStructured) {
+		t.Fatalf("structuredContent = %s, content[0].text = %s", resp.Result.StructuredContent, resp.Result.Content[0].Text)
+	}
 }
 
 func decodeToolResponse(t *testing.T, w *httptest.ResponseRecorder) rpcToolResponse {
@@ -67,20 +89,24 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		get := httptest.NewRequest(http.MethodGet, "/harness/pact_chief", nil)
 		gw := httptest.NewRecorder()
 		h.ServeHTTP(gw, get)
-		if gw.Code != http.StatusMethodNotAllowed {
-			t.Fatalf("GET status = %d, want 405", gw.Code)
+		if gw.Code != http.StatusMethodNotAllowed || gw.Header().Get("Allow") != "POST" {
+			t.Fatalf("GET status = %d Allow=%q, want 405 POST", gw.Code, gw.Header().Get("Allow"))
 		}
 
 		del := httptest.NewRequest(http.MethodDelete, "/harness/pact_chief", nil)
 		dw := httptest.NewRecorder()
 		h.ServeHTTP(dw, del)
-		if dw.Code != http.StatusNoContent {
-			t.Fatalf("DELETE status = %d, want 204", dw.Code)
+		if dw.Code != http.StatusMethodNotAllowed || dw.Header().Get("Allow") != "POST" {
+			t.Fatalf("DELETE status = %d Allow=%q, want 405 POST", dw.Code, dw.Header().Get("Allow"))
 		}
 
 		initW := postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
-		if initW.Code != http.StatusOK || !strings.Contains(initW.Body.String(), `"2025-06-18"`) {
-			t.Fatalf("initialize = %d %s", initW.Code, initW.Body.String())
+		if initW.Code != http.StatusOK || !strings.Contains(initW.Body.String(), `"2025-06-18"`) ||
+			!strings.HasPrefix(initW.Header().Get("Content-Type"), "application/json") ||
+			initW.Header().Get("Mcp-Session-Id") != "" ||
+			strings.Contains(initW.Body.String(), `"listChanged":true`) ||
+			strings.Contains(initW.Body.String(), `"logging"`) {
+			t.Fatalf("initialize = %d headers=%v %s", initW.Code, initW.Header(), initW.Body.String())
 		}
 
 		notifW := postMCP(t, h, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
@@ -100,9 +126,124 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			}
 		}
 
-		dupW := postMCP(t, h, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"a","reason":"b"}}}`)
-		if dupW.Code != http.StatusBadRequest {
-			t.Fatalf("duplicate JSON member status = %d, want 400", dupW.Code)
+		// Stateless 2026-07-28 discovery (used by agy) succeeds without opening a session
+		// or advertising listChanged subscriptions.
+		const meta2026 = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"agy-test","version":"1"}}`
+		discoverReq := httptest.NewRequest(http.MethodPost, "/harness/pact_chief", strings.NewReader(`{"jsonrpc":"2.0","id":4,"method":"server/discover","params":{`+meta2026+`}}`))
+		discoverReq.Header.Set("Content-Type", "application/json")
+		discoverReq.Header.Set("Accept", "application/json, text/event-stream")
+		discoverReq.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+		discoverReq.Header.Set("Mcp-Method", "server/discover")
+		discoverW := httptest.NewRecorder()
+		h.ServeHTTP(discoverW, discoverReq)
+		if discoverW.Code != http.StatusOK || !strings.Contains(discoverW.Body.String(), `"2026-07-28"`) ||
+			strings.Contains(discoverW.Body.String(), `"listChanged":true`) {
+			t.Fatalf("server/discover = %d %s", discoverW.Code, discoverW.Body.String())
+		}
+
+		// A 2026-07-28 subscriptions/listen request returns immediately instead of hanging
+		// because pact_chief does not advertise listChanged or resource subscriptions.
+		listenReq := httptest.NewRequest(http.MethodPost, "/harness/pact_chief", strings.NewReader(`{"jsonrpc":"2.0","id":5,"method":"subscriptions/listen","params":{"notifications":{"toolsListChanged":true},`+meta2026+`}}`))
+		listenReq.Header.Set("Content-Type", "application/json")
+		listenReq.Header.Set("Accept", "application/json, text/event-stream")
+		listenReq.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+		listenReq.Header.Set("Mcp-Method", "subscriptions/listen")
+		listenW := httptest.NewRecorder()
+		h.ServeHTTP(listenW, listenReq)
+		if listenW.Code != http.StatusOK {
+			t.Fatalf("subscriptions/listen = %d %s", listenW.Code, listenW.Body.String())
+		}
+
+		// Loopback TCP bridge requests with Host: host.docker.internal:<port> (macOS Docker Desktop)
+		// must be accepted rather than rejected by DNS rebinding localhost protection.
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+		hostReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/harness/pact_chief", strings.NewReader(`{"jsonrpc":"2.0","id":6,"method":"ping"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostReq.Host = "host.docker.internal:12345"
+		hostReq.Header.Set("Content-Type", "application/json")
+		hostReq.Header.Set("Accept", "application/json, text/event-stream")
+		hostResp, err := srv.Client().Do(hostReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostBody, _ := io.ReadAll(hostResp.Body)
+		_ = hostResp.Body.Close()
+		if hostResp.StatusCode != http.StatusOK {
+			t.Fatalf("Host: host.docker.internal status = %d, want 200: %s", hostResp.StatusCode, hostBody)
+		}
+
+		// Both legacy (pre-2026-07-28, including Pi) and 2026-07-28 tool calls
+		// propagate HTTP request cancellation into the tool callback and let
+		// ServeHTTP return promptly.
+		for _, tc := range []struct {
+			name            string
+			protocolVersion string
+			body            string
+			extraHeaders    map[string]string
+		}{
+			{
+				name: "legacy default (2025-03-26)",
+				body: `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_staff","arguments":{}}}`,
+			},
+			{
+				name:            "2025-06-18",
+				protocolVersion: "2025-06-18",
+				body:            `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_staff","arguments":{}}}`,
+			},
+			{
+				name:            "2026-07-28",
+				protocolVersion: "2026-07-28",
+				body:            `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_staff","arguments":{},` + meta2026 + `}}`,
+				extraHeaders: map[string]string{
+					"Mcp-Method": "tools/call",
+					"Mcp-Name":   "list_staff",
+				},
+			},
+		} {
+			entered := make(chan struct{})
+			canceled := make(chan error, 1)
+			hCancel := NewHandler(Actions{
+				ListStaff: func(ctx context.Context) ([]StaffMember, error) {
+					close(entered)
+					<-ctx.Done()
+					canceled <- ctx.Err()
+					return nil, ctx.Err()
+				},
+			})
+			reqCtx, cancelReq := context.WithCancel(t.Context())
+			cancelHTTPReq := httptest.NewRequest(http.MethodPost, "/harness/pact_chief", strings.NewReader(tc.body)).WithContext(reqCtx)
+			cancelHTTPReq.Header.Set("Content-Type", "application/json")
+			cancelHTTPReq.Header.Set("Accept", "application/json, text/event-stream")
+			if tc.protocolVersion != "" {
+				cancelHTTPReq.Header.Set("Mcp-Protocol-Version", tc.protocolVersion)
+			}
+			for k, v := range tc.extraHeaders {
+				cancelHTTPReq.Header.Set(k, v)
+			}
+			serveDone := make(chan struct{})
+			go func() {
+				defer close(serveDone)
+				hCancel.ServeHTTP(httptest.NewRecorder(), cancelHTTPReq)
+			}()
+			<-entered
+			cancelReq()
+			select {
+			case err := <-canceled:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("%s: propagated cancel err = %v, want context.Canceled", tc.name, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: request cancellation did not propagate to tool callback", tc.name)
+			}
+			select {
+			case <-serveDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: ServeHTTP did not return after request cancellation", tc.name)
+			}
+			hCancel.Close()
 		}
 	})
 
@@ -287,6 +428,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			!strings.Contains(resp.Result.Content[0].Text, `"status":"unconfirmed"`) {
 			t.Fatalf("list_staff = %+v decided=%v", resp, h.Decided())
 		}
+		assertStructuredContentParity(t, resp)
 
 		for _, call := range []string{
 			`{"name":"list_staff","arguments":{"extra":1}}`,
@@ -294,8 +436,11 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			`{"name":"list_inbox","arguments":{"limit":51}}`,
 			`{"name":"list_inbox","arguments":{"parentId":0}}`,
 			`{"name":"list_inbox","arguments":{"status":"bogus"}}`,
+			`{"name":"list_inbox","arguments":{"status":" QUEUED "}}`,
+			`{"name":"list_inbox","arguments":{"extra":true}}`,
 			`{"name":"get_inbox_item","arguments":{"id":0}}`,
 			`{"name":"get_inbox_item","arguments":{}}`,
+			`{"name":"get_inbox_item","arguments":{"id":1,"extra":true}}`,
 		} {
 			bad := decodeToolResponse(t, postMCP(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":%s}`, call)))
 			if !bad.Result.IsError {
@@ -303,10 +448,11 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			}
 		}
 
-		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_inbox","arguments":{"target":"bob","status":" QUEUED ","parentId":7,"limit":10}}}`))
+		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_inbox","arguments":{"target":"bob","status":"queued","parentId":7,"limit":10}}}`))
 		if resp.Result.IsError || h.Decided() || gotQuery != (InboxListQuery{Target: "bob", Status: "queued", ParentID: 7, Limit: 10}) {
 			t.Fatalf("list_inbox = %+v query=%+v decided=%v", resp, gotQuery, h.Decided())
 		}
+		assertStructuredContentParity(t, resp)
 
 		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"bob","brief":"Do work"}]}}}`))
 		if resp.Result.IsError || !h.Decided() {
@@ -317,6 +463,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		if resp.Result.IsError || !strings.Contains(resp.Result.Content[0].Text, `"children":[`) {
 			t.Fatalf("get_inbox_item after commit = %+v", resp)
 		}
+		assertStructuredContentParity(t, resp)
 		if listStaffCalls != 1 || listInboxCalls != 1 || getItemCalls != 1 {
 			t.Fatalf("read call counts = (%d, %d, %d), want (1, 1, 1)", listStaffCalls, listInboxCalls, getItemCalls)
 		}
@@ -558,17 +705,24 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		if err := json.Unmarshal(listW.Body.Bytes(), &listed); err != nil {
 			t.Fatal(err)
 		}
-		if len(listed.Result.Tools) == 0 || listed.Result.Tools[0].Name != "dispatch" {
-			t.Fatalf("unexpected tools/list: %+v", listed)
+		dispatchIdx := -1
+		for i, tool := range listed.Result.Tools {
+			if tool.Name == "dispatch" {
+				dispatchIdx = i
+				break
+			}
 		}
-		tasksSchema := listed.Result.Tools[0].InputSchema.Properties["tasks"]
+		if dispatchIdx < 0 {
+			t.Fatalf("tools/list missing dispatch: %+v", listed)
+		}
+		tasksSchema := listed.Result.Tools[dispatchIdx].InputSchema.Properties["tasks"]
 		if tasksSchema.MaxItems != DefaultMaxDispatchesPerTurn ||
 			strings.Join(tasksSchema.Items.Required, ",") != "staff,brief" ||
 			strings.Join(tasksSchema.Items.Properties["staff"].Enum, ",") != "bob,lexy" ||
 			strings.Join(tasksSchema.Items.Properties["harness"].Enum, ",") != "pi,agy" {
 			t.Fatalf("dispatch tasks schema = %+v", tasksSchema)
 		}
-		humanSchema := listed.Result.Tools[0].InputSchema.Properties["humanMessages"]
+		humanSchema := listed.Result.Tools[dispatchIdx].InputSchema.Properties["humanMessages"]
 		if strings.Join(humanSchema.Items.Properties["kind"].Enum, ",") != "note,question" {
 			t.Fatalf("dispatch humanMessages schema = %+v", humanSchema)
 		}
@@ -593,6 +747,32 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			!strings.Contains(resp.Result.Content[0].Text, `#42 -> staff "bob"`) ||
 			!strings.Contains(resp.Result.Content[0].Text, `#43 -> staff "lexy"`) {
 			t.Fatalf("unexpected staff dispatch reply: %+v", resp.Result.Content)
+		}
+
+		// Anonymous mode schema must omit staff and require only brief.
+		anonList := postMCP(t, NewHandler(Actions{MaxDispatchesPerTurn: 2}), `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
+		if anonList.Code != http.StatusOK {
+			t.Fatalf("anonymous tools/list status = %d: %s", anonList.Code, anonList.Body.String())
+		}
+		listed.Result.Tools = nil
+		if err := json.Unmarshal(anonList.Body.Bytes(), &listed); err != nil {
+			t.Fatal(err)
+		}
+		anonIdx := -1
+		for i, tool := range listed.Result.Tools {
+			if tool.Name == "dispatch" {
+				anonIdx = i
+				break
+			}
+		}
+		if anonIdx < 0 {
+			t.Fatalf("anonymous tools/list missing dispatch: %+v", listed)
+		}
+		anonTasks := listed.Result.Tools[anonIdx].InputSchema.Properties["tasks"]
+		if _, hasStaff := anonTasks.Items.Properties["staff"]; hasStaff ||
+			anonTasks.MaxItems != 2 ||
+			strings.Join(anonTasks.Items.Required, ",") != "brief" {
+			t.Fatalf("anonymous dispatch tasks schema = %+v", anonTasks)
 		}
 	})
 
@@ -657,7 +837,12 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 
 	var dispatched DispatchRequest
 	var dispatchCalls atomic.Int32
+	var listStaffCalls atomic.Int32
 	chiefHandler := NewHandler(Actions{
+		ListStaff: func(_ context.Context) ([]StaffMember, error) {
+			listStaffCalls.Add(1)
+			return []StaffMember{{Name: "bob", Harness: harness.Pi}}, nil
+		},
 		Dispatch: func(_ context.Context, req DispatchRequest) ([]CreatedItem, error) {
 			dispatchCalls.Add(1)
 			dispatched = req
@@ -679,7 +864,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		if turn.Add(1) == 1 {
 			arguments, _ := json.Marshal(map[string]string{
-				"code": `text(await tools.mcp__pact_chief__dispatch({tasks: [{harness: "agy", model: "gpt-6.2-sol", effort: "high", brief: "Prepare a draft PR"}], summary: "routed flaky test"}));`,
+				"code": `await tools.mcp__pact_chief__list_staff({}); text(await tools.mcp__pact_chief__dispatch({tasks: [{harness: "agy", model: "gpt-6.2-sol", effort: "high", brief: "Prepare a draft PR"}], summary: "routed flaky test"}));`,
 			})
 			chunk := map[string]any{
 				"id": "chief-turn-1",
@@ -773,8 +958,8 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		t.Fatalf("Pi did not settle: %v\n%s", scanner.Err(), stderr.String())
 	}
 
-	if dispatchCalls.Load() != 1 || !chiefHandler.Decided() {
-		t.Fatalf("dispatchCalls = %d, decided = %v", dispatchCalls.Load(), chiefHandler.Decided())
+	if listStaffCalls.Load() != 1 || dispatchCalls.Load() != 1 || !chiefHandler.Decided() {
+		t.Fatalf("listStaffCalls = %d, dispatchCalls = %d, decided = %v", listStaffCalls.Load(), dispatchCalls.Load(), chiefHandler.Decided())
 	}
 	want := DispatchRequest{
 		Tasks:   []DispatchTask{{Harness: "agy", Model: "gpt-6.2-sol", Effort: "high", Brief: "Prepare a draft PR"}},

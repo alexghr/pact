@@ -3,12 +3,8 @@ package chief
 
 import (
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
-	"mime"
 	"net/http"
 	"slices"
 	"strings"
@@ -18,6 +14,8 @@ import (
 
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/state"
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // HumanMessageKind classifies an operator message queued alongside dispatch tasks.
@@ -46,6 +44,7 @@ const (
 	maxHumanMessageBytes = 16 * 1024
 	maxSummaryBytes      = 4 * 1024
 	readPreviewRunes     = 240
+	maxRequestBodyBytes  = 1 << 20
 )
 
 // HumanMessageKinds returns all valid operator message kinds in canonical order.
@@ -209,6 +208,7 @@ type Handler struct {
 	actions          Actions
 	maxDispatches    int
 	maxHumanMessages int
+	httpHandler      *mcp.StreamableHTTPHandler
 
 	mu       sync.Mutex
 	state    decisionState
@@ -229,11 +229,42 @@ func NewHandler(actions Actions) *Handler {
 	if maxHumanMessages <= 0 {
 		maxHumanMessages = DefaultMaxHumanMessagesPerTurn
 	}
-	return &Handler{
+
+	h := &Handler{
 		actions:          actions,
 		maxDispatches:    maxDispatches,
 		maxHumanMessages: maxHumanMessages,
 	}
+
+	// Advertise only static tools (no logging or listChanged notifications) so
+	// clients do not open idle-blocking notification streams against pact_chief.
+	server := mcp.NewServer(
+		&mcp.Implementation{Name: "pact-chief", Version: "1"},
+		&mcp.ServerOptions{
+			Capabilities: &mcp.ServerCapabilities{
+				Tools: &mcp.ToolCapabilities{},
+			},
+		},
+	)
+	server.AddReceivingMiddleware(h.toolStateMiddleware)
+	h.registerTools(server)
+
+	// Stateless JSON responses avoid session state, GET/SSE streams, and
+	// keepalive heartbeats. DisableLocalhostProtection is required because
+	// macOS Docker Desktop reaches the loopback TCP bridge with
+	// Host: host.docker.internal:<port>.
+	h.httpHandler = mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return server },
+		&mcp.StreamableHTTPOptions{
+			Stateless:                    true,
+			JSONResponse:                 true,
+			DisableLocalhostProtection:   true,
+			PropagateRequestCancellation: true,
+			MaxRequestBodyBytes:          maxRequestBodyBytes,
+			StreamKeepAlive:              -1,
+		},
+	)
+	return h
 }
 
 func (h *Handler) Decided() bool {
@@ -243,7 +274,8 @@ func (h *Handler) Decided() bool {
 }
 
 // Close rejects new tool calls and waits for any in-flight tool callback to
-// settle before returning.
+// settle before returning. StreamableHTTPHandler.closeAll is unexported, so
+// Handler tracks closing and in-flight tool callbacks explicitly.
 func (h *Handler) Close() {
 	h.mu.Lock()
 	h.closed = true
@@ -262,252 +294,158 @@ func FormatHumanMessage(kind HumanMessageKind, text string) string {
 	return prefix + " " + text
 }
 
+type httpRequestContextKey struct{}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodDelete:
-		w.WriteHeader(http.StatusNoContent)
-		return
-	case http.MethodPost:
-	default:
-		w.Header().Set("Allow", "POST, DELETE")
-		http.Error(w, "use POST", http.StatusMethodNotAllowed)
-		return
-	}
+	reqCtx := r.Context()
+	r = r.WithContext(context.WithValue(reqCtx, httpRequestContextKey{}, reqCtx))
+	h.httpHandler.ServeHTTP(w, r)
+}
 
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	encoding := r.Header.Get("Content-Encoding")
-	if err != nil || mediaType != "application/json" || (encoding != "" && encoding != "identity") {
-		http.Error(w, "MCP messages require uncompressed application/json", http.StatusUnsupportedMediaType)
-		return
+// toolStateMiddleware enforces triage closure and single-write-decision state
+// before mcp.AddTool runs argument schema validation, so late or concurrent
+// write probes report triage/decision state even with invalid arguments. It
+// also bridges HTTP request cancellation into tool callbacks for legacy MCP
+// protocol versions (pre-2026-07-28) where go-sdk/mcp suppresses it.
+func (h *Handler) toolStateMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if method == "tools/call" {
+			if callReq, ok := req.(*mcp.CallToolRequest); ok {
+				switch callReq.Params.Name {
+				case "dispatch", "complete", "dismiss", "needs_human_input":
+					h.mu.Lock()
+					stateErr := h.writeStateErrorLocked()
+					h.mu.Unlock()
+					if stateErr != "" {
+						return toolErrorResult(stateErr), nil
+					}
+				case "list_staff", "list_inbox", "get_inbox_item":
+					h.mu.Lock()
+					closed := h.closed
+					h.mu.Unlock()
+					if closed {
+						return toolErrorResult("triage has ended"), nil
+					}
+				}
+			}
+			var cleanup func()
+			ctx, cleanup = bridgeHTTPRequestCancellation(ctx)
+			defer cleanup()
+		}
+		return next(ctx, method, req)
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-	_ = r.Body.Close()
+}
+
+// bridgeHTTPRequestCancellation forwards cancellation from the HTTP request
+// context stashed in ServeHTTP into the MCP handler context. go-sdk/mcp only
+// honors PropagateRequestCancellation for protocol >= 2026-07-28; older
+// clients (including Pi) run under jsonrpc2.notDone, which strips Done/Err
+// while still forwarding Value lookups.
+func bridgeHTTPRequestCancellation(ctx context.Context) (context.Context, func()) {
+	reqCtx, ok := ctx.Value(httpRequestContextKey{}).(context.Context)
+	if !ok || reqCtx == nil || reqCtx.Done() == nil {
+		return ctx, func() {}
+	}
+	if reqCtx.Err() != nil {
+		bridged, cancel := context.WithCancelCause(ctx)
+		cancel(context.Cause(reqCtx))
+		return bridged, func() {}
+	}
+	bridged, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(reqCtx, func() {
+		cancel(context.Cause(reqCtx))
+	})
+	return bridged, func() {
+		stop()
+		cancel(nil)
+	}
+}
+
+func (h *Handler) registerTools(server *mcp.Server) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "dispatch",
+		Description: dispatchDescription(h.actions.Staff, h.maxDispatches, h.maxHumanMessages),
+		InputSchema: dispatchInputSchema(h.actions.Staff, h.maxDispatches, h.maxHumanMessages),
+	}, h.handleDispatch)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "complete",
+		Description: "Mark the current inbox item completed after handling an eligible small, non-code task directly without queueing worker or human follow-up. Mutually exclusive with dispatch, needs_human_input, and dismiss.",
+	}, h.handleComplete)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "dismiss",
+		Description: "Dismiss the current inbox item without acting or queueing worker or human follow-up. Mutually exclusive with complete, dispatch, and needs_human_input.",
+	}, h.handleDismiss)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "needs_human_input",
+		Description: "Queue a standalone blocking question in the human inbox when operator clarification or a decision is needed before any worker can act.",
+	}, h.handleNeedsHumanInput)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_staff",
+		Description: "Read-only. Return live staff availability (idle, busy, or unconfirmed), active session ID and brief, queued counts, and defaults.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: &jsonschema.Schema{
+			Type:                 "object",
+			Properties:           map[string]*jsonschema.Schema{},
+			AdditionalProperties: falseSchema(),
+		},
+	}, h.handleListStaff)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_inbox",
+		Description: "Read-only. List inbox items (newest first) with optional target, status, parentId, and bounded limit filters.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: listInboxInputSchema(),
+	}, h.handleListInbox)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_inbox_item",
+		Description: "Read-only. Read full details (text, detail, status, sessionId, and children) for one inbox item.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: getInboxItemInputSchema(),
+	}, h.handleGetInboxItem)
+}
+
+type dispatchTaskInput struct {
+	Staff   *string `json:"staff,omitempty"`
+	Harness string  `json:"harness,omitempty"`
+	Model   string  `json:"model,omitempty"`
+	Effort  string  `json:"effort,omitempty"`
+	Brief   string  `json:"brief"`
+}
+
+type dispatchHumanMessageInput struct {
+	Kind string `json:"kind,omitempty"`
+	Text string `json:"text"`
+}
+
+type dispatchInput struct {
+	Tasks         []dispatchTaskInput         `json:"tasks"`
+	HumanMessages []dispatchHumanMessageInput `json:"humanMessages,omitempty"`
+	Summary       string                      `json:"summary,omitempty"`
+}
+
+func (h *Handler) handleDispatch(ctx context.Context, _ *mcp.CallToolRequest, raw dispatchInput) (*mcp.CallToolResult, any, error) {
+	input, err := h.validateDispatchInput(raw)
 	if err != nil {
-		status := http.StatusBadRequest
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			status = http.StatusRequestEntityTooLarge
-		}
-		http.Error(w, "cannot read MCP message (maximum 1 MiB)", status)
-		return
+		return nil, nil, err
 	}
-
-	var req struct {
-		JSONRPC string         `json:"jsonrpc"`
-		ID      jsontext.Value `json:"id"`
-		Method  string         `json:"method"`
-		Params  jsontext.Value `json:"params"`
+	if h.actions.Dispatch == nil {
+		return nil, nil, errors.New("dispatch action is unavailable")
 	}
-	if err := json.Unmarshal(data, &req); err != nil {
-		http.Error(w, "expected a single MCP message object", http.StatusBadRequest)
-		return
-	}
-	if len(req.ID) == 0 || strings.HasPrefix(req.Method, "notifications/") {
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-
-	switch req.Method {
-	case "initialize":
-		var params struct {
-			ProtocolVersion string `json:"protocolVersion"`
-		}
-		if len(req.Params) > 0 {
-			_ = json.Unmarshal(req.Params, &params)
-		}
-		version := params.ProtocolVersion
-		if version == "" {
-			version = "2025-03-26"
-		}
-		writeResult(w, req.ID, map[string]any{
-			"protocolVersion": version,
-			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]string{"name": "pact-chief", "version": "1"},
-		})
-	case "ping":
-		writeResult(w, req.ID, map[string]any{})
-	case "tools/list":
-		writeResult(w, req.ID, map[string]any{"tools": toolDefinitions(h.actions.Staff, h.maxDispatches, h.maxHumanMessages)})
-	case "tools/call":
-		h.handleToolCall(w, r, req.ID, req.Params)
-	default:
-		writeError(w, req.ID, -32601, fmt.Sprintf("unknown MCP method %q", req.Method))
-	}
-}
-
-func (h *Handler) handleToolCall(w http.ResponseWriter, r *http.Request, id, rawParams jsontext.Value) {
-	var params struct {
-		Name      string         `json:"name"`
-		Arguments jsontext.Value `json:"arguments"`
-	}
-	if err := json.Unmarshal(rawParams, &params); err != nil || params.Name == "" {
-		writeError(w, id, -32602, "tools/call requires a tool name")
-		return
-	}
-	args := params.Arguments
-	if len(args) == 0 {
-		args = jsontext.Value(`{}`)
-	}
-
-	switch params.Name {
-	case "list_staff":
-		h.handleListStaff(w, r, id, args)
-		return
-	case "list_inbox":
-		h.handleListInbox(w, r, id, args)
-		return
-	case "get_inbox_item":
-		h.handleGetInboxItem(w, r, id, args)
-		return
-	}
-
-	switch params.Name {
-	case "dispatch", "complete", "dismiss", "needs_human_input":
-		h.mu.Lock()
-		stateErr := h.writeStateErrorLocked()
-		h.mu.Unlock()
-		if stateErr != "" {
-			writeToolResult(w, id, stateErr, true)
-			return
-		}
-	}
-
-	var run func(context.Context) (string, error)
-	switch params.Name {
-	case "dispatch":
-		input, err := h.parseDispatchArgs(args)
+	return h.runWriteDecision(ctx, func(ctx context.Context) (string, error) {
+		created, err := h.actions.Dispatch(ctx, input)
 		if err != nil {
-			writeToolResult(w, id, err.Error(), true)
-			return
+			return "", err
 		}
-		if h.actions.Dispatch == nil {
-			writeToolResult(w, id, "dispatch action is unavailable", true)
-			return
-		}
-		run = func(ctx context.Context) (string, error) {
-			created, err := h.actions.Dispatch(ctx, input)
-			if err != nil {
-				return "", err
-			}
-			return formatDispatchReply(created), nil
-		}
-	case "complete":
-		var input struct {
-			Summary string `json:"summary"`
-		}
-		if err := json.Unmarshal(args, &input, json.RejectUnknownMembers(true)); err != nil {
-			writeToolResult(w, id, fmt.Sprintf("invalid complete arguments: %v", err), true)
-			return
-		}
-		summary := strings.TrimSpace(input.Summary)
-		if summary == "" || !utf8.ValidString(summary) {
-			writeToolResult(w, id, "complete requires a nonempty UTF-8 summary", true)
-			return
-		}
-		if len(summary) > maxSummaryBytes {
-			writeToolResult(w, id, fmt.Sprintf("complete summary exceeds maximum length of %d bytes", maxSummaryBytes), true)
-			return
-		}
-		if h.actions.Complete == nil {
-			writeToolResult(w, id, "complete action is unavailable", true)
-			return
-		}
-		run = func(ctx context.Context) (string, error) {
-			if err := h.actions.Complete(ctx, summary); err != nil {
-				return "", err
-			}
-			return "Completed inbox item. You may now finish your turn.", nil
-		}
-	case "dismiss":
-		var input struct {
-			Reason string `json:"reason"`
-		}
-		if err := json.Unmarshal(args, &input, json.RejectUnknownMembers(true)); err != nil {
-			writeToolResult(w, id, fmt.Sprintf("invalid dismiss arguments: %v", err), true)
-			return
-		}
-		reason := strings.TrimSpace(input.Reason)
-		if reason == "" || !utf8.ValidString(reason) {
-			writeToolResult(w, id, "dismiss requires a nonempty UTF-8 reason", true)
-			return
-		}
-		if len(reason) > maxSummaryBytes {
-			writeToolResult(w, id, fmt.Sprintf("dismiss reason exceeds maximum length of %d bytes", maxSummaryBytes), true)
-			return
-		}
-		if h.actions.Dismiss == nil {
-			writeToolResult(w, id, "dismiss action is unavailable", true)
-			return
-		}
-		run = func(ctx context.Context) (string, error) {
-			if err := h.actions.Dismiss(ctx, reason); err != nil {
-				return "", err
-			}
-			return "Dismissed inbox item. You may now finish your turn.", nil
-		}
-	case "needs_human_input":
-		var input struct {
-			Reason  string `json:"reason"`
-			Summary string `json:"summary,omitempty"`
-		}
-		if err := json.Unmarshal(args, &input, json.RejectUnknownMembers(true)); err != nil {
-			writeToolResult(w, id, fmt.Sprintf("invalid needs_human_input arguments: %v", err), true)
-			return
-		}
-		reason := strings.TrimSpace(input.Reason)
-		if reason == "" || !utf8.ValidString(reason) {
-			writeToolResult(w, id, "needs_human_input requires a nonempty UTF-8 reason", true)
-			return
-		}
-		if len(reason) > maxHumanMessageBytes {
-			writeToolResult(w, id, fmt.Sprintf("needs_human_input reason exceeds maximum length of %d bytes", maxHumanMessageBytes), true)
-			return
-		}
-		summary := strings.TrimSpace(input.Summary)
-		if !utf8.ValidString(summary) {
-			writeToolResult(w, id, "needs_human_input summary must be valid UTF-8", true)
-			return
-		}
-		if len(summary) > maxSummaryBytes {
-			writeToolResult(w, id, fmt.Sprintf("needs_human_input summary exceeds maximum length of %d bytes", maxSummaryBytes), true)
-			return
-		}
-		if h.actions.NeedsHumanInput == nil {
-			writeToolResult(w, id, "needs_human_input action is unavailable", true)
-			return
-		}
-		run = func(ctx context.Context) (string, error) {
-			itemID, err := h.actions.NeedsHumanInput(ctx, reason, summary)
-			if err != nil {
-				return "", err
-			}
-			return fmt.Sprintf("Queued human inbox item #%d. You may update your desk notes in /home/pact/workspace with this item ID and finish your turn.", itemID), nil
-		}
-	default:
-		writeError(w, id, -32602, fmt.Sprintf("unknown tool %q", params.Name))
-		return
-	}
-
-	h.runWriteDecision(w, r, id, run)
+		return formatDispatchReply(created), nil
+	})
 }
 
-func (h *Handler) parseDispatchArgs(args jsontext.Value) (DispatchRequest, error) {
-	var raw struct {
-		Tasks []struct {
-			Staff   *string `json:"staff,omitempty"`
-			Harness string  `json:"harness,omitempty"`
-			Model   string  `json:"model,omitempty"`
-			Effort  string  `json:"effort,omitempty"`
-			Brief   string  `json:"brief"`
-		} `json:"tasks"`
-		HumanMessages []struct {
-			Kind string `json:"kind,omitempty"`
-			Text string `json:"text"`
-		} `json:"humanMessages,omitempty"`
-		Summary string `json:"summary,omitempty"`
-	}
-	if err := json.Unmarshal(args, &raw, json.RejectUnknownMembers(true)); err != nil {
-		return DispatchRequest{}, fmt.Errorf("invalid dispatch arguments: %v", err)
-	}
+func (h *Handler) validateDispatchInput(raw dispatchInput) (DispatchRequest, error) {
 	if len(raw.Tasks) == 0 {
 		return DispatchRequest{}, errors.New("dispatch requires at least one task in tasks")
 	}
@@ -597,6 +535,84 @@ func (h *Handler) parseDispatchArgs(args jsontext.Value) (DispatchRequest, error
 	}, nil
 }
 
+type completeInput struct {
+	Summary string `json:"summary" jsonschema:"Brief summary of what was done or found, including any created IDs, URLs, or answers."`
+}
+
+func (h *Handler) handleComplete(ctx context.Context, _ *mcp.CallToolRequest, input completeInput) (*mcp.CallToolResult, any, error) {
+	summary := strings.TrimSpace(input.Summary)
+	if summary == "" || !utf8.ValidString(summary) {
+		return nil, nil, errors.New("complete requires a nonempty UTF-8 summary")
+	}
+	if len(summary) > maxSummaryBytes {
+		return nil, nil, fmt.Errorf("complete summary exceeds maximum length of %d bytes", maxSummaryBytes)
+	}
+	if h.actions.Complete == nil {
+		return nil, nil, errors.New("complete action is unavailable")
+	}
+	return h.runWriteDecision(ctx, func(ctx context.Context) (string, error) {
+		if err := h.actions.Complete(ctx, summary); err != nil {
+			return "", err
+		}
+		return "Completed inbox item. You may now finish your turn.", nil
+	})
+}
+
+type dismissInput struct {
+	Reason string `json:"reason" jsonschema:"Brief explanation of why no action or follow-up is needed."`
+}
+
+func (h *Handler) handleDismiss(ctx context.Context, _ *mcp.CallToolRequest, input dismissInput) (*mcp.CallToolResult, any, error) {
+	reason := strings.TrimSpace(input.Reason)
+	if reason == "" || !utf8.ValidString(reason) {
+		return nil, nil, errors.New("dismiss requires a nonempty UTF-8 reason")
+	}
+	if len(reason) > maxSummaryBytes {
+		return nil, nil, fmt.Errorf("dismiss reason exceeds maximum length of %d bytes", maxSummaryBytes)
+	}
+	if h.actions.Dismiss == nil {
+		return nil, nil, errors.New("dismiss action is unavailable")
+	}
+	return h.runWriteDecision(ctx, func(ctx context.Context) (string, error) {
+		if err := h.actions.Dismiss(ctx, reason); err != nil {
+			return "", err
+		}
+		return "Dismissed inbox item. You may now finish your turn.", nil
+	})
+}
+
+type needsHumanInput struct {
+	Reason  string `json:"reason" jsonschema:"What information, clarification, or decision is needed from the operator."`
+	Summary string `json:"summary,omitempty" jsonschema:"Optional brief triage summary recorded in the parent inbox item's detail."`
+}
+
+func (h *Handler) handleNeedsHumanInput(ctx context.Context, _ *mcp.CallToolRequest, input needsHumanInput) (*mcp.CallToolResult, any, error) {
+	reason := strings.TrimSpace(input.Reason)
+	if reason == "" || !utf8.ValidString(reason) {
+		return nil, nil, errors.New("needs_human_input requires a nonempty UTF-8 reason")
+	}
+	if len(reason) > maxHumanMessageBytes {
+		return nil, nil, fmt.Errorf("needs_human_input reason exceeds maximum length of %d bytes", maxHumanMessageBytes)
+	}
+	summary := strings.TrimSpace(input.Summary)
+	if !utf8.ValidString(summary) {
+		return nil, nil, errors.New("needs_human_input summary must be valid UTF-8")
+	}
+	if len(summary) > maxSummaryBytes {
+		return nil, nil, fmt.Errorf("needs_human_input summary exceeds maximum length of %d bytes", maxSummaryBytes)
+	}
+	if h.actions.NeedsHumanInput == nil {
+		return nil, nil, errors.New("needs_human_input action is unavailable")
+	}
+	return h.runWriteDecision(ctx, func(ctx context.Context) (string, error) {
+		itemID, err := h.actions.NeedsHumanInput(ctx, reason, summary)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Queued human inbox item #%d. You may update your desk notes in /home/pact/workspace with this item ID and finish your turn.", itemID), nil
+	})
+}
+
 func formatDispatchReply(created []CreatedItem) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Committed %d inbox item(s):", len(created))
@@ -618,74 +634,79 @@ func formatDispatchReply(created []CreatedItem) string {
 	return b.String()
 }
 
-func (h *Handler) handleListStaff(w http.ResponseWriter, r *http.Request, id, args jsontext.Value) {
-	var input struct{}
-	if err := json.Unmarshal(args, &input, json.RejectUnknownMembers(true)); err != nil {
-		writeToolResult(w, id, fmt.Sprintf("invalid list_staff arguments: %v", err), true)
-		return
+type listStaffInput struct{}
+
+type staffView struct {
+	Name            string       `json:"name"`
+	Description     string       `json:"description,omitempty"`
+	Harness         harness.Name `json:"harness,omitempty"`
+	Model           string       `json:"model,omitempty"`
+	Effort          string       `json:"effort,omitempty"`
+	Status          StaffStatus  `json:"status"`
+	ActiveSessionID int64        `json:"activeSessionId,omitempty"`
+	ActiveBrief     string       `json:"activeBrief,omitempty"`
+	QueuedCount     int          `json:"queuedCount"`
+}
+
+type listStaffOutput struct {
+	Staff []staffView `json:"staff"`
+}
+
+func toStaffView(member StaffMember) staffView {
+	return staffView{
+		Name:            member.Name,
+		Description:     strings.Join(strings.Fields(member.Description), " "),
+		Harness:         member.Harness,
+		Model:           member.Model,
+		Effort:          member.Effort,
+		Status:          member.Status(),
+		ActiveSessionID: member.ActiveSessionID,
+		ActiveBrief:     truncateSummary(member.ActiveBrief, readPreviewRunes),
+		QueuedCount:     member.QueuedCount,
 	}
+}
+
+func (h *Handler) handleListStaff(ctx context.Context, _ *mcp.CallToolRequest, _ listStaffInput) (*mcp.CallToolResult, listStaffOutput, error) {
 	if h.actions.ListStaff == nil {
-		writeToolResult(w, id, "list_staff action is unavailable", true)
-		return
+		return nil, listStaffOutput{}, errors.New("list_staff action is unavailable")
 	}
-	h.runReadTool(w, r, id, func(ctx context.Context) (string, error) {
+	out, err := runReadTool(h, ctx, func(ctx context.Context) (listStaffOutput, error) {
 		staff, err := h.actions.ListStaff(ctx)
 		if err != nil {
-			return "", err
-		}
-		type staffView struct {
-			Name            string       `json:"name"`
-			Description     string       `json:"description,omitempty"`
-			Harness         harness.Name `json:"harness,omitempty"`
-			Model           string       `json:"model,omitempty"`
-			Effort          string       `json:"effort,omitempty"`
-			Status          StaffStatus  `json:"status"`
-			ActiveSessionID int64        `json:"activeSessionId,omitempty"`
-			ActiveBrief     string       `json:"activeBrief,omitempty"`
-			QueuedCount     int          `json:"queuedCount"`
+			return listStaffOutput{}, err
 		}
 		views := make([]staffView, 0, len(staff))
 		for _, member := range staff {
-			views = append(views, staffView{
-				Name:            member.Name,
-				Description:     strings.Join(strings.Fields(member.Description), " "),
-				Harness:         member.Harness,
-				Model:           member.Model,
-				Effort:          member.Effort,
-				Status:          member.Status(),
-				ActiveSessionID: member.ActiveSessionID,
-				ActiveBrief:     truncateSummary(member.ActiveBrief, readPreviewRunes),
-				QueuedCount:     member.QueuedCount,
-			})
+			views = append(views, toStaffView(member))
 		}
-		return marshalToolJSON(map[string]any{"staff": views})
+		return listStaffOutput{Staff: views}, nil
 	})
+	return nil, out, err
 }
 
-func (h *Handler) handleListInbox(w http.ResponseWriter, r *http.Request, id, args jsontext.Value) {
-	var raw struct {
-		Target   string `json:"target,omitempty"`
-		Status   string `json:"status,omitempty"`
-		ParentID *int64 `json:"parentId,omitempty"`
-		Limit    *int   `json:"limit,omitempty"`
-	}
-	if err := json.Unmarshal(args, &raw, json.RejectUnknownMembers(true)); err != nil {
-		writeToolResult(w, id, fmt.Sprintf("invalid list_inbox arguments: %v", err), true)
-		return
-	}
+type listInboxInput struct {
+	Target   string `json:"target,omitempty" jsonschema:"Optional target filter (chief, worker, human, or staff name)."`
+	Status   string `json:"status,omitempty" jsonschema:"Optional status filter."`
+	ParentID *int64 `json:"parentId,omitempty" jsonschema:"Optional parent inbox item ID filter."`
+	Limit    *int   `json:"limit,omitempty"`
+}
+
+type listInboxOutput struct {
+	Items []inboxSummaryView `json:"items"`
+}
+
+func (h *Handler) handleListInbox(ctx context.Context, _ *mcp.CallToolRequest, raw listInboxInput) (*mcp.CallToolResult, listInboxOutput, error) {
 	limit := DefaultListInboxLimit
 	if raw.Limit != nil {
 		if *raw.Limit < 1 || *raw.Limit > MaxListInboxLimit {
-			writeToolResult(w, id, fmt.Sprintf("limit must be between 1 and %d", MaxListInboxLimit), true)
-			return
+			return nil, listInboxOutput{}, fmt.Errorf("limit must be between 1 and %d", MaxListInboxLimit)
 		}
 		limit = *raw.Limit
 	}
 	var parentID int64
 	if raw.ParentID != nil {
 		if *raw.ParentID < 1 {
-			writeToolResult(w, id, "parentId must be a positive integer", true)
-			return
+			return nil, listInboxOutput{}, errors.New("parentId must be a positive integer")
 		}
 		parentID = *raw.ParentID
 	}
@@ -694,13 +715,11 @@ func (h *Handler) handleListInbox(w http.ResponseWriter, r *http.Request, id, ar
 		var err error
 		status, err = state.ParseInboxStatus(raw.Status)
 		if err != nil {
-			writeToolResult(w, id, err.Error(), true)
-			return
+			return nil, listInboxOutput{}, err
 		}
 	}
 	if h.actions.ListInbox == nil {
-		writeToolResult(w, id, "list_inbox action is unavailable", true)
-		return
+		return nil, listInboxOutput{}, errors.New("list_inbox action is unavailable")
 	}
 
 	query := InboxListQuery{
@@ -709,62 +728,58 @@ func (h *Handler) handleListInbox(w http.ResponseWriter, r *http.Request, id, ar
 		ParentID: parentID,
 		Limit:    limit,
 	}
-	h.runReadTool(w, r, id, func(ctx context.Context) (string, error) {
+	out, err := runReadTool(h, ctx, func(ctx context.Context) (listInboxOutput, error) {
 		items, err := h.actions.ListInbox(ctx, query)
 		if err != nil {
-			return "", err
+			return listInboxOutput{}, err
 		}
 		views := make([]inboxSummaryView, 0, len(items))
 		for _, item := range items {
 			views = append(views, toInboxSummaryView(item))
 		}
-		return marshalToolJSON(map[string]any{"items": views})
+		return listInboxOutput{Items: views}, nil
 	})
+	return nil, out, err
 }
 
-func (h *Handler) handleGetInboxItem(w http.ResponseWriter, r *http.Request, id, args jsontext.Value) {
-	var raw struct {
-		ID *int64 `json:"id"`
-	}
-	if err := json.Unmarshal(args, &raw, json.RejectUnknownMembers(true)); err != nil {
-		writeToolResult(w, id, fmt.Sprintf("invalid get_inbox_item arguments: %v", err), true)
-		return
-	}
-	if raw.ID == nil || *raw.ID < 1 {
-		writeToolResult(w, id, "get_inbox_item requires a positive integer id", true)
-		return
+type getInboxItemInput struct {
+	ID int64 `json:"id" jsonschema:"Inbox item ID to inspect."`
+}
+
+type inboxItemDetailView struct {
+	ID        int64              `json:"id"`
+	ParentID  int64              `json:"parentId,omitempty"`
+	Target    string             `json:"target"`
+	Source    state.InboxSource  `json:"source"`
+	Status    state.InboxStatus  `json:"status"`
+	SessionID int64              `json:"sessionId,omitempty"`
+	Harness   harness.Name       `json:"harness,omitempty"`
+	Model     string             `json:"model,omitempty"`
+	Effort    string             `json:"effort,omitempty"`
+	CreatedAt string             `json:"createdAt,omitempty"`
+	Text      string             `json:"text"`
+	Detail    string             `json:"detail,omitempty"`
+	Children  []inboxSummaryView `json:"children"`
+}
+
+func (h *Handler) handleGetInboxItem(ctx context.Context, _ *mcp.CallToolRequest, raw getInboxItemInput) (*mcp.CallToolResult, inboxItemDetailView, error) {
+	if raw.ID < 1 {
+		return nil, inboxItemDetailView{}, errors.New("get_inbox_item requires a positive integer id")
 	}
 	if h.actions.GetInboxItem == nil {
-		writeToolResult(w, id, "get_inbox_item action is unavailable", true)
-		return
+		return nil, inboxItemDetailView{}, errors.New("get_inbox_item action is unavailable")
 	}
 
-	itemID := *raw.ID
-	h.runReadTool(w, r, id, func(ctx context.Context) (string, error) {
-		detail, err := h.actions.GetInboxItem(ctx, itemID)
+	out, err := runReadTool(h, ctx, func(ctx context.Context) (inboxItemDetailView, error) {
+		detail, err := h.actions.GetInboxItem(ctx, raw.ID)
 		if err != nil {
-			return "", err
+			return inboxItemDetailView{}, err
 		}
 		children := make([]inboxSummaryView, 0, len(detail.Children))
 		for _, child := range detail.Children {
 			children = append(children, toInboxSummaryView(child))
 		}
-		type detailView struct {
-			ID        int64              `json:"id"`
-			ParentID  int64              `json:"parentId,omitempty"`
-			Target    string             `json:"target"`
-			Source    state.InboxSource  `json:"source"`
-			Status    state.InboxStatus  `json:"status"`
-			SessionID int64              `json:"sessionId,omitempty"`
-			Harness   harness.Name       `json:"harness,omitempty"`
-			Model     string             `json:"model,omitempty"`
-			Effort    string             `json:"effort,omitempty"`
-			CreatedAt string             `json:"createdAt,omitempty"`
-			Text      string             `json:"text"`
-			Detail    string             `json:"detail,omitempty"`
-			Children  []inboxSummaryView `json:"children"`
-		}
-		return marshalToolJSON(detailView{
+		return inboxItemDetailView{
 			ID:        detail.Item.ID,
 			ParentID:  detail.Item.ParentID,
 			Target:    detail.Item.Target,
@@ -778,8 +793,9 @@ func (h *Handler) handleGetInboxItem(w http.ResponseWriter, r *http.Request, id,
 			Text:      detail.Item.Text,
 			Detail:    detail.Item.Detail,
 			Children:  children,
-		})
+		}, nil
 	})
+	return nil, out, err
 }
 
 type inboxSummaryView struct {
@@ -821,37 +837,30 @@ func formatTimestamp(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
 }
 
-func marshalToolJSON(value any) (string, error) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return "", err
+func textResult(text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: text}},
 	}
-	return string(data), nil
 }
 
-func (h *Handler) runReadTool(w http.ResponseWriter, r *http.Request, id jsontext.Value, run func(context.Context) (string, error)) {
+func toolErrorResult(message string) *mcp.CallToolResult {
+	res := &mcp.CallToolResult{}
+	res.SetError(errors.New(message))
+	return res
+}
+
+func runReadTool[Out any](h *Handler, ctx context.Context, run func(context.Context) (Out, error)) (Out, error) {
+	var zero Out
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		writeToolResult(w, id, "triage has ended", true)
-		return
+		return zero, errors.New("triage has ended")
 	}
 	h.inFlight.Add(1)
 	h.mu.Unlock()
 
-	var (
-		message string
-		err     error
-	)
-	func() {
-		defer h.inFlight.Done()
-		message, err = run(r.Context())
-	}()
-	if err != nil {
-		writeToolResult(w, id, err.Error(), true)
-		return
-	}
-	writeToolResult(w, id, message, false)
+	defer h.inFlight.Done()
+	return run(ctx)
 }
 
 func (h *Handler) writeStateErrorLocked() string {
@@ -868,12 +877,11 @@ func (h *Handler) writeStateErrorLocked() string {
 	}
 }
 
-func (h *Handler) runWriteDecision(w http.ResponseWriter, r *http.Request, id jsontext.Value, run func(context.Context) (string, error)) {
+func (h *Handler) runWriteDecision(ctx context.Context, run func(context.Context) (string, error)) (*mcp.CallToolResult, any, error) {
 	h.mu.Lock()
 	if stateErr := h.writeStateErrorLocked(); stateErr != "" {
 		h.mu.Unlock()
-		writeToolResult(w, id, stateErr, true)
-		return
+		return nil, nil, errors.New(stateErr)
 	}
 	h.state = decisionInProgress
 	h.inFlight.Add(1)
@@ -895,14 +903,13 @@ func (h *Handler) runWriteDecision(w http.ResponseWriter, r *http.Request, id js
 			}
 			h.mu.Unlock()
 		}()
-		message, err = run(r.Context())
+		message, err = run(ctx)
 		committed = err == nil
 	}()
 	if err != nil {
-		writeToolResult(w, id, err.Error(), true)
-		return
+		return nil, nil, err
 	}
-	writeToolResult(w, id, message, false)
+	return textResult(message), nil, nil
 }
 
 func SystemPrompt(customPrompt string, defaultHarness harness.Name, hasStaff bool, maxDispatches, maxHumanMessages int) string {
@@ -1044,227 +1051,136 @@ func truncateSummary(text string, limit int) string {
 	return string(runes[:limit-1]) + "…"
 }
 
-func toolDefinitions(staff []string, maxDispatches, maxHumanMessages int) []map[string]any {
-	dispatchDesc := fmt.Sprintf("Atomically complete this triage item and queue 1..%d worker task(s) (plus up to %d optional operator message(s)). Call at most one write decision tool per triage.", maxDispatches, maxHumanMessages)
+func falseSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{Not: &jsonschema.Schema{}}
+}
+
+func enumValues[T ~string](values []T) []any {
+	out := make([]any, len(values))
+	for i, v := range values {
+		out[i] = string(v)
+	}
+	return out
+}
+
+func mustSchema[T any]() *jsonschema.Schema {
+	s, err := jsonschema.For[T](nil)
+	if err != nil {
+		panic(fmt.Sprintf("infer schema for %T: %v", *new(T), err))
+	}
+	return s
+}
+
+func dispatchDescription(staff []string, maxDispatches, maxHumanMessages int) string {
+	if len(staff) > 0 {
+		return fmt.Sprintf("Atomically complete this triage item and queue 1..%d staff task(s) (plus up to %d optional operator message(s)). Tasks for distinct staff run in parallel; multiple tasks for the same staff serialize FIFO. Call at most one write decision tool per triage.", maxDispatches, maxHumanMessages)
+	}
+	return fmt.Sprintf("Atomically complete this triage item and queue 1..%d worker task(s) (plus up to %d optional operator message(s)). Call at most one write decision tool per triage.", maxDispatches, maxHumanMessages)
+}
+
+func dispatchInputSchema(staff []string, maxDispatches, maxHumanMessages int) *jsonschema.Schema {
 	taskRequired := []string{"brief"}
 	harnessDesc := "Worker harness to run. Omit to use Pact's defaultHarness."
 	modelDesc := "Model name for the selected harness. Omit to use the harness default."
 	effortDesc := "Reasoning effort for the selected harness (e.g. low, medium, high, xhigh, max). Omit to use the harness default."
 	if len(staff) > 0 {
-		dispatchDesc = fmt.Sprintf("Atomically complete this triage item and queue 1..%d staff task(s) (plus up to %d optional operator message(s)). Tasks for distinct staff run in parallel; multiple tasks for the same staff serialize FIFO. Call at most one write decision tool per triage.", maxDispatches, maxHumanMessages)
 		taskRequired = []string{"staff", "brief"}
 		harnessDesc = "Optional harness override. Omit to use the staff member's default harness (or Pact's defaultHarness)."
 		modelDesc = "Optional model override. Omit to use the staff member's default model."
 		effortDesc = "Optional reasoning effort override (e.g. low, medium, high, xhigh, max). Omit to use the staff member's default effort."
 	}
 
-	taskProperties := map[string]any{
-		"brief": map[string]any{
-			"type":        "string",
-			"description": "Self-contained actionable instructions for the worker session.",
+	taskProperties := map[string]*jsonschema.Schema{
+		"brief": {
+			Type:        "string",
+			Description: "Self-contained actionable instructions for the worker session.",
 		},
-		"harness": map[string]any{
-			"type":        "string",
-			"enum":        harness.Names(),
-			"description": harnessDesc,
+		"harness": {
+			Type:        "string",
+			Enum:        enumValues(harness.Names()),
+			Description: harnessDesc,
 		},
-		"model": map[string]any{
-			"type":        "string",
-			"description": modelDesc,
+		"model": {
+			Type:        "string",
+			Description: modelDesc,
 		},
-		"effort": map[string]any{
-			"type":        "string",
-			"description": effortDesc,
+		"effort": {
+			Type:        "string",
+			Description: effortDesc,
 		},
 	}
 	if len(staff) > 0 {
-		taskProperties["staff"] = map[string]any{
-			"type":        "string",
-			"enum":        staff,
-			"description": "Configured staff profile name to assign this task to.",
+		taskProperties["staff"] = &jsonschema.Schema{
+			Type:        "string",
+			Enum:        enumValues(staff),
+			Description: "Configured staff profile name to assign this task to.",
 		}
 	}
 
-	return []map[string]any{
-		{
-			"name":        "dispatch",
-			"description": dispatchDesc,
-			"inputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"tasks"},
-				"properties": map[string]any{
-					"tasks": map[string]any{
-						"type":        "array",
-						"minItems":    1,
-						"maxItems":    maxDispatches,
-						"description": fmt.Sprintf("Tasks to enqueue atomically (1 to %d).", maxDispatches),
-						"items": map[string]any{
-							"type":                 "object",
-							"additionalProperties": false,
-							"required":             taskRequired,
-							"properties":           taskProperties,
+	return &jsonschema.Schema{
+		Type:                 "object",
+		AdditionalProperties: falseSchema(),
+		Required:             []string{"tasks"},
+		Properties: map[string]*jsonschema.Schema{
+			"tasks": {
+				Type:        "array",
+				MinItems:    new(1),
+				MaxItems:    new(maxDispatches),
+				Description: fmt.Sprintf("Tasks to enqueue atomically (1 to %d).", maxDispatches),
+				Items: &jsonschema.Schema{
+					Type:                 "object",
+					AdditionalProperties: falseSchema(),
+					Required:             taskRequired,
+					Properties:           taskProperties,
+				},
+			},
+			"humanMessages": {
+				Type:        "array",
+				MaxItems:    new(maxHumanMessages),
+				Description: fmt.Sprintf("Optional operator messages to enqueue atomically alongside tasks (up to %d).", maxHumanMessages),
+				Items: &jsonschema.Schema{
+					Type:                 "object",
+					AdditionalProperties: falseSchema(),
+					Required:             []string{"text"},
+					Properties: map[string]*jsonschema.Schema{
+						"kind": {
+							Type:        "string",
+							Enum:        enumValues(HumanMessageKinds()),
+							Description: "Message kind: \"note\" (default, non-blocking breakdown/caveat) or \"question\" (blocking operator input).",
+						},
+						"text": {
+							Type:        "string",
+							Description: "Message body for the operator's human inbox.",
 						},
 					},
-					"humanMessages": map[string]any{
-						"type":        "array",
-						"maxItems":    maxHumanMessages,
-						"description": fmt.Sprintf("Optional operator messages to enqueue atomically alongside tasks (up to %d).", maxHumanMessages),
-						"items": map[string]any{
-							"type":                 "object",
-							"additionalProperties": false,
-							"required":             []string{"text"},
-							"properties": map[string]any{
-								"kind": map[string]any{
-									"type":        "string",
-									"enum":        HumanMessageKinds(),
-									"description": "Message kind: \"note\" (default, non-blocking breakdown/caveat) or \"question\" (blocking operator input).",
-								},
-								"text": map[string]any{
-									"type":        "string",
-									"description": "Message body for the operator's human inbox.",
-								},
-							},
-						},
-					},
-					"summary": map[string]any{
-						"type":        "string",
-						"description": "Optional brief triage summary recorded in the parent inbox item's detail.",
-					},
 				},
 			},
-		},
-		{
-			"name":        "complete",
-			"description": "Mark the current inbox item completed after handling an eligible small, non-code task directly without queueing worker or human follow-up. Mutually exclusive with dispatch, needs_human_input, and dismiss.",
-			"inputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"summary"},
-				"properties": map[string]any{
-					"summary": map[string]any{
-						"type":        "string",
-						"description": "Brief summary of what was done or found, including any created IDs, URLs, or answers.",
-					},
-				},
-			},
-		},
-		{
-			"name":        "dismiss",
-			"description": "Dismiss the current inbox item without acting or queueing worker or human follow-up. Mutually exclusive with complete, dispatch, and needs_human_input.",
-			"inputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"reason"},
-				"properties": map[string]any{
-					"reason": map[string]any{
-						"type":        "string",
-						"description": "Brief explanation of why no action or follow-up is needed.",
-					},
-				},
-			},
-		},
-		{
-			"name":        "needs_human_input",
-			"description": "Queue a standalone blocking question in the human inbox when operator clarification or a decision is needed before any worker can act.",
-			"inputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"reason"},
-				"properties": map[string]any{
-					"reason": map[string]any{
-						"type":        "string",
-						"description": "What information, clarification, or decision is needed from the operator.",
-					},
-					"summary": map[string]any{
-						"type":        "string",
-						"description": "Optional brief triage summary recorded in the parent inbox item's detail.",
-					},
-				},
-			},
-		},
-		{
-			"name":        "list_staff",
-			"description": "Read-only. Return live staff availability (idle, busy, or unconfirmed), active session ID and brief, queued counts, and defaults.",
-			"inputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties":           map[string]any{},
-			},
-		},
-		{
-			"name":        "list_inbox",
-			"description": "Read-only. List inbox items (newest first) with optional target, status, parentId, and bounded limit filters.",
-			"inputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"properties": map[string]any{
-					"target": map[string]any{
-						"type":        "string",
-						"description": "Optional target filter (chief, worker, human, or staff name).",
-					},
-					"status": map[string]any{
-						"type":        "string",
-						"enum":        state.InboxStatuses(),
-						"description": "Optional status filter.",
-					},
-					"parentId": map[string]any{
-						"type":        "integer",
-						"minimum":     1,
-						"description": "Optional parent inbox item ID filter.",
-					},
-					"limit": map[string]any{
-						"type":        "integer",
-						"minimum":     1,
-						"maximum":     MaxListInboxLimit,
-						"description": fmt.Sprintf("Maximum number of items to return (default %d, max %d).", DefaultListInboxLimit, MaxListInboxLimit),
-					},
-				},
-			},
-		},
-		{
-			"name":        "get_inbox_item",
-			"description": "Read-only. Read full details (text, detail, status, sessionId, and children) for one inbox item.",
-			"inputSchema": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"id"},
-				"properties": map[string]any{
-					"id": map[string]any{
-						"type":        "integer",
-						"minimum":     1,
-						"description": "Inbox item ID to inspect.",
-					},
-				},
+			"summary": {
+				Type:        "string",
+				Description: "Optional brief triage summary recorded in the parent inbox item's detail.",
 			},
 		},
 	}
 }
 
-func writeResult(w http.ResponseWriter, id jsontext.Value, result any) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.MarshalWrite(w, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"result":  result,
-	})
+func listInboxInputSchema() *jsonschema.Schema {
+	s := mustSchema[listInboxInput]()
+	s.Properties["status"].Enum = enumValues(state.InboxStatuses())
+	parentID := s.Properties["parentId"]
+	parentID.Types = nil
+	parentID.Type = "integer"
+	parentID.Minimum = new(1.0)
+	limit := s.Properties["limit"]
+	limit.Types = nil
+	limit.Type = "integer"
+	limit.Minimum = new(1.0)
+	limit.Maximum = new(float64(MaxListInboxLimit))
+	limit.Description = fmt.Sprintf("Maximum number of items to return (default %d, max %d).", DefaultListInboxLimit, MaxListInboxLimit)
+	return s
 }
 
-func writeToolResult(w http.ResponseWriter, id jsontext.Value, text string, isError bool) {
-	result := map[string]any{
-		"content": []map[string]string{{"type": "text", "text": text}},
-	}
-	if isError {
-		result["isError"] = true
-	}
-	writeResult(w, id, result)
-}
-
-func writeError(w http.ResponseWriter, id jsontext.Value, code int, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.MarshalWrite(w, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"error":   map[string]any{"code": code, "message": message},
-	})
+func getInboxItemInputSchema() *jsonschema.Schema {
+	s := mustSchema[getInboxItemInput]()
+	s.Properties["id"].Minimum = new(1.0)
+	return s
 }
