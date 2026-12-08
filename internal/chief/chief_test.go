@@ -120,7 +120,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 
 		listW := postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
-		for _, tool := range []string{`"dispatch"`, `"complete"`, `"dismiss"`, `"needs_human_input"`, `"list_staff"`, `"list_inbox"`, `"get_inbox_item"`} {
+		for _, tool := range []string{`"dispatch"`, `"complete"`, `"dismiss"`, `"needs_human_input"`, `"list_staff"`, `"list_inbox"`, `"get_inbox_item"`, `"schedule_wakeup"`, `"list_wakeups"`, `"cancel_wakeup"`} {
 			if listW.Code != http.StatusOK || !strings.Contains(listW.Body.String(), tool) {
 				t.Fatalf("tools/list missing %s: %d %s", tool, listW.Code, listW.Body.String())
 			}
@@ -264,7 +264,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 					{ID: 43, Target: "human", Kind: HumanMessageKindNote},
 				}, nil
 			},
-			Dismiss: func(_ context.Context, _ string) error {
+			Dismiss: func(_ context.Context, _ DismissRequest) error {
 				t.Error("dismiss should not be called after dispatch")
 				return nil
 			},
@@ -315,32 +315,32 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 	})
 
 	t.Run("complete, dismiss, and needs_human_input", func(t *testing.T) {
-		var completed string
+		var completed CompleteRequest
 		var readCalls int
 		h0 := NewHandler(Actions{
-			Complete: func(_ context.Context, summary string) error {
-				completed = summary
-				return nil
+			Complete: func(_ context.Context, req CompleteRequest) (int64, error) {
+				completed = req
+				return 0, nil
 			},
-			Dismiss: func(_ context.Context, _ string) error {
+			Dismiss: func(_ context.Context, _ DismissRequest) error {
 				t.Error("dismiss should not be called after complete")
 				return nil
 			},
 			ListInbox: func(_ context.Context, _ InboxListQuery) ([]InboxItemSummary, error) {
 				readCalls++
-				return []InboxItemSummary{{ID: 1, Target: state.InboxTargetChief, Source: state.InboxSourceManual, Status: state.InboxStatusCompleted, Detail: completed}}, nil
+				return []InboxItemSummary{{ID: 1, Target: state.InboxTargetChief, Source: state.InboxSourceManual, Status: state.InboxStatusCompleted, Detail: completed.Summary}}, nil
 			},
 		})
 		oversizedSummary, _ := json.Marshal(map[string]string{"summary": strings.Repeat("a", maxSummaryBytes+1)})
 		for _, args := range []string{`{"summary":"  "}`, `{"summary":"done","extra":true}`, string(oversizedSummary)} {
 			resp := decodeToolResponse(t, postMCP(t, h0, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"complete","arguments":%s}}`, args)))
-			if !resp.Result.IsError || h0.Decided() || completed != "" {
-				t.Fatalf("invalid complete %s = %+v decided=%v summary=%q", args, resp, h0.Decided(), completed)
+			if !resp.Result.IsError || h0.Decided() || completed.Summary != "" {
+				t.Fatalf("invalid complete %s = %+v decided=%v summary=%q", args, resp, h0.Decided(), completed.Summary)
 			}
 		}
 		resp := decodeToolResponse(t, postMCP(t, h0, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"complete","arguments":{"summary":"  Created issue #42  "}}}`))
-		if resp.Result.IsError || !h0.Decided() || completed != "Created issue #42" {
-			t.Fatalf("complete = %+v decided=%v summary=%q", resp, h0.Decided(), completed)
+		if resp.Result.IsError || !h0.Decided() || completed.Summary != "Created issue #42" {
+			t.Fatalf("complete = %+v decided=%v summary=%q", resp, h0.Decided(), completed.Summary)
 		}
 		resp = decodeToolResponse(t, postMCP(t, h0, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dismiss","arguments":{"reason":"changed mind"}}}`))
 		if !resp.Result.IsError || len(resp.Result.Content) == 0 || !strings.Contains(resp.Result.Content[0].Text, "already been recorded") {
@@ -353,13 +353,13 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 
 		var dismissed string
 		h1 := NewHandler(Actions{
-			Dismiss: func(_ context.Context, reason string) error {
-				dismissed = reason
+			Dismiss: func(_ context.Context, req DismissRequest) error {
+				dismissed = req.Reason
 				return nil
 			},
-			Complete: func(_ context.Context, _ string) error {
+			Complete: func(_ context.Context, _ CompleteRequest) (int64, error) {
 				t.Error("complete must be rejected after dismiss")
-				return nil
+				return 0, nil
 			},
 			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
 				t.Error("dispatch must be rejected after dismiss")
@@ -381,9 +381,9 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 
 		var needed, gotSummary string
 		h2 := NewHandler(Actions{
-			NeedsHumanInput: func(_ context.Context, reason, summary string) (int64, error) {
-				needed = reason
-				gotSummary = summary
+			NeedsHumanInput: func(_ context.Context, req NeedsHumanInputRequest) (int64, error) {
+				needed = req.Reason
+				gotSummary = req.Summary
 				return 99, nil
 			},
 		})
@@ -480,7 +480,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		h := NewHandler(Actions{
-			Dismiss: func(_ context.Context, _ string) error {
+			Dismiss: func(_ context.Context, _ DismissRequest) error {
 				if calls.Add(1) == 1 {
 					close(entered)
 					<-release
@@ -519,7 +519,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 				<-release
 				return []CreatedItem{{ID: 99, Target: "worker"}}, nil
 			},
-			Dismiss: func(_ context.Context, _ string) error {
+			Dismiss: func(_ context.Context, _ DismissRequest) error {
 				dismissCalls.Add(1)
 				return nil
 			},
@@ -581,7 +581,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 				<-dispatchRelease
 				return []CreatedItem{{ID: 77, Target: "worker"}}, nil
 			},
-			Dismiss: func(_ context.Context, _ string) error {
+			Dismiss: func(_ context.Context, _ DismissRequest) error {
 				t.Error("dismiss should not be called")
 				return nil
 			},
@@ -976,5 +976,70 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 	secondReq := <-requests
 	if !bytes.Contains(secondReq, []byte("#77 -> worker")) {
 		t.Fatalf("second model turn did not receive host dispatch reply: %s", secondReq)
+	}
+}
+
+func TestHandlerWakeupToolsAndPrompts(t *testing.T) {
+	var attempts int
+	h := NewHandler(Actions{
+		Complete: func(_ context.Context, req CompleteRequest) (int64, error) {
+			attempts++
+			if len(req.Wakeups.CancelIDs) > 0 {
+				return 0, errors.New("wakeup #99 not found")
+			}
+			return 0, nil
+		},
+	})
+
+	// Per-turn staging limits: invalid call does not consume slot; 2nd schedule and duplicate cancel are rejected.
+	if resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"schedule_wakeup","arguments":{"delay":"4m","note":"too soon"}}}`)); !resp.Result.IsError {
+		t.Fatalf("expected error for 4m delay: %+v", resp)
+	}
+	if resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"schedule_wakeup","arguments":{"delay":"15m","note":"check PR"}}}`)); resp.Result.IsError {
+		t.Fatalf("schedule_wakeup failed: %+v", resp)
+	}
+	if resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"schedule_wakeup","arguments":{"delay":"10m","note":"second"}}}`)); !resp.Result.IsError {
+		t.Fatalf("expected per-turn wakeup limit error: %+v", resp)
+	}
+	if resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cancel_wakeup","arguments":{"id":99}}}`)); resp.Result.IsError {
+		t.Fatalf("cancel_wakeup failed: %+v", resp)
+	}
+	if resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cancel_wakeup","arguments":{"id":99}}}`)); !resp.Result.IsError {
+		t.Fatalf("expected duplicate cancel_wakeup error: %+v", resp)
+	}
+
+	// Failed commit clears staged wakeup changes so the turn is not wedged and can retry.
+	failed := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"complete","arguments":{"summary":"done"}}}`))
+	if !failed.Result.IsError || h.Decided() || !strings.Contains(failed.Result.Content[0].Text, "cleared") {
+		t.Fatalf("expected failed commit to clear staged wakeups: %+v decided=%v", failed, h.Decided())
+	}
+	retry := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"complete","arguments":{"summary":"done"}}}`))
+	if retry.Result.IsError || !h.Decided() || attempts != 2 {
+		t.Fatalf("retry complete after cleared wakeup = %+v decided=%v attempts=%d", retry, h.Decided(), attempts)
+	}
+
+	// Post-commit write tools (including schedule_wakeup and cancel_wakeup) are rejected.
+	for _, call := range []string{
+		`{"name":"schedule_wakeup","arguments":{"delay":"10m","note":"late"}}`,
+		`{"name":"cancel_wakeup","arguments":{"id":8}}`,
+	} {
+		resp := decodeToolResponse(t, postMCP(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":%s}`, call)))
+		if !resp.Result.IsError || !strings.Contains(resp.Result.Content[0].Text, "already been recorded") {
+			t.Fatalf("post-commit %s = %+v, want already-recorded error", call, resp)
+		}
+	}
+
+	// UserPrompt does not flag a wakeup claimed within the 1m threshold as late.
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	onTime := UserPrompt(Signal{
+		ID:        9,
+		Source:    state.InboxSourceWakeup,
+		Text:      "verify deploy",
+		CreatedAt: now.UnixMilli(),
+		ClaimedAt: now.Add(time.Minute).UnixMilli(),
+		Wakeup:    &state.ChiefWakeup{ID: 7, Kind: state.WakeupKindTime, WakeAt: now.UnixMilli(), Hop: 1},
+	}, nil, nil)
+	if strings.Contains(onTime, "late wakeup") {
+		t.Fatalf("UserPrompt unexpectedly flagged 1m wakeup as late:\n%s", onTime)
 	}
 }

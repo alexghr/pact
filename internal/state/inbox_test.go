@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func TestConcurrentFirstSubmissions(t *testing.T) {
@@ -167,18 +168,24 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 	}
 
 	// Completing chief item with a worker child unlocks the chief queue and populates the worker queue.
-	workerItemIDs, err := store.CompleteInboxAndEnqueueMany(ctx, ids[0], "routed to worker", []EnqueueInboxItem{{
-		Target:  InboxTargetWorker,
-		Source:  InboxSourceChief,
-		Text:    "Draft a PR for signal 1",
-		Harness: "agy",
-		Model:   "gpt-6.2-sol",
-		Effort:  "high",
-	}})
-	if err != nil || len(workerItemIDs) != 1 {
-		t.Fatalf("CompleteInboxAndEnqueueMany = (%v, %v)", workerItemIDs, err)
+	workerRes, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: ids[0],
+		Status:  InboxStatusCompleted,
+		Detail:  "routed to worker",
+		Children: []EnqueueInboxItem{{
+			Target:  InboxTargetWorker,
+			Source:  InboxSourceChief,
+			Text:    "Draft a PR for signal 1",
+			Harness: "agy",
+			Model:   "gpt-6.2-sol",
+			Effort:  "high",
+		}},
+		Now: time.Now(),
+	})
+	if err != nil || len(workerRes.ChildIDs) != 1 {
+		t.Fatalf("CommitChiefDecision = (%+v, %v)", workerRes, err)
 	}
-	workerItemID := workerItemIDs[0]
+	workerItemID := workerRes.ChildIDs[0]
 	if parent, err := store.InboxItem(ctx, ids[0]); err != nil || parent.Status != InboxStatusCompleted || parent.Detail != "routed to worker" {
 		t.Fatalf("completed chief parent = (%+v, %v)", parent, err)
 	}
@@ -220,15 +227,21 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 	}
 
 	// Chief item 2 enqueues a human inbox item; human items are never claimed.
-	humanItemIDs, err := store.CompleteInboxAndEnqueueMany(ctx, ids[1], "asked operator", []EnqueueInboxItem{{
-		Target: InboxTargetHuman,
-		Source: InboxSourceChief,
-		Text:   "Which environment should we deploy to?",
-	}})
-	if err != nil || len(humanItemIDs) != 1 {
-		t.Fatalf("CompleteInboxAndEnqueueMany(human) = (%v, %v)", humanItemIDs, err)
+	humanRes, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: ids[1],
+		Status:  InboxStatusCompleted,
+		Detail:  "asked operator",
+		Children: []EnqueueInboxItem{{
+			Target: InboxTargetHuman,
+			Source: InboxSourceChief,
+			Text:   "Which environment should we deploy to?",
+		}},
+		Now: time.Now(),
+	})
+	if err != nil || len(humanRes.ChildIDs) != 1 {
+		t.Fatalf("CommitChiefDecision(human) = (%+v, %v)", humanRes, err)
 	}
-	humanItemID := humanItemIDs[0]
+	humanItemID := humanRes.ChildIDs[0]
 	humanItem, err := store.InboxItem(ctx, humanItemID)
 	if err != nil || humanItem.ParentID != ids[1] || humanItem.Target != InboxTargetHuman ||
 		humanItem.Source != InboxSourceChief || humanItem.Status != InboxStatusQueued {
@@ -562,7 +575,7 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 	}
 }
 
-func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
+func TestCommitChiefDecisionAtomicityAndChildren(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "store.sqlite")
 	store, err := Open(ctx, path)
@@ -579,14 +592,17 @@ func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
 		t.Fatalf("ClaimInbox = (%v, %v)", ok, err)
 	}
 
-	// Rejects empty child list and recursive chief target without altering parent.
-	if _, err := store.CompleteInboxAndEnqueueMany(ctx, parentID, "empty", nil); err == nil {
-		t.Fatal("CompleteInboxAndEnqueueMany(nil) succeeded, want error")
-	}
-	if _, err := store.CompleteInboxAndEnqueueMany(ctx, parentID, "recursive", []EnqueueInboxItem{
-		{Target: InboxTargetChief, Source: InboxSourceChief, Text: "loop"},
+	// Rejects recursive chief target without altering parent.
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: parentID,
+		Status:  InboxStatusCompleted,
+		Detail:  "recursive",
+		Children: []EnqueueInboxItem{
+			{Target: InboxTargetChief, Source: InboxSourceChief, Text: "loop"},
+		},
+		Now: time.Now(),
 	}); err == nil {
-		t.Fatal("CompleteInboxAndEnqueueMany(chief) succeeded, want error")
+		t.Fatal("CommitChiefDecision(chief) succeeded, want error")
 	}
 
 	// Failure mid-batch rolls back both parent status update and earlier child inserts.
@@ -599,11 +615,17 @@ func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
 	`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CompleteInboxAndEnqueueMany(ctx, parentID, "partial batch", []EnqueueInboxItem{
-		{Target: "bob", Source: InboxSourceChief, Text: "Task 1"},
-		{Target: "lexy", Source: InboxSourceChief, Text: "Task 2"},
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: parentID,
+		Status:  InboxStatusCompleted,
+		Detail:  "partial batch",
+		Children: []EnqueueInboxItem{
+			{Target: "bob", Source: InboxSourceChief, Text: "Task 1"},
+			{Target: "lexy", Source: InboxSourceChief, Text: "Task 2"},
+		},
+		Now: time.Now(),
 	}); err == nil {
-		t.Fatal("CompleteInboxAndEnqueueMany succeeded despite trigger failure")
+		t.Fatal("CommitChiefDecision succeeded despite trigger failure")
 	}
 	if parent, err := store.InboxItem(ctx, parentID); err != nil || parent.Status != InboxStatusRunning || parent.Detail != "" {
 		t.Fatalf("parent after rollback = (%+v, %v), want running with empty detail", parent, err)
@@ -616,13 +638,19 @@ func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
 	}
 
 	// Atomic multi-child commit persists parent detail and all children in order.
-	childIDs, err := store.CompleteInboxAndEnqueueMany(ctx, parentID, "split across bob and lexy", []EnqueueInboxItem{
-		{Target: "bob", Source: InboxSourceChief, Text: "Backend task", Harness: "pi", Model: "gpt-5", Effort: "high"},
-		{Target: "lexy", Source: InboxSourceChief, Text: "QA task", Harness: "agy"},
-		{Target: InboxTargetHuman, Source: InboxSourceChief, Text: "[note] Split into backend and QA."},
+	res, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: parentID,
+		Status:  InboxStatusCompleted,
+		Detail:  "split across bob and lexy",
+		Children: []EnqueueInboxItem{
+			{Target: "bob", Source: InboxSourceChief, Text: "Backend task", Harness: "pi", Model: "gpt-5", Effort: "high"},
+			{Target: "lexy", Source: InboxSourceChief, Text: "QA task", Harness: "agy"},
+			{Target: InboxTargetHuman, Source: InboxSourceChief, Text: "[note] Split into backend and QA."},
+		},
+		Now: time.Now(),
 	})
-	if err != nil || len(childIDs) != 3 {
-		t.Fatalf("CompleteInboxAndEnqueueMany = (%v, %v), want 3 child IDs", childIDs, err)
+	if err != nil || len(res.ChildIDs) != 3 {
+		t.Fatalf("CommitChiefDecision = (%+v, %v), want 3 child IDs", res, err)
 	}
 	parent, err := store.InboxItem(ctx, parentID)
 	if err != nil || parent.Status != InboxStatusCompleted || parent.Detail != "split across bob and lexy" {
@@ -635,8 +663,8 @@ func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
 	}
 	wantTargets := []string{"bob", "lexy", InboxTargetHuman}
 	for i, child := range children {
-		if child.ID != childIDs[i] || child.ParentID != parentID || child.Target != wantTargets[i] || child.Status != InboxStatusQueued {
-			t.Fatalf("child[%d] = %+v, want id=%d parent=%d target=%s queued", i, child, childIDs[i], parentID, wantTargets[i])
+		if child.ID != res.ChildIDs[i] || child.ParentID != parentID || child.Target != wantTargets[i] || child.Status != InboxStatusQueued {
+			t.Fatalf("child[%d] = %+v, want id=%d parent=%d target=%s queued", i, child, res.ChildIDs[i], parentID, wantTargets[i])
 		}
 	}
 }

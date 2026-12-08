@@ -3,6 +3,7 @@ package state
 import (
 	"crypto/rand"
 	"testing"
+	"time"
 )
 
 func createLinkedInboxSession(t *testing.T, store *Store, workspace, title string, inboxItemID int64) Session {
@@ -44,13 +45,19 @@ func TestSessionInboxesBatchAndLineage(t *testing.T) {
 	chiefSess := createLinkedInboxSession(t, store, t.TempDir(), "Chief triage item", rootID)
 
 	// 3. Chief dispatches staff child -> Cleo session; operator follows up on child -> multi-hop session.
-	childIDs, err := store.CompleteInboxAndEnqueueMany(ctx, rootID, "dispatched to cleo", []EnqueueInboxItem{
-		{Target: "cleo", Source: InboxSourceChief, Text: "Investigate webhook retry loop in billing service"},
+	res, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: rootID,
+		Status:  InboxStatusCompleted,
+		Detail:  "dispatched to cleo",
+		Children: []EnqueueInboxItem{
+			{Target: "cleo", Source: InboxSourceChief, Text: "Investigate webhook retry loop in billing service"},
+		},
+		Now: time.Now(),
 	})
-	if err != nil || len(childIDs) != 1 {
-		t.Fatalf("dispatch child: (%v, %v)", childIDs, err)
+	if err != nil || len(res.ChildIDs) != 1 {
+		t.Fatalf("dispatch child: (%+v, %v)", res, err)
 	}
-	childID := childIDs[0]
+	childID := res.ChildIDs[0]
 
 	claimedChild, ok, err := store.ClaimInbox(ctx, "cleo")
 	if err != nil || !ok || claimedChild.ID != childID {

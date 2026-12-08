@@ -119,17 +119,25 @@ named `staff`) use a 3-second detached idle shutdown window once their turn
 settles so containers are removed and per-target queues advance promptly:
 
 1. **Chief scheduler (`target = "chief"`)**: When `chief` is configured in
-   `config.yaml` (reloaded only when a claimable `chief` item is queued), claims
-   the oldest `queued` `chief` item, resolves `chief` defaults (`cfg.Chief` with
-   `defaultHarness` fallback) and item overrides, and launches a fresh Chief
-   session on the persistent Chief workspace (`<workspaceRoot>/chief` by default,
-   or `chief.workspace`). Each run receives the appended Chief system prompt
-   (`--append-system-prompt` for Pi or combined `GEMINI.md` for Antigravity),
-   the item text plus live staff roster (when `staff` is configured) and recent
-   inbox context, and a private `pact_chief` MCP server on `/harness/pact_chief`.
-   The Chief may call read-only inspection tools any number of times before or
-   after committing (while the triage handler is open), and commits at most one
-   write decision:
+   `config.yaml` (reloaded only when a due wakeup or claimable `chief` item
+   exists), atomically fires due one-shot `time` wakeups from `chief_wakeups`
+   into `queued` `chief` inbox items (`source = "wakeup"`, `wakeup_hop = hop`),
+   claims the next `queued` `chief` item—prioritizing non-`wakeup` items ahead
+   of `wakeup` items, oldest first within each tier—resolves `chief` defaults
+   (`cfg.Chief` with `defaultHarness` fallback) and item overrides, and launches
+   a fresh Chief session on the persistent Chief workspace
+   (`<workspaceRoot>/chief` by default, or `chief.workspace`). Each run receives
+   the appended Chief system prompt (`--append-system-prompt` for Pi or combined
+   `GEMINI.md` for Antigravity), the item text plus wakeup metadata (when
+   `source = "wakeup"`, flagging late wakeups claimed more than 1 minute after
+   `wake_at`), live staff roster (when `staff` is configured), and recent inbox
+   context, and a private `pact_chief` MCP server on `/harness/pact_chief`. The
+   Chief may call read-only inspection tools any number of times before or after
+   committing (while the triage handler is open), may stage at most one wakeup
+   (`schedule_wakeup`, omitted at the final hop) and pending wakeup
+   cancellations (`cancel_wakeup`) before its triage decision, and commits at
+   most one write decision (persisting staged wakeup changes in the same
+   transaction and dropping them if no decision commits):
    - `list_staff` (`{}`): reloads `config.yaml` and returns each configured
      staff member's live status (`idle`, `busy`, or `unconfirmed`),
      `activeSessionId`, truncated `activeBrief`, and `queuedCount`.
@@ -139,10 +147,21 @@ settles so containers are removed and per-target queues advance promptly:
      item summaries with truncated `textPreview` and `detail`.
    - `get_inbox_item` (required `id` >= 1): returns the full item (`text`,
      `detail`, metadata) and its direct `children` summaries.
-   - `complete` (required `summary`): mutually exclusive with `dispatch`,
-     `needs_human_input`, and `dismiss`; marks the `chief` item `completed` and
-     stores the summary in `detail` when Chief handles a small, non-code task
-     directly without queueing follow-up.
+   - `list_wakeups` (optional `status` in `pending|fired|cancelled`, default
+     `pending`, and optional `limit` in `1..50`, default `20`): returns matching
+     `chief_wakeups` rows (pending wakeups earliest-first, non-pending wakeups
+     newest-first).
+   - `schedule_wakeup` (either relative `delay` in `5m..7d` or future RFC3339
+     timestamp `at` in `5m..7d` from now, plus required `note` <= 140
+     characters): stages a one-shot `time` wakeup committed atomically with the
+     triage decision (at most 1 per turn, 10 pending total, and chained
+     auto-wakeups limited to 3 hops; omitted from `tools/list` at hop 3).
+   - `cancel_wakeup` (required `id` >= 1): stages cancellation of a pending
+     wakeup by ID, applied atomically when the triage decision commits.
+   - `complete` (required `summary`, optional `humanNote`): mutually exclusive
+     with `dispatch`, `needs_human_input`, and `dismiss`; marks the `chief` item
+     `completed`, stores the summary in `detail`, and when `humanNote` is
+     provided atomically queues a `[note]` child item targeting `human`.
    - `dispatch`: takes `tasks` (`1..chief.maxDispatchesPerTurn`, default 3; each
      item has `brief`, required `staff` when `staff` is configured and rejected
      otherwise, plus optional `harness`/`model`/`effort`), optional
@@ -154,7 +173,7 @@ settles so containers are removed and per-target queues advance promptly:
      marks the `chief` item `completed` and inserts all `queued` child items
      (`target = "worker"` or `target = "<staff>"` plus optional `target =
      "human"` `[note]`/`[question]` items, `parent_id = chiefItem.ID`, `source
-     = "chief"`) via `CompleteInboxAndEnqueueMany`, wakes affected schedulers
+     = "chief"`) via `CommitChiefDecision`, wakes affected schedulers
      post-commit, and returns all created child IDs so Chief can record them in
      desk notes. Example `dispatch` arguments (staff mode):
 

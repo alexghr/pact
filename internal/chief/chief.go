@@ -29,9 +29,13 @@ const (
 
 	DefaultMaxDispatchesPerTurn    = 3
 	DefaultMaxHumanMessagesPerTurn = 1
+	MaxWakeupsPerTurn              = 1
+	MaxWakeupCancelsPerTurn        = 5
 
-	DefaultListInboxLimit = 20
-	MaxListInboxLimit     = 50
+	DefaultListInboxLimit   = 20
+	MaxListInboxLimit       = 50
+	DefaultListWakeupsLimit = 20
+	MaxListWakeupsLimit     = 50
 
 	HumanMessageKindNote     HumanMessageKind = "note"
 	HumanMessageKindQuestion HumanMessageKind = "question"
@@ -45,6 +49,7 @@ const (
 	maxSummaryBytes      = 4 * 1024
 	readPreviewRunes     = 240
 	maxRequestBodyBytes  = 1 << 20
+	lateWakeupThreshold  = time.Minute
 )
 
 // HumanMessageKinds returns all valid operator message kinds in canonical order.
@@ -97,10 +102,33 @@ type HumanMessage struct {
 	Text string           `json:"text"`
 }
 
+type WakeupMutations struct {
+	Schedule  *state.WakeupSchedule
+	CancelIDs []int64
+}
+
 type DispatchRequest struct {
-	Tasks         []DispatchTask `json:"tasks"`
-	HumanMessages []HumanMessage `json:"humanMessages,omitempty"`
-	Summary       string         `json:"summary,omitempty"`
+	Tasks         []DispatchTask  `json:"tasks"`
+	HumanMessages []HumanMessage  `json:"humanMessages,omitempty"`
+	Summary       string          `json:"summary,omitempty"`
+	Wakeups       WakeupMutations `json:"-"`
+}
+
+type CompleteRequest struct {
+	Summary   string
+	HumanNote string
+	Wakeups   WakeupMutations
+}
+
+type DismissRequest struct {
+	Reason  string
+	Wakeups WakeupMutations
+}
+
+type NeedsHumanInputRequest struct {
+	Reason  string
+	Summary string
+	Wakeups WakeupMutations
 }
 
 type CreatedItem struct {
@@ -140,6 +168,8 @@ type Signal struct {
 	Source    state.InboxSource
 	Text      string
 	CreatedAt int64
+	ClaimedAt int64
+	Wakeup    *state.ChiefWakeup
 }
 
 type RecentItem struct {
@@ -184,13 +214,15 @@ type Actions struct {
 	Staff                   []string
 	MaxDispatchesPerTurn    int
 	MaxHumanMessagesPerTurn int
+	WakeupHop               int
 	Dispatch                func(ctx context.Context, req DispatchRequest) ([]CreatedItem, error)
-	Complete                func(ctx context.Context, summary string) error
-	Dismiss                 func(ctx context.Context, reason string) error
-	NeedsHumanInput         func(ctx context.Context, reason, summary string) (int64, error)
+	Complete                func(ctx context.Context, req CompleteRequest) (int64, error)
+	Dismiss                 func(ctx context.Context, req DismissRequest) error
+	NeedsHumanInput         func(ctx context.Context, req NeedsHumanInputRequest) (int64, error)
 	ListStaff               func(ctx context.Context) ([]StaffMember, error)
 	ListInbox               func(ctx context.Context, query InboxListQuery) ([]InboxItemSummary, error)
 	GetInboxItem            func(ctx context.Context, id int64) (InboxItemDetail, error)
+	ListWakeups             func(ctx context.Context, status state.WakeupStatus, limit int) ([]state.ChiefWakeup, error)
 }
 
 type decisionState int
@@ -204,16 +236,20 @@ const (
 // Handler serves Streamable HTTP MCP for one Chief of Staff triage run.
 // Read-only inspection tools may be called any number of times before or after
 // the single atomic write commit (complete, dispatch, needs_human_input, or dismiss).
+// Wakeup mutations (schedule_wakeup, cancel_wakeup) are staged in memory before
+// the decision and persisted atomically with it.
 type Handler struct {
 	actions          Actions
 	maxDispatches    int
 	maxHumanMessages int
 	httpHandler      *mcp.StreamableHTTPHandler
 
-	mu       sync.Mutex
-	state    decisionState
-	closed   bool
-	inFlight sync.WaitGroup
+	mu            sync.Mutex
+	state         decisionState
+	stagedWakeup  *state.WakeupSchedule
+	stagedCancels []int64
+	closed        bool
+	inFlight      sync.WaitGroup
 }
 
 func NewHandler(actions Actions) *Handler {
@@ -319,7 +355,7 @@ func (h *Handler) toolStateMiddleware(next mcp.MethodHandler) mcp.MethodHandler 
 					if stateErr != "" {
 						return toolErrorResult(stateErr), nil
 					}
-				case "list_staff", "list_inbox", "get_inbox_item":
+				case "list_staff", "list_inbox", "get_inbox_item", "list_wakeups":
 					h.mu.Lock()
 					closed := h.closed
 					h.mu.Unlock()
@@ -370,7 +406,7 @@ func (h *Handler) registerTools(server *mcp.Server) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "complete",
-		Description: "Mark the current inbox item completed after handling an eligible small, non-code task directly without queueing worker or human follow-up. Mutually exclusive with dispatch, needs_human_input, and dismiss.",
+		Description: "Mark the current inbox item completed after handling an eligible small, non-code task directly, optionally queuing a non-blocking humanNote for the operator. Mutually exclusive with dispatch, needs_human_input, and dismiss.",
 	}, h.handleComplete)
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -407,6 +443,26 @@ func (h *Handler) registerTools(server *mcp.Server) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 		InputSchema: getInboxItemInputSchema(),
 	}, h.handleGetInboxItem)
+
+	if h.actions.WakeupHop < state.MaxWakeupHops {
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "schedule_wakeup",
+			Description: "Stage a one-shot time wakeup using either a relative delay (5m to 7d) or a future RFC3339 timestamp (at, 5m to 7d from now) that starts a fresh Chief session. Write fuller context to /home/pact/workspace first and distill note to <= 140 characters. Must be called before your triage decision and is persisted atomically with it; chained auto-wakeups are limited to 3 hops.",
+		}, h.handleScheduleWakeup)
+	}
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_wakeups",
+		Description: "Read-only. List scheduled Chief wakeups (defaults to pending wakeups when status is omitted) with an optional bounded limit.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: listWakeupsInputSchema(),
+	}, h.handleListWakeups)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "cancel_wakeup",
+		Description: "Stage cancellation of a pending Chief wakeup by ID. Must be called before your triage decision and is applied atomically with it.",
+		InputSchema: cancelWakeupInputSchema(),
+	}, h.handleCancelWakeup)
 }
 
 type dispatchTaskInput struct {
@@ -436,7 +492,8 @@ func (h *Handler) handleDispatch(ctx context.Context, _ *mcp.CallToolRequest, ra
 	if h.actions.Dispatch == nil {
 		return nil, nil, errors.New("dispatch action is unavailable")
 	}
-	return h.runWriteDecision(ctx, func(ctx context.Context) (string, error) {
+	return h.runWriteDecision(ctx, func(ctx context.Context, wakeups WakeupMutations) (string, error) {
+		input.Wakeups = wakeups
 		created, err := h.actions.Dispatch(ctx, input)
 		if err != nil {
 			return "", err
@@ -536,7 +593,8 @@ func (h *Handler) validateDispatchInput(raw dispatchInput) (DispatchRequest, err
 }
 
 type completeInput struct {
-	Summary string `json:"summary" jsonschema:"Brief summary of what was done or found, including any created IDs, URLs, or answers."`
+	Summary   string `json:"summary" jsonschema:"Brief summary of what was done or found, including any created IDs, URLs, or answers."`
+	HumanNote string `json:"humanNote,omitempty" jsonschema:"Optional non-blocking report or status note to queue in the human inbox."`
 }
 
 func (h *Handler) handleComplete(ctx context.Context, _ *mcp.CallToolRequest, input completeInput) (*mcp.CallToolResult, any, error) {
@@ -547,12 +605,27 @@ func (h *Handler) handleComplete(ctx context.Context, _ *mcp.CallToolRequest, in
 	if len(summary) > maxSummaryBytes {
 		return nil, nil, fmt.Errorf("complete summary exceeds maximum length of %d bytes", maxSummaryBytes)
 	}
+	humanNote := strings.TrimSpace(input.HumanNote)
+	if !utf8.ValidString(humanNote) {
+		return nil, nil, errors.New("complete humanNote must be valid UTF-8")
+	}
+	if len(humanNote) > maxHumanMessageBytes {
+		return nil, nil, fmt.Errorf("complete humanNote exceeds maximum length of %d bytes", maxHumanMessageBytes)
+	}
 	if h.actions.Complete == nil {
 		return nil, nil, errors.New("complete action is unavailable")
 	}
-	return h.runWriteDecision(ctx, func(ctx context.Context) (string, error) {
-		if err := h.actions.Complete(ctx, summary); err != nil {
+	return h.runWriteDecision(ctx, func(ctx context.Context, wakeups WakeupMutations) (string, error) {
+		humanID, err := h.actions.Complete(ctx, CompleteRequest{
+			Summary:   summary,
+			HumanNote: humanNote,
+			Wakeups:   wakeups,
+		})
+		if err != nil {
 			return "", err
+		}
+		if humanID > 0 {
+			return fmt.Sprintf("Completed inbox item and queued human note #%d. You may now finish your turn.", humanID), nil
 		}
 		return "Completed inbox item. You may now finish your turn.", nil
 	})
@@ -573,8 +646,8 @@ func (h *Handler) handleDismiss(ctx context.Context, _ *mcp.CallToolRequest, inp
 	if h.actions.Dismiss == nil {
 		return nil, nil, errors.New("dismiss action is unavailable")
 	}
-	return h.runWriteDecision(ctx, func(ctx context.Context) (string, error) {
-		if err := h.actions.Dismiss(ctx, reason); err != nil {
+	return h.runWriteDecision(ctx, func(ctx context.Context, wakeups WakeupMutations) (string, error) {
+		if err := h.actions.Dismiss(ctx, DismissRequest{Reason: reason, Wakeups: wakeups}); err != nil {
 			return "", err
 		}
 		return "Dismissed inbox item. You may now finish your turn.", nil
@@ -604,8 +677,12 @@ func (h *Handler) handleNeedsHumanInput(ctx context.Context, _ *mcp.CallToolRequ
 	if h.actions.NeedsHumanInput == nil {
 		return nil, nil, errors.New("needs_human_input action is unavailable")
 	}
-	return h.runWriteDecision(ctx, func(ctx context.Context) (string, error) {
-		itemID, err := h.actions.NeedsHumanInput(ctx, reason, summary)
+	return h.runWriteDecision(ctx, func(ctx context.Context, wakeups WakeupMutations) (string, error) {
+		itemID, err := h.actions.NeedsHumanInput(ctx, NeedsHumanInputRequest{
+			Reason:  reason,
+			Summary: summary,
+			Wakeups: wakeups,
+		})
 		if err != nil {
 			return "", err
 		}
@@ -798,6 +875,134 @@ func (h *Handler) handleGetInboxItem(ctx context.Context, _ *mcp.CallToolRequest
 	return nil, out, err
 }
 
+type scheduleWakeupInput struct {
+	Delay string `json:"delay,omitempty" jsonschema:"Relative delay until wakeup (5m to 7d inclusive, e.g. 15m, 2h, 1d, 7d). Mutually exclusive with at."`
+	At    string `json:"at,omitempty" jsonschema:"Future RFC3339 timestamp for wakeup (5m to 7d from now, e.g. 2026-12-09T15:00:00Z). Mutually exclusive with delay."`
+	Note  string `json:"note" jsonschema:"Short wakeup note (<= 140 characters) passed into the new Chief session. Write fuller context to /home/pact/workspace first."`
+}
+
+func (h *Handler) handleScheduleWakeup(_ context.Context, _ *mcp.CallToolRequest, raw scheduleWakeupInput) (*mcp.CallToolResult, any, error) {
+	if h.actions.WakeupHop >= state.MaxWakeupHops {
+		return nil, nil, fmt.Errorf("cannot schedule wakeup: chained auto-wakeup limit reached (hop %d/%d)", h.actions.WakeupHop, state.MaxWakeupHops)
+	}
+	now := time.Now().UTC()
+	sched, err := state.ParseWakeupSchedule(raw.Delay, raw.At, raw.Note, now)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if stateErr := h.writeStateErrorLocked(); stateErr != "" {
+		return nil, nil, errors.New(stateErr)
+	}
+	if h.stagedWakeup != nil {
+		return nil, nil, fmt.Errorf("wakeup limit reached for this turn (%d)", MaxWakeupsPerTurn)
+	}
+	h.stagedWakeup = &sched
+	if sched.Delay > 0 {
+		return textResult(fmt.Sprintf("Staged wakeup in %s (hop %d/%d). It will be saved when you commit your triage decision.", sched.Delay, h.actions.WakeupHop+1, state.MaxWakeupHops)), nil, nil
+	}
+	return textResult(fmt.Sprintf("Staged wakeup for %s (hop %d/%d). It will be saved when you commit your triage decision.", formatTimestamp(sched.WakeAt.UnixMilli()), h.actions.WakeupHop+1, state.MaxWakeupHops)), nil, nil
+}
+
+type listWakeupsInput struct {
+	Status string `json:"status,omitempty" jsonschema:"Optional wakeup status filter (defaults to pending)."`
+	Limit  *int   `json:"limit,omitempty"`
+}
+
+type wakeupView struct {
+	ID            int64              `json:"id"`
+	SourceInboxID int64              `json:"sourceInboxId"`
+	Kind          state.WakeupKind   `json:"kind"`
+	Note          string             `json:"note"`
+	WakeAt        string             `json:"wakeAt,omitempty"`
+	Hop           int                `json:"hop"`
+	Status        state.WakeupStatus `json:"status"`
+	FiredInboxID  int64              `json:"firedInboxId,omitempty"`
+	CreatedAt     string             `json:"createdAt,omitempty"`
+	FiredAt       string             `json:"firedAt,omitempty"`
+	CancelledAt   string             `json:"cancelledAt,omitempty"`
+}
+
+type listWakeupsOutput struct {
+	Wakeups []wakeupView `json:"wakeups"`
+}
+
+func toWakeupView(w state.ChiefWakeup) wakeupView {
+	return wakeupView{
+		ID:            w.ID,
+		SourceInboxID: w.SourceInboxID,
+		Kind:          w.Kind,
+		Note:          w.Note,
+		WakeAt:        formatTimestamp(w.WakeAt),
+		Hop:           w.Hop,
+		Status:        w.Status,
+		FiredInboxID:  w.FiredInboxID,
+		CreatedAt:     formatTimestamp(w.CreatedAt),
+		FiredAt:       formatTimestamp(w.FiredAt),
+		CancelledAt:   formatTimestamp(w.CancelledAt),
+	}
+}
+
+func (h *Handler) handleListWakeups(ctx context.Context, _ *mcp.CallToolRequest, raw listWakeupsInput) (*mcp.CallToolResult, listWakeupsOutput, error) {
+	limit := DefaultListWakeupsLimit
+	if raw.Limit != nil {
+		if *raw.Limit < 1 || *raw.Limit > MaxListWakeupsLimit {
+			return nil, listWakeupsOutput{}, fmt.Errorf("limit must be between 1 and %d", MaxListWakeupsLimit)
+		}
+		limit = *raw.Limit
+	}
+	status := state.WakeupStatusPending
+	if strings.TrimSpace(raw.Status) != "" {
+		var err error
+		status, err = state.ParseWakeupStatus(raw.Status)
+		if err != nil {
+			return nil, listWakeupsOutput{}, err
+		}
+	}
+	if h.actions.ListWakeups == nil {
+		return nil, listWakeupsOutput{}, errors.New("list_wakeups action is unavailable")
+	}
+
+	out, err := runReadTool(h, ctx, func(ctx context.Context) (listWakeupsOutput, error) {
+		wakeups, err := h.actions.ListWakeups(ctx, status, limit)
+		if err != nil {
+			return listWakeupsOutput{}, err
+		}
+		views := make([]wakeupView, 0, len(wakeups))
+		for _, w := range wakeups {
+			views = append(views, toWakeupView(w))
+		}
+		return listWakeupsOutput{Wakeups: views}, nil
+	})
+	return nil, out, err
+}
+
+type cancelWakeupInput struct {
+	ID int64 `json:"id" jsonschema:"Pending wakeup ID to cancel."`
+}
+
+func (h *Handler) handleCancelWakeup(_ context.Context, _ *mcp.CallToolRequest, raw cancelWakeupInput) (*mcp.CallToolResult, any, error) {
+	if raw.ID < 1 {
+		return nil, nil, errors.New("cancel_wakeup requires a positive integer id")
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if stateErr := h.writeStateErrorLocked(); stateErr != "" {
+		return nil, nil, errors.New(stateErr)
+	}
+	if slices.Contains(h.stagedCancels, raw.ID) {
+		return nil, nil, fmt.Errorf("cancellation of wakeup #%d is already staged in this turn", raw.ID)
+	}
+	if len(h.stagedCancels) >= MaxWakeupCancelsPerTurn {
+		return nil, nil, fmt.Errorf("wakeup cancellation limit reached for this turn (%d)", MaxWakeupCancelsPerTurn)
+	}
+	h.stagedCancels = append(h.stagedCancels, raw.ID)
+	return textResult(fmt.Sprintf("Staged cancellation of wakeup #%d. It will be applied when you commit your triage decision.", raw.ID)), nil, nil
+}
+
 type inboxSummaryView struct {
 	ID          int64             `json:"id"`
 	ParentID    int64             `json:"parentId,omitempty"`
@@ -877,12 +1082,25 @@ func (h *Handler) writeStateErrorLocked() string {
 	}
 }
 
-func (h *Handler) runWriteDecision(ctx context.Context, run func(context.Context) (string, error)) (*mcp.CallToolResult, any, error) {
+func (h *Handler) snapshotWakeupsLocked() WakeupMutations {
+	var m WakeupMutations
+	if h.stagedWakeup != nil {
+		s := *h.stagedWakeup
+		m.Schedule = &s
+	}
+	if len(h.stagedCancels) > 0 {
+		m.CancelIDs = slices.Clone(h.stagedCancels)
+	}
+	return m
+}
+
+func (h *Handler) runWriteDecision(ctx context.Context, run func(context.Context, WakeupMutations) (string, error)) (*mcp.CallToolResult, any, error) {
 	h.mu.Lock()
 	if stateErr := h.writeStateErrorLocked(); stateErr != "" {
 		h.mu.Unlock()
 		return nil, nil, errors.New(stateErr)
 	}
+	wakeups := h.snapshotWakeupsLocked()
 	h.state = decisionInProgress
 	h.inFlight.Add(1)
 	h.mu.Unlock()
@@ -900,13 +1118,18 @@ func (h *Handler) runWriteDecision(ctx context.Context, run func(context.Context
 				h.state = decisionCommitted
 			} else {
 				h.state = decisionPending
+				h.stagedWakeup = nil
+				h.stagedCancels = nil
 			}
 			h.mu.Unlock()
 		}()
-		message, err = run(ctx)
+		message, err = run(ctx, wakeups)
 		committed = err == nil
 	}()
 	if err != nil {
+		if wakeups.Schedule != nil || len(wakeups.CancelIDs) > 0 {
+			return nil, nil, fmt.Errorf("%w (staged wakeup changes were cleared; re-stage if still needed before retrying your decision)", err)
+		}
 		return nil, nil, err
 	}
 	return textResult(message), nil, nil
@@ -935,10 +1158,13 @@ func SystemPrompt(customPrompt string, defaultHarness harness.Name, hasStaff boo
 	b.WriteString("Before or after recording your decision, you may call these read-only `pact_chief` tools as many times as needed:\n")
 	b.WriteString("- `list_staff`: Refresh live staff availability (`idle`, `busy`, or `unconfirmed`), active session ID and brief, queued counts, and defaults.\n")
 	b.WriteString("- `list_inbox`: Inspect recent or filtered inbox items by `target`, `status`, `parentId`, and `limit` (default 20, max 50).\n")
-	b.WriteString("- `get_inbox_item`: Read the full text, detail, linked session ID, and children of a specific inbox item.\n\n")
+	b.WriteString("- `get_inbox_item`: Read the full text, detail, linked session ID, and children of a specific inbox item.\n")
+	b.WriteString("- `list_wakeups`: Inspect scheduled Chief wakeups by `status` (defaults to `pending`) and `limit` (default 20, max 50).\n\n")
+	b.WriteString("## Wakeups\n\n")
+	fmt.Fprintf(&b, "Before committing your triage decision, you may stage a one-shot time wakeup (`schedule_wakeup`, with either relative `delay` `5m` to `7d` or future RFC3339 timestamp `at` `5m` to `7d` from now) or stage cancellation of pending wakeups (`cancel_wakeup`). Staged wakeup changes are persisted atomically when your decision commits and dropped if no decision commits. Each wakeup starts a fresh Chief session with only your `<= %d`-character `note`; write fuller context to `/home/pact/workspace` first and point to it in `note`. Chained auto-wakeups are limited to at most %d hops (`schedule_wakeup` is unavailable on the final hop).\n\n", state.MaxWakeupNoteRunes, state.MaxWakeupHops)
 	b.WriteString("## Decision contract\n\n")
 	b.WriteString("Before finishing your turn, commit **exactly one** write decision from `pact_chief` (`complete`, `dispatch`, `needs_human_input`, or `dismiss`):\n")
-	b.WriteString("- `complete`: Mark the item completed after handling an eligible small task directly. Supply a concise `summary` of what was done or found (including any created IDs, URLs, or answers).\n")
+	b.WriteString("- `complete`: Mark the item completed after handling an eligible small task directly. Supply a concise `summary` of what was done or found (including any created IDs, URLs, or answers), and an optional `humanNote` when you want to send a non-blocking report or status update to the operator without dispatching a worker.\n")
 	if hasStaff {
 		fmt.Fprintf(&b, "- `dispatch`: Atomically completes this item and queues `1` to `%d` tasks in `tasks` for configured `staff` members, plus up to `%d` optional operator message(s) in `humanMessages` (`kind: \"note\"` for non-blocking breakdowns/caveats or `kind: \"question\"` when some groundwork can start while one decision needs operator input), and an optional triage `summary`. Tasks assigned to **distinct staff members run in parallel**, while multiple tasks assigned to the **same staff member serialize FIFO** on that member's persistent workspace; spread independent work across distinct idle staff when parallelism is desired. Each task requires `staff` and a clear, self-contained `brief` (workers have their own role prompt and persistent workspace, but do not see your Chief desk notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`), `model`, and `effort` (omitting them uses that staff member's defaults, then `%s`).\n", maxDispatches, maxHumanMessages, defaultHarness)
 	} else {
@@ -963,6 +1189,21 @@ func UserPrompt(signal Signal, staff []StaffMember, recent []RecentItem) string 
 		fmt.Fprintf(&b, "Parent: #%d\n", signal.ParentID)
 	}
 	fmt.Fprintf(&b, "Source: %s\n", signal.Source)
+	if signal.Wakeup != nil {
+		fmt.Fprintf(&b, "Wakeup: #%d (kind=%s, hop %d/%d", signal.Wakeup.ID, signal.Wakeup.Kind, signal.Wakeup.Hop, state.MaxWakeupHops)
+		if signal.Wakeup.Hop >= state.MaxWakeupHops {
+			b.WriteString(", final hop — cannot schedule another wakeup")
+		}
+		b.WriteString(")\n")
+		if signal.Wakeup.WakeAt > 0 {
+			fmt.Fprintf(&b, "Scheduled for: %s\n", formatTimestamp(signal.Wakeup.WakeAt))
+			if signal.ClaimedAt > 0 {
+				if lateBy := time.Duration(signal.ClaimedAt-signal.Wakeup.WakeAt) * time.Millisecond; lateBy > lateWakeupThreshold {
+					fmt.Fprintf(&b, "Warning: This is a late wakeup (claimed %s after scheduled time); its note may be stale — verify current state before acting.\n", lateBy.Truncate(time.Second))
+				}
+			}
+		}
+	}
 	if signal.CreatedAt > 0 {
 		fmt.Fprintf(&b, "Received: %s\n", time.UnixMilli(signal.CreatedAt).UTC().Format(time.RFC3339))
 	}
@@ -995,7 +1236,7 @@ func UserPrompt(signal Signal, staff []StaffMember, recent []RecentItem) string 
 			}
 		}
 	}
-	b.WriteString("\nYou may call read-only `pact_chief` tools (`list_staff`, `list_inbox`, `get_inbox_item`) as needed, then commit exactly one decision (`complete`, `dispatch`, `needs_human_input`, or `dismiss`) and finish.")
+	b.WriteString("\nYou may call read-only `pact_chief` tools (`list_staff`, `list_inbox`, `get_inbox_item`, `list_wakeups`) as needed, then commit exactly one decision (`complete`, `dispatch`, `needs_human_input`, or `dismiss`) and finish.")
 	return b.String()
 }
 
@@ -1181,6 +1422,24 @@ func listInboxInputSchema() *jsonschema.Schema {
 
 func getInboxItemInputSchema() *jsonschema.Schema {
 	s := mustSchema[getInboxItemInput]()
+	s.Properties["id"].Minimum = new(1.0)
+	return s
+}
+
+func listWakeupsInputSchema() *jsonschema.Schema {
+	s := mustSchema[listWakeupsInput]()
+	s.Properties["status"].Enum = enumValues(state.WakeupStatuses())
+	limit := s.Properties["limit"]
+	limit.Types = nil
+	limit.Type = "integer"
+	limit.Minimum = new(1.0)
+	limit.Maximum = new(float64(MaxListWakeupsLimit))
+	limit.Description = fmt.Sprintf("Maximum number of wakeups to return (default %d, max %d).", DefaultListWakeupsLimit, MaxListWakeupsLimit)
+	return s
+}
+
+func cancelWakeupInputSchema() *jsonschema.Schema {
+	s := mustSchema[cancelWakeupInput]()
 	s.Properties["id"].Minimum = new(1.0)
 	return s
 }

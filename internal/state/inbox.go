@@ -27,6 +27,7 @@ const (
 	InboxSourceManual InboxSource = "manual"
 	InboxSourceChief  InboxSource = "chief"
 	InboxSourceRetry  InboxSource = "retry"
+	InboxSourceWakeup InboxSource = "wakeup"
 
 	InboxStatusQueued      InboxStatus = "queued"
 	InboxStatusRunning     InboxStatus = "running"
@@ -38,13 +39,13 @@ const (
 
 // InboxSources returns all valid inbox item sources in canonical order.
 func InboxSources() []InboxSource {
-	return []InboxSource{InboxSourceManual, InboxSourceChief, InboxSourceRetry}
+	return []InboxSource{InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceWakeup}
 }
 
 // Valid reports whether s is a valid inbox item source.
 func (s InboxSource) Valid() bool {
 	switch s {
-	case InboxSourceManual, InboxSourceChief, InboxSourceRetry:
+	case InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceWakeup:
 		return true
 	default:
 		return false
@@ -60,6 +61,8 @@ func ParseInboxSource(raw string) (InboxSource, error) {
 		return InboxSourceChief, nil
 	case InboxSourceRetry:
 		return InboxSourceRetry, nil
+	case InboxSourceWakeup:
+		return InboxSourceWakeup, nil
 	default:
 		return "", fmt.Errorf("invalid inbox source %q (expected one of: %s)", raw, joinEnumValues(InboxSources()))
 	}
@@ -130,6 +133,7 @@ type InboxItem struct {
 	Detail      string       `json:"detail,omitempty"`
 	SessionID   int64        `json:"sessionId,omitempty"`
 	ExecutionID int64        `json:"-"`
+	WakeupHop   int          `json:"wakeupHop,omitempty"`
 	CreatedAt   int64        `json:"createdAt"`
 	AcceptedAt  int64        `json:"acceptedAt,omitempty"`
 	LaunchedAt  int64        `json:"launchedAt,omitempty"`
@@ -158,7 +162,7 @@ type EnqueueInboxItem struct {
 const inboxQuery = `
 	SELECT i.id, COALESCE(i.parent_id, 0), i.target, i.source, i.text,
 	       i.harness, i.model, i.effort, i.status, i.detail,
-	       COALESCE(x.session_id, 0), COALESCE(i.execution_id, 0),
+	       COALESCE(x.session_id, 0), COALESCE(i.execution_id, 0), i.wakeup_hop,
 	       i.created_at, COALESCE(x.created_at, 0), COALESCE(x.started_at, 0), COALESCE(i.delivered_at, 0)
 	FROM inbox_items i
 	LEFT JOIN executions x ON x.id = i.execution_id`
@@ -171,7 +175,7 @@ const nextInboxForTarget = `
 	    SELECT 1 FROM inbox_items r
 	    WHERE r.target = ? AND r.status = 'running'
 	  )
-	ORDER BY i.id LIMIT 1`
+	ORDER BY CASE WHEN i.source = 'wakeup' THEN 1 ELSE 0 END, i.id LIMIT 1`
 
 // AddManualSignal commits a manual signal for the chief queue. An empty request
 // key creates a new submission even if identical text already exists.
@@ -257,6 +261,9 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 		source, err := ParseInboxSource(string(item.Source))
 		if err != nil {
 			return EnqueueInboxItem{}, err
+		}
+		if source == InboxSourceWakeup {
+			return EnqueueInboxItem{}, fmt.Errorf("inbox source %q is reserved for fired wakeups", InboxSourceWakeup)
 		}
 		item.Source = source
 	}
@@ -444,7 +451,7 @@ func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool,
 		WHERE id = (`+nextInboxForTarget+`)
 		RETURNING id, COALESCE(parent_id, 0), target, source, text,
 		          harness, model, effort, status, detail,
-		          0, COALESCE(execution_id, 0), created_at, 0, 0, COALESCE(delivered_at, 0)
+		          0, COALESCE(execution_id, 0), wakeup_hop, created_at, 0, 0, COALESCE(delivered_at, 0)
 	`, target, target))
 	if errors.Is(err, sql.ErrNoRows) {
 		return InboxItem{}, false, nil
@@ -453,66 +460,6 @@ func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool,
 		return InboxItem{}, false, fmt.Errorf("claim inbox item for %s: %w", target, err)
 	}
 	return item, true, nil
-}
-
-// CompleteInboxAndEnqueueMany atomically marks a running parent item completed
-// with detail and inserts all queued child items linked via parent_id in order.
-func (s *Store) CompleteInboxAndEnqueueMany(ctx context.Context, parentID int64, detail string, children []EnqueueInboxItem) ([]int64, error) {
-	if len(children) == 0 {
-		return nil, errors.New("at least one child inbox item is required")
-	}
-
-	normalized := make([]EnqueueInboxItem, len(children))
-	for i, child := range children {
-		child.ParentID = parentID
-		child.RequestKey = ""
-		var err error
-		child, err = normalizeEnqueueItem(child)
-		if err != nil {
-			return nil, fmt.Errorf("child %d: %w", i+1, err)
-		}
-		if child.Target == InboxTargetChief {
-			return nil, fmt.Errorf("child %d: cannot enqueue target %q from completion", i+1, InboxTargetChief)
-		}
-		normalized[i] = child
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	result, err := tx.ExecContext(ctx, `
-		UPDATE inbox_items SET status = 'completed', detail = ?
-		WHERE id = ? AND status = 'running'
-	`, strings.TrimSpace(detail), parentID)
-	if err := recordUpdate(result, err); err != nil {
-		return nil, fmt.Errorf("complete inbox item %d: %w", parentID, err)
-	}
-
-	now := time.Now().UnixMilli()
-	childIDs := make([]int64, 0, len(normalized))
-	for i, child := range normalized {
-		var childID int64
-		err = tx.QueryRowContext(ctx, `
-			INSERT INTO inbox_items(
-				parent_id, target, source, text, request_key,
-				harness, model, effort, status, created_at
-			) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'queued', ?)
-			RETURNING id
-		`, parentID, child.Target, child.Source, child.Text,
-			child.Harness, child.Model, child.Effort, now).Scan(&childID)
-		if err != nil {
-			return nil, fmt.Errorf("enqueue child inbox item %d: %w", i+1, err)
-		}
-		childIDs = append(childIDs, childID)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit inbox completion: %w", err)
-	}
-	return childIDs, nil
 }
 
 // FinishInboxItem transitions a running inbox item to a terminal status.
@@ -586,7 +533,7 @@ func scanInboxItem(row interface{ Scan(...any) error }) (InboxItem, error) {
 	err := row.Scan(
 		&item.ID, &item.ParentID, &item.Target, &item.Source, &item.Text,
 		&item.Harness, &item.Model, &item.Effort, &item.Status, &item.Detail,
-		&item.SessionID, &item.ExecutionID,
+		&item.SessionID, &item.ExecutionID, &item.WakeupHop,
 		&item.CreatedAt, &item.AcceptedAt, &item.LaunchedAt, &item.DeliveredAt,
 	)
 	if err != nil {

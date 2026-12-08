@@ -1735,3 +1735,160 @@ func TestChiefMultiDispatchAndFreshConfigCapsOverHostBridge(t *testing.T) {
 
 	scheduler.finishTriage(ctx, ctx, handler, parent.ID, nil)
 }
+
+func TestChiefScheduledWakeupLifecycle(t *testing.T) {
+	ctx := t.Context()
+	configPath, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: t.TempDir()})
+	scheduler := newTestInboxScheduler(cfg, store)
+
+	// 1. Staged wakeup is dropped when triage finishes without committing a decision.
+	dropped := claimChiefInbox(t, ctx, store, "turn that fails")
+	hDrop, _, err := scheduler.prepareTriage(ctx, cfg, dropped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := postChiefToolDirect(hDrop, "schedule_wakeup", map[string]any{"delay": "5m", "note": "should drop"}); strings.Contains(body, `"isError":true`) {
+		t.Fatalf("stage wakeup = %q", body)
+	}
+	scheduler.finishTriage(ctx, ctx, hDrop, dropped.ID, errors.New("agent crashed"))
+	if pending, err := store.ChiefWakeups(ctx, state.WakeupFilter{Status: state.WakeupStatusPending}); err != nil || len(pending) != 0 {
+		t.Fatalf("pending wakeups after undecided turn = (%+v, %v), want none", pending, err)
+	}
+
+	// 2. Staged wakeup and complete(humanNote) commit atomically together.
+	root := claimChiefInbox(t, ctx, store, "monitor PR #123")
+	handler, _, err := scheduler.prepareTriage(ctx, cfg, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, client, endpoint := startChiefBridge(t, ctx, handler)
+
+	note := "check PR #123 CI; details in /home/pact/workspace/pr123.md"
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "schedule_wakeup", map[string]any{
+		"delay": "5m",
+		"note":  note,
+	}); err != nil || strings.Contains(body, `"isError":true`) {
+		t.Fatalf("schedule_wakeup = %q, err=%v", body, err)
+	}
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "complete", map[string]any{
+		"summary":   "scheduled follow-up check",
+		"humanNote": "PR #123 is running CI; checking back in 5m.",
+	}); err != nil || strings.Contains(body, `"isError":true`) {
+		t.Fatalf("complete = %q, err=%v", body, err)
+	}
+	scheduler.finishTriage(ctx, ctx, handler, root.ID, nil)
+
+	pending, err := store.ChiefWakeups(ctx, state.WakeupFilter{Status: state.WakeupStatusPending})
+	if err != nil || len(pending) != 1 || pending[0].Note != note || pending[0].Hop != 1 {
+		t.Fatalf("pending wakeups = (%+v, %v)", pending, err)
+	}
+	children, err := store.InboxChildren(ctx, root.ID)
+	if err != nil || len(children) != 1 || children[0].Target != state.InboxTargetHuman || !strings.Contains(children[0].Text, "[note] PR #123 is running CI") {
+		t.Fatalf("human note child = (%+v, %v)", children, err)
+	}
+
+	// 3. Due wakeups do not fire when Chief is unconfigured (invoke chiefTick directly, no sleep).
+	noChiefCfg := cfg
+	noChiefCfg.Chief = nil
+	writeHostConfig(t, configPath, noChiefCfg)
+	// Seed an already-due wakeup via CommitChiefDecision with a past timestamp.
+	dueTurn := claimChiefInbox(t, ctx, store, "seed due wakeup")
+	past := time.Now().Add(-10 * time.Minute)
+	dueRes, err := store.CommitChiefDecision(ctx, state.ChiefDecision{
+		InboxID:        dueTurn.ID,
+		Status:         state.InboxStatusCompleted,
+		Detail:         "seeded",
+		ScheduleWakeup: &state.WakeupSchedule{WakeAt: past.Add(5 * time.Minute), Note: "overdue"},
+		Now:            past,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scheduler.chiefTick(ctx, time.Now()) {
+		t.Fatal("chiefTick reported progress while Chief was unconfigured")
+	}
+	stillPending, err := store.ChiefWakeups(ctx, state.WakeupFilter{Status: state.WakeupStatusPending})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundDue bool
+	for _, w := range stillPending {
+		if w.ID == dueRes.ScheduledWakeup.ID {
+			foundDue = true
+		}
+	}
+	if !foundDue {
+		t.Fatalf("due wakeup #%d fired while Chief was unconfigured (pending=%+v)", dueRes.ScheduledWakeup.ID, stillPending)
+	}
+
+	// 4. prepareTriage fails when a source=wakeup item has no matching wakeup row.
+	if _, _, err := scheduler.prepareTriage(ctx, cfg, state.InboxItem{
+		ID:     99999,
+		Target: state.InboxTargetChief,
+		Source: state.InboxSourceWakeup,
+		Text:   "orphan wakeup",
+	}); err == nil {
+		t.Fatal("expected prepareTriage to fail on missing wakeup row")
+	}
+}
+
+func TestChiefPrepareTriageHopLimitAndLateWakeup(t *testing.T) {
+	ctx := t.Context()
+	_, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: t.TempDir()})
+	scheduler := newTestInboxScheduler(cfg, store)
+
+	// Chain hop 0 -> 1 -> 2 -> 3 with wake_at > 2m in the past so hop 3 is also late.
+	base := time.Now().Add(-30 * time.Minute)
+	if _, err := store.AddManualSignal(ctx, "root task", ""); err != nil {
+		t.Fatal(err)
+	}
+	for hop := 1; hop <= state.MaxWakeupHops; hop++ {
+		claimed, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
+		if err != nil || !ok {
+			t.Fatalf("hop %d ClaimInbox = (%+v, %v, %v)", hop, claimed, ok, err)
+		}
+		wakeAt := base.Add(time.Duration(hop) * 5 * time.Minute)
+		if _, err := store.CommitChiefDecision(ctx, state.ChiefDecision{
+			InboxID:        claimed.ID,
+			Status:         state.InboxStatusCompleted,
+			Detail:         "next hop",
+			ScheduleWakeup: &state.WakeupSchedule{WakeAt: wakeAt, Note: fmt.Sprintf("hop %d check", hop)},
+			Now:            wakeAt.Add(-5 * time.Minute),
+		}); err != nil {
+			t.Fatalf("hop %d CommitChiefDecision: %v", hop, err)
+		}
+		if fired, err := store.FireDueTimeWakeups(ctx, wakeAt); err != nil || len(fired) != 1 {
+			t.Fatalf("hop %d FireDueTimeWakeups = (%+v, %v)", hop, fired, err)
+		}
+	}
+
+	hop3, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
+	if err != nil || !ok || hop3.WakeupHop != state.MaxWakeupHops {
+		t.Fatalf("claim hop 3 = (%+v, %v, %v)", hop3, ok, err)
+	}
+	handler, opts, err := scheduler.prepareTriage(ctx, cfg, hop3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+
+	for _, want := range []string{"Source: wakeup", "hop 3/3, final hop", "late wakeup", "stale", "hop 3 check"} {
+		if !strings.Contains(opts.Prompt, want) {
+			t.Fatalf("hop-3 prompt missing %q:\n%s", want, opts.Prompt)
+		}
+	}
+
+	listReq := httptest.NewRequest(http.MethodPost, "/harness/pact_chief", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	listReq.Header.Set("Content-Type", "application/json")
+	listReq.Header.Set("Accept", "application/json, text/event-stream")
+	listW := httptest.NewRecorder()
+	handler.ServeHTTP(listW, listReq)
+	if listW.Code != http.StatusOK || strings.Contains(listW.Body.String(), `"schedule_wakeup"`) {
+		t.Fatalf("hop-3 tools/list should omit schedule_wakeup: %d %s", listW.Code, listW.Body.String())
+	}
+
+	schedBody := postChiefToolDirect(handler, "schedule_wakeup", map[string]any{"delay": "5m", "note": "hop 4"})
+	if !strings.Contains(schedBody, `"error"`) && !strings.Contains(schedBody, `"isError":true`) {
+		t.Fatalf("hop-3 schedule_wakeup should be rejected: %s", schedBody)
+	}
+}

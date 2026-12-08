@@ -1,0 +1,397 @@
+package state
+
+import (
+	"database/sql"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestWakeupValidation(t *testing.T) {
+	for _, valid := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"5m", 5 * time.Minute},
+		{" 30m ", 30 * time.Minute},
+		{"2h", 2 * time.Hour},
+		{"1d12h", 36 * time.Hour},
+		{"7d", 7 * 24 * time.Hour},
+	} {
+		got, err := ParseWakeupDelay(valid.raw)
+		if err != nil || got != valid.want {
+			t.Fatalf("ParseWakeupDelay(%q) = (%v, %v), want (%v, nil)", valid.raw, got, err, valid.want)
+		}
+	}
+
+	for _, invalid := range []string{"", "4m59s", "0s", "-5m", "7d1s", "8d", "tomorrow"} {
+		if got, err := ParseWakeupDelay(invalid); err == nil {
+			t.Fatalf("ParseWakeupDelay(%q) = %v, want error", invalid, got)
+		}
+	}
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	for _, validAt := range []struct {
+		raw  string
+		want time.Time
+	}{
+		{"2026-12-08T12:05:00Z", now.Add(5 * time.Minute)},
+		{" 2026-12-08T14:00:00+01:00 ", now.Add(time.Hour)},
+		{"2026-12-15T12:00:00Z", now.Add(7 * 24 * time.Hour)},
+	} {
+		got, err := ParseWakeupTime(validAt.raw, now)
+		if err != nil || !got.Equal(validAt.want) {
+			t.Fatalf("ParseWakeupTime(%q) = (%v, %v), want (%v, nil)", validAt.raw, got, err, validAt.want)
+		}
+	}
+	for _, invalidAt := range []string{"", "not-a-time", "2026-12-08T11:59:00Z", "2026-12-08T12:00:00Z", "2026-12-08T12:04:59Z", "2026-12-15T12:00:01Z"} {
+		if got, err := ParseWakeupTime(invalidAt, now); err == nil {
+			t.Fatalf("ParseWakeupTime(%q) = %v, want error", invalidAt, got)
+		}
+	}
+	if _, err := ParseWakeupSchedule("10m", "2026-12-08T12:10:00Z", "note", now); err == nil {
+		t.Fatal("expected error when both delay and at are provided")
+	}
+	if _, err := ParseWakeupSchedule("", "", "note", now); err == nil {
+		t.Fatal("expected error when neither delay nor at is provided")
+	}
+	if got, err := ParseWakeupSchedule("15m", "", "check CI", now); err != nil || got.Delay != 15*time.Minute || !got.WakeAt.IsZero() || got.Note != "check CI" {
+		t.Fatalf("ParseWakeupSchedule(delay) = (%+v, %v)", got, err)
+	}
+	if got, err := ParseWakeupSchedule("", "2026-12-08T12:15:00Z", "check CI", now); err != nil || got.Delay != 0 || !got.WakeAt.Equal(now.Add(15*time.Minute)) || got.Note != "check CI" {
+		t.Fatalf("ParseWakeupSchedule(at) = (%+v, %v)", got, err)
+	}
+
+	okNote := strings.Repeat("é", MaxWakeupNoteRunes)
+	got, err := ValidateWakeupNote("  " + okNote + "\n")
+	if err != nil || got != okNote {
+		t.Fatalf("ValidateWakeupNote(140 runes) = (%q, %v), want (%q, nil)", got, err, okNote)
+	}
+	if _, err := ValidateWakeupNote(strings.Repeat("é", MaxWakeupNoteRunes+1)); err == nil {
+		t.Fatal("expected error for 141-rune note")
+	}
+	if _, err := ValidateWakeupNote("   "); err == nil {
+		t.Fatal("expected error for blank note")
+	}
+	if _, err := ValidateWakeupNote(string([]byte{0xff, 0xfe})); err == nil {
+		t.Fatal("expected error for invalid UTF-8 note")
+	}
+}
+
+func TestWakeupHopLimit(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	store := openStore(t)
+	ctx := t.Context()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	if _, err := store.AddManualSignal(ctx, "start work", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Chain hop 0 -> 1 -> 2 -> 3.
+	var current InboxItem
+	for wantHop := 1; wantHop <= MaxWakeupHops; wantHop++ {
+		var ok bool
+		var err error
+		current, ok, err = store.ClaimInbox(ctx, InboxTargetChief)
+		if err != nil || !ok {
+			t.Fatalf("hop %d ClaimInbox = (%+v, %v, %v)", wantHop, current, ok, err)
+		}
+		res, err := store.CommitChiefDecision(ctx, ChiefDecision{
+			InboxID: current.ID,
+			Status:  InboxStatusCompleted,
+			Detail:  "scheduled follow-up",
+			ScheduleWakeup: &WakeupSchedule{
+				WakeAt: now.Add(5 * time.Minute),
+				Note:   "check progress",
+			},
+			Now: now,
+		})
+		if err != nil || res.ScheduledWakeup == nil {
+			t.Fatalf("hop %d CommitChiefDecision = (%+v, %v)", wantHop, res, err)
+		}
+		if res.ScheduledWakeup.Hop != wantHop {
+			t.Fatalf("wakeup hop = %d, want %d", res.ScheduledWakeup.Hop, wantHop)
+		}
+		now = now.Add(5 * time.Minute)
+		fired, err := store.FireDueTimeWakeups(ctx, now)
+		if err != nil || len(fired) != 1 {
+			t.Fatalf("hop %d FireDueTimeWakeups = (%+v, %v), want 1 fired", wantHop, fired, err)
+		}
+		item, err := store.InboxItem(ctx, fired[0].FiredInboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Source != InboxSourceWakeup || item.WakeupHop != wantHop || item.ParentID != current.ID {
+			t.Fatalf("fired item = %+v, want source=wakeup hop=%d parent=%d", item, wantHop, current.ID)
+		}
+	}
+
+	// Hop 3 cannot schedule a 4th hop; failed commit leaves the item running.
+	hop3, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+	if err != nil || !ok || hop3.WakeupHop != MaxWakeupHops {
+		t.Fatalf("claim hop 3 = (%+v, %v, %v)", hop3, ok, err)
+	}
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: hop3.ID,
+		Status:  InboxStatusCompleted,
+		Detail:  "hop 4",
+		ScheduleWakeup: &WakeupSchedule{
+			WakeAt: now.Add(5 * time.Minute),
+			Note:   "hop 4",
+		},
+		Now: now,
+	}); err == nil {
+		t.Fatal("expected hop 3 wakeup scheduling to be rejected")
+	}
+	stillRunning, err := store.InboxItem(ctx, hop3.ID)
+	if err != nil || stillRunning.Status != InboxStatusRunning {
+		t.Fatalf("hop 3 item after rejected commit = (%+v, %v), want running", stillRunning, err)
+	}
+}
+
+func TestWakeupFiringPriorityCancelAndCap(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	store := openStore(t)
+	ctx := t.Context()
+
+	// Direct EnqueueInbox callers cannot spoof source=wakeup.
+	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
+		Target: InboxTargetChief,
+		Source: InboxSourceWakeup,
+		Text:   "spoofed wakeup",
+	}); err == nil {
+		t.Fatal("expected EnqueueInbox with source=wakeup to be rejected")
+	}
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	scheduleViaDecision := func(wakeAt time.Time, note string, cancelIDs ...int64) ChiefDecisionResult {
+		t.Helper()
+		if _, err := store.AddManualSignal(ctx, "turn: "+note, ""); err != nil {
+			t.Fatal(err)
+		}
+		claimed, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+		if err != nil || !ok {
+			t.Fatalf("ClaimInbox = (%+v, %v, %v)", claimed, ok, err)
+		}
+		var sched *WakeupSchedule
+		if !wakeAt.IsZero() {
+			sched = &WakeupSchedule{WakeAt: wakeAt, Note: note}
+		}
+		res, err := store.CommitChiefDecision(ctx, ChiefDecision{
+			InboxID:         claimed.ID,
+			Status:          InboxStatusCompleted,
+			Detail:          "done",
+			ScheduleWakeup:  sched,
+			CancelWakeupIDs: cancelIDs,
+			Now:             now,
+		})
+		if err != nil {
+			t.Fatalf("CommitChiefDecision(%s): %v", note, err)
+		}
+		return res
+	}
+
+	w1 := scheduleViaDecision(now.Add(5*time.Minute), "first followup").ScheduledWakeup
+	w2 := scheduleViaDecision(now.Add(10*time.Minute), "cancelled followup").ScheduledWakeup
+
+	// Cancelling a missing wakeup rolls back the entire decision (item remains running).
+	if _, err := store.AddManualSignal(ctx, "bad cancel", ""); err != nil {
+		t.Fatal(err)
+	}
+	badTurn, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+	if err != nil || !ok {
+		t.Fatalf("ClaimInbox = (%+v, %v, %v)", badTurn, ok, err)
+	}
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID:         badTurn.ID,
+		Status:          InboxStatusCompleted,
+		Detail:          "cancel missing",
+		CancelWakeupIDs: []int64{99999},
+		Now:             now,
+	}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("CommitChiefDecision(missing cancel) = %v, want sql.ErrNoRows", err)
+	}
+	// Rejects an absolute wakeup whose wakeAt is shorter than 5m at commit time.
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: badTurn.ID,
+		Status:  InboxStatusCompleted,
+		Detail:  "too soon at commit",
+		ScheduleWakeup: &WakeupSchedule{
+			WakeAt: now.Add(4 * time.Minute),
+			Note:   "too soon",
+		},
+		Now: now,
+	}); err == nil {
+		t.Fatal("expected CommitChiefDecision to reject wakeAt < 5m from commit Now")
+	}
+	// Cancel w2 cleanly in the same turn.
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID:         badTurn.ID,
+		Status:          InboxStatusCompleted,
+		Detail:          "cancelled w2",
+		CancelWakeupIDs: []int64{w2.ID},
+		Now:             now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("CommitChiefDecision(cancel w2): %v", err)
+	}
+
+	// Not due yet.
+	if fired, err := store.FireDueTimeWakeups(ctx, now.Add(4*time.Minute)); err != nil || len(fired) != 0 {
+		t.Fatalf("early FireDueTimeWakeups = (%+v, %v), want none", fired, err)
+	}
+
+	// Due wakeup fires once; cancelled w2 never fires.
+	fired, err := store.FireDueTimeWakeups(ctx, now.Add(15*time.Minute))
+	if err != nil || len(fired) != 1 || fired[0].ID != w1.ID {
+		t.Fatalf("FireDueTimeWakeups = (%+v, %v), want only wakeup #%d", fired, err, w1.ID)
+	}
+	if again, err := store.FireDueTimeWakeups(ctx, now.Add(20*time.Minute)); err != nil || len(again) != 0 {
+		t.Fatalf("repeat FireDueTimeWakeups = (%+v, %v), want none", again, err)
+	}
+
+	// Manual chief signal queued after a fired wakeup is claimed first.
+	manualID, err := store.AddManualSignal(ctx, "urgent operator instruction", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+	if err != nil || !ok || first.ID != manualID {
+		t.Fatalf("first ClaimInbox = (%+v, %v, %v), want manual #%d before wakeup #%d", first, ok, err, manualID, fired[0].FiredInboxID)
+	}
+	if err := store.FinishInboxItem(ctx, manualID, InboxStatusCompleted, "handled"); err != nil {
+		t.Fatal(err)
+	}
+	second, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+	if err != nil || !ok || second.ID != fired[0].FiredInboxID {
+		t.Fatalf("second ClaimInbox = (%+v, %v, %v), want wakeup #%d", second, ok, err, fired[0].FiredInboxID)
+	}
+	if err := store.FinishInboxItem(ctx, second.ID, InboxStatusCompleted, "handled wakeup"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pending wakeup cap: 10 pending allowed, 11th rejected, cancel+schedule in same decision succeeds.
+	var firstCapID int64
+	for i := range DefaultMaxPendingWakeups {
+		res := scheduleViaDecision(now.Add(time.Hour), "cap check")
+		if i == 0 {
+			firstCapID = res.ScheduledWakeup.ID
+		}
+	}
+	if _, err := store.AddManualSignal(ctx, "over cap", ""); err != nil {
+		t.Fatal(err)
+	}
+	overCapTurn, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+	if err != nil || !ok {
+		t.Fatalf("ClaimInbox = (%+v, %v, %v)", overCapTurn, ok, err)
+	}
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: overCapTurn.ID,
+		Status:  InboxStatusCompleted,
+		Detail:  "over cap",
+		ScheduleWakeup: &WakeupSchedule{
+			WakeAt: now.Add(time.Hour),
+			Note:   "over cap",
+		},
+		Now: now,
+	}); err == nil {
+		t.Fatal("expected error exceeding pending wakeup cap")
+	}
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID:         overCapTurn.ID,
+		Status:          InboxStatusCompleted,
+		Detail:          "replace wakeup at cap",
+		CancelWakeupIDs: []int64{firstCapID},
+		ScheduleWakeup: &WakeupSchedule{
+			WakeAt: now.Add(2 * time.Hour),
+			Note:   "replacement",
+		},
+		Now: now,
+	}); err != nil {
+		t.Fatalf("cancel+schedule at cap failed: %v", err)
+	}
+}
+
+func TestChiefWakeupsOrderingAndLimit(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	store := openStore(t)
+	ctx := t.Context()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	schedule := func(wakeAt time.Time, note string) ChiefWakeup {
+		t.Helper()
+		if _, err := store.AddManualSignal(ctx, note, ""); err != nil {
+			t.Fatal(err)
+		}
+		claimed, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+		if err != nil || !ok {
+			t.Fatalf("ClaimInbox = (%+v, %v, %v)", claimed, ok, err)
+		}
+		res, err := store.CommitChiefDecision(ctx, ChiefDecision{
+			InboxID:        claimed.ID,
+			Status:         InboxStatusCompleted,
+			Detail:         "done",
+			ScheduleWakeup: &WakeupSchedule{WakeAt: wakeAt, Note: note},
+			Now:            now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *res.ScheduledWakeup
+	}
+
+	firedOld := schedule(now.Add(5*time.Minute), "fired old")
+	cancelledMid := schedule(now.Add(20*time.Minute), "cancelled mid")
+	firedNew := schedule(now.Add(15*time.Minute), "fired new")
+	pendingLate := schedule(now.Add(2*time.Hour), "pending late")
+	pendingEarly := schedule(now.Add(time.Hour), "pending early")
+
+	if _, err := store.FireDueTimeWakeups(ctx, now.Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// Cancel cancelledMid via a committed decision at now+10m.
+	if _, err := store.AddManualSignal(ctx, "cancel mid", ""); err != nil {
+		t.Fatal(err)
+	}
+	cancelTurn, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+	if err != nil || !ok {
+		t.Fatalf("ClaimInbox = (%+v, %v, %v)", cancelTurn, ok, err)
+	}
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID:         cancelTurn.ID,
+		Status:          InboxStatusCompleted,
+		Detail:          "cancel",
+		CancelWakeupIDs: []int64{cancelledMid.ID},
+		Now:             now.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.FireDueTimeWakeups(ctx, now.Add(16*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unfiltered: pending earliest-first, then non-pending newest-first.
+	all, err := store.ChiefWakeups(ctx, WakeupFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAll := []int64{pendingEarly.ID, pendingLate.ID, firedNew.ID, cancelledMid.ID, firedOld.ID}
+	if len(all) != len(wantAll) {
+		t.Fatalf("ChiefWakeups(all) len = %d, want %d", len(all), len(wantAll))
+	}
+	for i, wantID := range wantAll {
+		if all[i].ID != wantID {
+			t.Fatalf("ChiefWakeups(all)[%d].ID = %d, want %d (got %+v)", i, all[i].ID, wantID, all)
+		}
+	}
+
+	// Status-filtered fired wakeups come newest-first and honor Limit.
+	firedList, err := store.ChiefWakeups(ctx, WakeupFilter{Status: WakeupStatusFired, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(firedList) != 1 || firedList[0].ID != firedNew.ID {
+		t.Fatalf("ChiefWakeups(fired, limit=1) = %+v, want only #%d", firedList, firedNew.ID)
+	}
+}
