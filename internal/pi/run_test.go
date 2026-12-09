@@ -106,10 +106,11 @@ func TestPiBindingAndContinuation(t *testing.T) {
 	options := harness.Options{Model: "local-llama/gpt-oss-20b", Effort: "high", MCP: map[string]string{"test": mcp.URL}}
 	start := func() *piRPC {
 		t.Helper()
-		extension, err := WriteExtension(t.TempDir(), options, binding.URL, "")
+		extension, stopPermissions, err := PrepareExtension(t.TempDir(), options, binding.URL, "")
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(stopPermissions)
 		args := []string{"--mode", "rpc", "--model", options.Model, "--thinking", options.Effort, "--tools", "+codemode", "--extension", extension}
 		if options.BackendRef != "" {
 			args = append(args, "--session", options.BackendRef)
@@ -194,11 +195,12 @@ func TestPiBindingAndContinuation(t *testing.T) {
 }
 
 type piRPC struct {
-	command *exec.Cmd
-	input   io.WriteCloser
-	scanner *bufio.Scanner
-	logs    bytes.Buffer
-	closed  bool
+	command  *exec.Cmd
+	input    io.WriteCloser
+	scanner  *bufio.Scanner
+	logs     bytes.Buffer
+	closed   bool
+	onSelect func(title string) string
 }
 
 func startPiRPC(t *testing.T, ctx context.Context, workspace string, args []string) *piRPC {
@@ -244,6 +246,7 @@ func (c *piRPC) wait(t *testing.T, method string) string {
 	for c.scanner.Scan() {
 		var event struct {
 			Type, Command, Error string
+			Method, ID, Title    string
 			Success              bool
 			Message              struct{ ErrorMessage string }
 		}
@@ -255,6 +258,17 @@ func (c *piRPC) wait(t *testing.T, method string) string {
 				t.Fatalf("Pi %s: %s", method, event.Error)
 			}
 			response = true
+		}
+		if event.Type == "extension_ui_request" && event.Method == "select" {
+			if c.onSelect == nil {
+				t.Fatalf("unexpected approval prompt: %s", event.Title)
+			}
+			choice := c.onSelect(event.Title)
+			if err := json.NewEncoder(c.input).Encode(map[string]any{
+				"type": "extension_ui_response", "id": event.ID, "value": choice, "cancelled": choice == "",
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if event.Type == "message_end" && event.Message.ErrorMessage != "" {
 			message = event.Message.ErrorMessage

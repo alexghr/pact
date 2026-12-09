@@ -910,10 +910,11 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		SystemPrompt: systemPrompt,
 		MCP:          map[string]string{MCPServerName: mcpServer.URL},
 	}
-	extPath, err := pi.WriteExtension(t.TempDir(), options, binding.URL, "")
+	extPath, stopPermissions, err := pi.PrepareExtension(t.TempDir(), options, binding.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(stopPermissions)
 
 	cmd := exec.CommandContext(ctx, "pi",
 		"--mode", "rpc",

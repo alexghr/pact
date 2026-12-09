@@ -117,6 +117,28 @@ prompts or skills. Dependencies belong in the Nix closure, not a runtime npm ins
 Project skills and `.pi/extensions` use Pi's normal discovery and project trust;
 Pact does not disable or pre-approve it.
 
+## Tool approvals
+
+Set [`permissions.ask`](../README.md#permissions) in Pact's `config.yaml`
+to prompt before matching agent-issued `bash` calls and calls to Pi's
+registered MCP tools, including calls from `codemode`. Rules use Go
+regular expressions on the full command string or the original
+`<server>/<tool>`, not Pi's rewritten MCP tool identifier. Shell commands
+you enter with Pi's `!` or `!!` are not subject to these prompts.
+
+Choose **Allow once**, **Allow for this session**, or **Deny**. Dismissing
+the prompt also denies the call. A session grant covers the exact command
+string or MCP tool (including later calls with different arguments). Grants
+are held in memory and cleared when changing Pi conversations, reloading
+extensions, or restarting the execution. Without an interactive UI, calls
+that require approval are rejected.
+
+The Pi extension asks its local `pact-agent` process to evaluate the rules
+before running a covered call. If the evaluator is unavailable, the call is
+blocked rather than run without a decision. While the prompt is open,
+the session reports `blocked` to the daemon, preventing detached idle
+shutdown; use `pact attach <id>` to answer a detached prompt.
+
 ## Activity and graceful shutdown
 
 The invocation extension reports current activity on transitions and once per
@@ -139,8 +161,10 @@ Host service calls are tracked independently and cancelled with their execution.
 Run `./shell p-ci` for all checks, including the pinned Pi 1.5 client against
 local protocol endpoints without real host credentials. It covers custom models,
 initial task input, binding, native navigation without resubmission, and saved
-conversation continuation. Real native TUI/PTY checks exercise daemon attachment,
-retries, silent model calls, continuation, dialogs, compaction, expiry racing new
+conversation continuation. It also covers MCP approvals, session grants, and
+rejection without a UI or evaluator. Real native TUI/PTY checks exercise daemon
+attachment, retries, silent model calls, continuation, detached shell approvals,
+compaction, expiry racing new
 input, graceful idle exit, and exact cold resume at bounded intervals without
 Docker. Host-call cancellation and bounded escalation use real HTTP requests and
 subprocesses. On Linux it also runs two live Pi processes through

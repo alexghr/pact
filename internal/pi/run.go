@@ -46,10 +46,11 @@ func Run(ctx context.Context, options harness.Options, instructions, bindingURL,
 		return err
 	}
 	defer os.RemoveAll(dir)
-	path, err := WriteExtension(dir, options, bindingURL, authURL)
+	path, stopPermissions, err := PrepareExtension(dir, options, bindingURL, authURL)
 	if err != nil {
 		return err
 	}
+	defer stopPermissions()
 	bundled, err := os.ReadFile("/etc/pi/extensions.json")
 	if err != nil {
 		return fmt.Errorf("read bundled Pi extensions: %w", err)
@@ -79,19 +80,33 @@ func Run(ctx context.Context, options harness.Options, instructions, bindingURL,
 	return harness.RunTerminal(ctx, "pi", args)
 }
 
-// WriteExtension prepares the invocation-private Pi integration and its options.
-func WriteExtension(dir string, options harness.Options, bindingURL, authURL string) (string, error) {
+// PrepareExtension writes the invocation-private Pi integration. The caller
+// stops its permission evaluator after Pi exits.
+func PrepareExtension(dir string, options harness.Options, bindingURL, authURL string) (_ string, _ func(), err error) {
+	permissionsURL, stop, err := servePermissions(options.Permissions)
+	if err != nil {
+		return "", nil, err
+	}
+	defer func() {
+		if err != nil {
+			stop()
+		}
+	}()
 	data, err := json.Marshal(struct {
 		harness.Options
-		BindingURL string `json:"bindingURL"`
-		AuthURL    string `json:"authURL"`
-	}{options, bindingURL, authURL})
+		BindingURL     string `json:"bindingURL"`
+		AuthURL        string `json:"authURL"`
+		PermissionsURL string `json:"permissionsURL,omitempty"`
+	}{options, bindingURL, authURL, permissionsURL})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "options.json"), data, 0600); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	path := filepath.Join(dir, "pact.ts")
-	return path, os.WriteFile(path, extension, 0600)
+	if err := os.WriteFile(path, extension, 0600); err != nil {
+		return "", nil, err
+	}
+	return path, stop, nil
 }

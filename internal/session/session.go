@@ -215,7 +215,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	options := harness.Options{
 		Model: s.Record.Settings.Model, Effort: s.Record.Settings.Effort, Prompt: s.prompt,
-		SystemPrompt: s.systemPrompt, BackendRef: s.Record.BackendRef,
+		SystemPrompt: s.systemPrompt, BackendRef: s.Record.BackendRef, Permissions: settings.Permissions,
 	}
 	if len(settings.MCP) > 0 || len(s.extraMCP) > 0 {
 		options.MCP = make(map[string]string, len(settings.MCP)+len(s.extraMCP))
@@ -234,7 +234,6 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+pi.AuthPath)
 		s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume)
 	case harness.Agy:
-		options.Permissions = settings.Permissions
 		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+agy.AuthPath)
 	}
 	if err != nil {

@@ -40,7 +40,7 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		body  []byte
 		reply chan int
 	}
-	var completeCompaction atomic.Bool
+	var completeCompaction, requestApproval atomic.Bool
 	requests := make(chan completion, 8)
 	offers := make(chan chan struct{}, 4)
 	raceEntered := make(chan struct{}, 1)
@@ -65,6 +65,10 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		if requestApproval.Swap(false) {
+			fmt.Fprint(w, `data: {"id":"test","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"gated-command","type":"function","function":{"name":"bash","arguments":"{\"command\":\"touch needs-approval\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
+			return
+		}
 		fmt.Fprint(w, "data: {\"id\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Saved answer.\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
 	t.Cleanup(provider.Close)
@@ -128,7 +132,6 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		pi.on("agent_settled", () => {
 			if (!queued) { queued = true; pi.sendUserMessage("Queued continuation."); }
 		});
-		pi.registerCommand("idle-dialog", { handler: async (_args, ctx) => { await ctx.ui.input("Live decision"); } });
 		pi.registerCommand("idle-race", { handler: () => { pi.sendUserMessage("Racing native input."); void fetch(%q); } });
 	}`, binding.URL+"/race"), 0600); err != nil {
 		t.Fatal(err)
@@ -158,10 +161,11 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		activity := httptest.NewServer(http.HandlerFunc(terminal.ServeActivity))
 		t.Cleanup(activity.Close)
 		options.ActivityURL = activity.URL
-		extension, err := pi.WriteExtension(t.TempDir(), options, binding.URL, "")
+		extension, stopPermissions, err := pi.PrepareExtension(t.TempDir(), options, binding.URL, "")
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(stopPermissions)
 		args := []string{"pi", "--model", "idle-test/test", "--thinking", "off", "--extension", extension}
 		if extra != "" {
 			args = append(args, "--extension", extra)
@@ -254,7 +258,12 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		}
 	}
 	current.id, current.idleTimeout = saved.ID, 250*time.Millisecond
-	observed, done := start(current, harness.Options{Prompt: original}, continuations)
+	observed, done := start(current, harness.Options{
+		Prompt: original,
+		Permissions: harness.Permissions{Ask: harness.PermissionRules{
+			Commands: []string{`^touch\s+needs-approval$`},
+		}},
+	}, continuations)
 	first := nextRequest()
 	first.reply <- http.StatusServiceUnavailable
 	await(observed, "working", 2*current.idleTimeout) // Retry backoff is work.
@@ -268,19 +277,35 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		request.reply <- http.StatusOK
 	}
 	await(observed, "idle", 2*current.idleTimeout) // Attached idle is exempt.
-	// A live native dialog is not an ordinary editor waiting for a follow-up.
-	if err := json.NewEncoder(attachment).Encode(request{Data: []byte("/idle-dialog\r")}); err != nil {
+	// A Pact approval must pause the tool and keep the detached TUI alive.
+	if err := json.NewEncoder(attachment).Encode(request{Data: []byte("Run the gated command.\r")}); err != nil {
 		t.Fatal(err)
 	}
+	gated := nextRequest()
+	requestApproval.Store(true)
+	gated.reply <- http.StatusOK
 	await(observed, "blocked", 0)
 	_ = attachment.Close()
 	<-detached
 	await(observed, "blocked", 2*current.idleTimeout)
+	marker := filepath.Join(workspace, "needs-approval")
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("command ran before approval: %v", err)
+	}
 	attachment, detached = attachNativeTest(t, ctx, current)
-	if err := json.NewEncoder(attachment).Encode(request{Data: []byte("decision\r")}); err != nil {
+	if err := json.NewEncoder(attachment).Encode(request{Data: []byte("\r")}); err != nil {
 		t.Fatal(err)
 	}
+	rejected := nextRequest()
+	if !bytes.Contains(rejected.body, []byte("not approved under Pact permissions.ask")) {
+		t.Fatalf("model did not receive the denial: %s", rejected.body)
+	}
+	await(observed, "working", 0)
+	rejected.reply <- http.StatusOK
 	await(observed, "idle", 0)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("denied command ran: %v", err)
+	}
 	_ = attachment.Close()
 	<-detached
 	awaitOffer := func() chan struct{} {

@@ -354,8 +354,8 @@ upstream tool names; other tool calls are denied on the host.
 ## Permissions
 
 Optionally configure top-level `permissions.ask` in `config.yaml` with Go
-regular expressions to pause for confirmation before matching shell commands or
-MCP tool calls (`<server>/<tool>`) in `agy` sessions:
+regular expressions to pause for confirmation before matching agent shell
+commands or MCP tool calls (`<server>/<tool>`) in Pi and Antigravity sessions:
 
 ```yaml
 permissions:
@@ -366,12 +366,13 @@ permissions:
       - '^linear/create_'
 ```
 
-When `permissions` is omitted or empty, `agy` runs with
-`--dangerously-skip-permissions`. When non-empty, matching calls prompt via
-`agy`'s confirmation card (`ask`) and report `blocked` to the daemon
-(preventing detached idle shutdown and logging the transition) until you run
-`pact attach <id>` to approve or reject the action; unlisted actions run
-unattended. `permissions` is a best-effort
-cooperative guardrail currently supported for `agy` only. Keep hard security
-boundaries on the host with `mcp.<name>.allowedTools`, `git.allowedRemotes`,
-and upstream IAM/RBAC.
+Matching calls report `blocked` while waiting for approval, so detached idle
+shutdown does not interrupt them. Run `pact attach <id>` to allow once, allow
+for the session, or deny. Unmatched calls run unattended. When permissions
+are omitted or empty, Pi adds no approval prompts and `agy` runs with
+`--dangerously-skip-permissions`. See [Pi integration](docs/pi.md#tool-approvals)
+for Pi's grant scope.
+
+These prompts are a best-effort guardrail, not a security boundary. Keep hard
+limits on the host with `mcp.<name>.allowedTools`, `git.allowedRemotes`, and
+upstream IAM/RBAC.

@@ -151,10 +151,11 @@ func TestLiveOAuthRenewal(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(`{"retry":{"enabled":false}}`), 0600); err != nil {
 			t.Fatal(err)
 		}
-		extension, err := WriteExtension(t.TempDir(), harness.Options{}, url+"/harness/binding", url+AuthPath)
+		extension, stopPermissions, err := PrepareExtension(t.TempDir(), harness.Options{}, url+"/harness/binding", url+AuthPath)
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(stopPermissions)
 		client := startPiRPC(t, ctx, t.TempDir(), []string{"--mode", "rpc", "--model", "openai/pact-oauth-test", "--extension", extension})
 		client.call(t, "get_state", nil)
 		clients = append(clients, client)

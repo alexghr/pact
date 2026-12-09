@@ -111,8 +111,8 @@ use `^` and `$` to match a whole name. For example, `^get_issue$` allows exactly
 Calls not matching `allowedTools` are denied. Omitting `allowedTools` denies
 every tool call, including for existing server entries. To explicitly allow
 every tool on the host, set `allowedTools: ['.*']`. For interactive confirmation
-prompts on allowed MCP tools in `agy`, configure top-level `permissions.ask.mcp`
-in `config.yaml`.
+prompts on allowed MCP tools in Pi or Antigravity, configure top-level
+[`permissions.ask.mcp`](../README.md#permissions) in `config.yaml`.
 Invalid regexes prevent session startup and identify the server and pattern index.
 Permissions are read when a session starts or resumes; restart the run to apply
 config edits. Token files continue to be read on every forwarded request.

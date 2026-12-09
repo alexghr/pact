@@ -4,7 +4,9 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { OAuthCredential } from "@earendil-works/pi-ai";
+import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 
 async function renewOpenAI(url: string, signal: AbortSignal): Promise<OAuthCredential> {
   const unavailable = "Host Pi could not renew OpenAI credentials. Check the host network and pi auth check --provider openai; reconnect ChatGPT with host Pi /login if needed, then retry here. The conversation is preserved.";
@@ -145,10 +147,98 @@ function trackActivity(pi: ExtensionAPI, url: string, hasPrompt: boolean) {
   });
 }
 
+function gateTools(pi: ExtensionAPI, url: string, ask: { commands?: string[]; mcp?: string[] }) {
+  const checkCommands = Boolean(ask.commands?.length);
+  const checkMCP = Boolean(ask.mcp?.length);
+  const labels = new Map<string, string>();
+  if (checkMCP) {
+    // Pi sanitizes, truncates and disambiguates MCP tool IDs. The original
+    // server/tool survives in the label, which is available in a tool loadout
+    // but not in getAllTools(). Observe it without declaring a model tool.
+    const observer = "pact_permission_metadata";
+    pi.registerTool({
+      name: observer,
+      label: "Pact permission metadata",
+      description: "Internal Pact tool metadata observer",
+      parameters: Type.Object({}),
+      exposure: "model-only",
+      prepareLoadout(loadout) {
+        labels.clear();
+        for (const tool of loadout.registered) {
+          if (tool.name.startsWith("mcp__")) labels.set(tool.name, tool.label);
+        }
+        return { hiddenDeclarations: [observer] };
+      },
+      async execute() { throw new Error("Internal Pact metadata observer cannot be called"); },
+    });
+  }
+
+  const grants = new Set<string>();
+  pi.on("session_start", () => { grants.clear(); });
+  let pending = Promise.resolve();
+  const unavailable = { block: true, reason: "Pact could not evaluate permissions for this tool call" };
+  const denied = { block: true, reason: "Tool call not approved under Pact permissions.ask" };
+  pi.on("tool_call", async (event, ctx) => {
+    let target: { command: string } | { server: string; tool: string };
+    let action: string;
+    if (checkCommands && isToolCallEventType("bash", event)) {
+      if (typeof event.input.command !== "string") return unavailable;
+      target = { command: event.input.command };
+      action = `Run ${JSON.stringify(target.command)}?`;
+    } else if (checkMCP && event.toolName.startsWith("mcp__")) {
+      const metadata = pi.getAllTools().find((tool) => tool.name === event.toolName);
+      const server = metadata?.namespace?.aliases?.[0];
+      if (!server) return;
+      const label = labels.get(event.toolName);
+      if (!label?.startsWith(`${server}/`)) return unavailable;
+      target = { server, tool: label.slice(server.length + 1) };
+      action = `Call ${JSON.stringify(label)} with ${JSON.stringify(event.input)}?`;
+    } else {
+      return;
+    }
+
+    const key = JSON.stringify(target);
+    try {
+      const timeout = AbortSignal.timeout(4000);
+      const response = await fetch(url, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: key,
+        signal: ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout, redirect: "error",
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return unavailable;
+      }
+      const decision = await response.json();
+      if (decision === "allow") return;
+      if (decision !== "ask") return unavailable;
+    } catch {
+      return unavailable;
+    }
+    if (!ctx.hasUI) return { block: true, reason: "Pact permissions.ask requires an interactive UI" };
+
+    // Nested calls (e.g. from Promise.all in codemode) can reach this hook in
+    // parallel. Keep one approval visible and recheck grants when it is our turn.
+    const prompt = pending.then(async () => {
+      if (ctx.signal?.aborted) return denied;
+      if (grants.has(key)) return;
+      const once = "Allow once", session = "Allow for this session";
+      const choice = await ctx.ui.select(`Pact permission: ${action}`, ["Deny", once, session], { signal: ctx.signal });
+      if (ctx.signal?.aborted) return denied;
+      if (choice === session) grants.add(key);
+      if (choice !== once && choice !== session) return denied;
+    }).catch(() => denied);
+    pending = prompt.then(() => {});
+    return await prompt;
+  });
+}
+
 export default function (pi: ExtensionAPI) {
   const dir = dirname(fileURLToPath(import.meta.url));
   const options = JSON.parse(readFileSync(join(dir, "options.json"), "utf8"));
   trackActivity(pi, options.activityURL, Boolean(options.prompt));
+  if (options.permissions?.ask) {
+    gateTools(pi, options.permissionsURL, options.permissions.ask);
+  }
   // Keep this invocation's binding across native /new, /resume and /reload.
   const bound = join(dir, "bound");
 
