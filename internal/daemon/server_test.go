@@ -101,7 +101,7 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 }
 
 func TestDaemonSocketLifecycle(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := config.InitEmptyConfig(configPath); err != nil {
@@ -188,7 +188,7 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 }
 
 func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("DOCKER_CONTEXT", "")
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
@@ -314,7 +314,7 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 		t.Fatalf("claim queued chief item: %+v, %v, %v", claimed, ok, err)
 	}
 
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
 	short, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	if err := Serve(short, cfg, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), cfg.DatabasePath) {
@@ -351,6 +351,18 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	if err != nil || recovered.Status != state.InboxStatusInterrupted {
 		t.Fatalf("after restart want interrupted: %+v, %v", recovered, err)
 	}
+}
+
+// shortRuntimeDir allocates a short temp directory so Unix domain sockets stay
+// within Linux's 107-byte sun_path limit when TMPDIR is long (e.g. in CI).
+func shortRuntimeDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "pact-rt-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 func serveTestDaemon(t *testing.T, cfg config.HostConfig) (string, func()) {
@@ -419,7 +431,7 @@ func serveTestDaemonWithLogger(t *testing.T, cfg config.HostConfig, logger *slog
 
 func TestDaemonSetupValidationAndIsolation(t *testing.T) {
 	ctx := t.Context()
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("DOCKER_CONTEXT", "")
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
@@ -718,7 +730,7 @@ func TestDetachKeepsProcess(t *testing.T) {
 func TestRejectUnsafeSocketDirectory(t *testing.T) {
 	for _, name := range []string{"public", "symlink"} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+			t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
 			socket, err := socketPath(true)
 			if err != nil {
 				t.Fatal(err)

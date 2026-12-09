@@ -13,7 +13,7 @@ import (
 )
 
 func TestMissingDaemonHint(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
 	for _, createDirectory := range []bool{false, true} {
 		if createDirectory {
 			if _, err := socketPath(true); err != nil {
@@ -45,8 +45,27 @@ func TestRestoreTerminalModes(t *testing.T) {
 		}
 		return strings.TrimSpace(string(output))
 	}
-	command(t, "-f", "/dev/null", "new-session", "-d", "-s", "test", "sleep", "60")
+	command(t, "-f", "/dev/null", "new-session", "-d", "-s", "test", "bash", "-c", "printf ready; exec sleep 60")
 	defer exec.Command(tmux, "-S", socket, "kill-server").Run()
+	awaitScreen := func(t *testing.T, wantModes, wantContent string) {
+		t.Helper()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			modes := command(t, "display-message", "-p", "#{mouse_any_flag} #{mouse_sgr_flag} #{cursor_flag} #{cursor_x} #{cursor_y}")
+			content := command(t, "capture-pane", "-p")
+			if (wantModes == "" || modes == wantModes) && content == wantContent {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("terminal modes/content = %q / %q, want %q / %q", modes, content, wantModes, wantContent)
+			case <-ticker.C:
+			}
+		}
+	}
+	// Wait until the pane command starts so tmux has finished initializing the PTY termios.
+	awaitScreen(t, "", "ready")
 	terminal, err := os.OpenFile(command(t, "display-message", "-p", "#{pane_tty}"), os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -61,23 +80,6 @@ func TestRestoreTerminalModes(t *testing.T) {
 			if _, err := stty(terminal, "raw", "-echo"); err != nil {
 				t.Fatal(err)
 			}
-			awaitScreen := func(wantModes, wantContent string) {
-				t.Helper()
-				ticker := time.NewTicker(10 * time.Millisecond)
-				defer ticker.Stop()
-				for {
-					modes := command(t, "display-message", "-p", "#{mouse_any_flag} #{mouse_sgr_flag} #{cursor_flag} #{cursor_x} #{cursor_y}")
-					content := command(t, "capture-pane", "-p")
-					if modes == wantModes && content == wantContent {
-						return
-					}
-					select {
-					case <-ctx.Done():
-						t.Fatalf("terminal modes/content = %q / %q, want %q / %q", modes, content, wantModes, wantContent)
-					case <-ticker.C:
-					}
-				}
-			}
 			output := "\x1b[Hstale main screen"
 			if screen == "alternate" {
 				output += "\x1b[?1049h"
@@ -86,11 +88,11 @@ func TestRestoreTerminalModes(t *testing.T) {
 			if _, err := terminal.WriteString(output); err != nil {
 				t.Fatal(err)
 			}
-			awaitScreen("1 1 0 9 2", "stale TUI")
+			awaitScreen(t, "1 1 0 9 2", "stale TUI")
 			restoreTerminal(terminal, saved)
-			awaitScreen("0 0 1 0 0", "")
+			awaitScreen(t, "0 0 1 0 0", "")
 			if got, err := stty(terminal, "-g"); err != nil || got != saved {
-				t.Fatalf("terminal input settings were not restored: %q, %v", got, err)
+				t.Fatalf("terminal input settings were not restored: got %q, want %q, err %v", got, saved, err)
 			}
 		})
 	}

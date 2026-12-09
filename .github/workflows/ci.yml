@@ -31,6 +31,11 @@ jobs:
             go-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'go.mod') }}-
 
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      # Ensure ~/.cache is owned by the runner user before cache-nix-action
+      # extracts ~/.cache/nix with sudo tar, otherwise staticcheck fails to
+      # create ~/.cache/staticcheck.
+      - name: Prepare user cache directory
+        run: mkdir -p ~/.cache
       - name: Cache Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:

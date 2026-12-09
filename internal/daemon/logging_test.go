@@ -88,7 +88,7 @@ func TestParseLogOptionsRejectsInvalidValues(t *testing.T) {
 }
 
 func TestDaemonStructuredLoggingLifecycleRecoveryAndInbox(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
