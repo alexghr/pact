@@ -137,8 +137,8 @@ func Setup(ctx context.Context, harnessDir string, run func(context.Context, fun
 // PrepareContainer refreshes host credentials when needed using the caller's
 // container runner, mounts a fresh access-only token (with a per-session dummy
 // refresh token when host renewal is available), onboarding marker, and
-// settings snapshot over any retained session login, and returns a HostAuth
-// handler for live in-session renewal.
+// settings snapshot over any retained session login. The caller closes HostAuth
+// and removes the snapshots with the returned cleanup function.
 func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, stateVolume, harnessDir string, permissions harness.Permissions, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (*HostAuth, func() error, error) {
 	if err := permissions.Validate(); err != nil {
 		return nil, nil, err

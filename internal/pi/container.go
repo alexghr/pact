@@ -14,15 +14,17 @@ const stateDir = "/home/pact/.pi/agent"
 const authSeed = "/opt/pact/pi-auth.json"
 
 // PrepareContainer projects host credentials and model definitions into a
-// session's private Pi state. The caller owns the returned snapshot cleanup.
-func PrepareContainer(config *docker.ContainerConfig, stateVolume string) (func() error, error) {
+// session's private Pi state. The caller closes HostAuth and removes the
+// snapshots with the returned cleanup function.
+func PrepareContainer(config *docker.ContainerConfig, stateVolume string) (*HostAuth, func() error, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	snapshots, err := createSnapshots(filepath.Join(home, ".pi", "agent"))
+	dir := filepath.Join(home, ".pi", "agent")
+	snapshots, err := createSnapshots(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	config.Mounts = append(config.Mounts,
 		docker.Mount{Type: docker.MountVolume, Source: stateVolume, Target: stateDir},
@@ -32,7 +34,7 @@ func PrepareContainer(config *docker.ContainerConfig, stateVolume string) (func(
 	config.Env = append(config.Env, "PI_CODING_AGENT_DIR="+stateDir,
 		"PACT_AGENT_STATE_DIR="+stateDir, "PACT_AGENT_AUTH_FILE="+stateDir+"/auth.json",
 		"PACT_AGENT_MODELS_FILE="+stateDir+"/models.json")
-	return func() error { return os.RemoveAll(snapshots) }, nil
+	return newHostAuth(dir), func() error { return os.RemoveAll(snapshots) }, nil
 }
 
 func createSnapshots(agentDir string) (string, error) {

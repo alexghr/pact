@@ -63,8 +63,7 @@ type Session struct {
 	extraMCP                     map[string]http.Handler
 	bridge                       hostbridge.Bridge
 	broker                       *gitbroker.Broker
-	auth                         *pi.HostAuth
-	agyAuth                      *agy.HostAuth
+	authClose                    func()
 	mcpCleanup                   func()
 	containerID                  string
 	backendCleanup               func() error
@@ -156,24 +155,30 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		return err
 	}
 	agent := baseAgentContainer(image, s.nix)
+	var auth interface {
+		http.Handler
+		Close()
+	}
+	var authPath string
 	switch s.Record.Backend {
 	case harness.Pi:
-		s.auth, err = pi.NewHostAuth()
-		if err != nil {
-			return err
-		}
-		servers = append(servers, hostbridge.Server{Path: pi.AuthPath, Handler: s.auth})
+		authPath = pi.AuthPath
+		auth, s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume)
 	case harness.Agy:
-		s.agyAuth, s.backendCleanup, err = agy.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume,
+		authPath = agy.AuthPath
+		auth, s.backendCleanup, err = agy.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume,
 			filepath.Join(settings.HarnessStateRoot, "agy"), settings.Permissions, func(refreshCtx context.Context, configure func(*docker.ContainerConfig)) error {
 				return runAgentCommand(refreshCtx, image, s.nix, configure)
 			})
-		if err != nil {
-			return err
-		}
-		servers = append(servers, hostbridge.Server{Path: agy.AuthPath, Handler: s.agyAuth})
+	default:
+		return fmt.Errorf("unsupported harness %q", s.Record.Backend)
 	}
-	servers = append(servers, hostbridge.Server{Path: gitbroker.HandlerPath, Handler: s.broker},
+	if err != nil {
+		return err
+	}
+	s.authClose = auth.Close
+	servers = append(servers, hostbridge.Server{Path: authPath, Handler: auth},
+		hostbridge.Server{Path: gitbroker.HandlerPath, Handler: s.broker},
 		hostbridge.Server{Path: "/harness/binding", Handler: sessionBinding(s.store, s.Record.ExecutionID)})
 	s.bridge, err = hostbridge.Start(servers)
 	if err != nil {
@@ -193,6 +198,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		"PACT_GIT_NAME="+settings.Git.Name, "PACT_GIT_EMAIL="+settings.Git.Email,
 		"PACT_GIT_URL="+s.bridge.AgentURL()+gitbroker.HandlerPath,
 		"PACT_BINDING_URL="+s.bridge.AgentURL()+"/harness/binding",
+		"PACT_AUTH_URL="+s.bridge.AgentURL()+authPath,
 	)
 	bridgeConfig := s.bridge.ContainerConfig()
 	for _, mount := range bridgeConfig.ReadOnlyMounts {
@@ -228,16 +234,6 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	if terminal.Report != nil {
 		options.ActivityURL = s.bridge.AgentURL() + "/harness/activity"
-	}
-	switch s.Record.Backend {
-	case harness.Pi:
-		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+pi.AuthPath)
-		s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume)
-	case harness.Agy:
-		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+agy.AuthPath)
-	}
-	if err != nil {
-		return err
 	}
 	request, err := json.Marshal(options)
 	if err != nil {
@@ -326,14 +322,12 @@ func (s *Session) Cleanup(runErr error, stopReason state.StopReason) error {
 	if s.dindCleanup != nil {
 		s.cleanupErr = errors.Join(s.cleanupErr, s.dindCleanup())
 	}
+	// Revoke bridge access before draining refreshers and removing snapshots.
 	if s.bridge != nil {
 		s.cleanupErr = errors.Join(s.cleanupErr, s.bridge.Close())
 	}
-	if s.auth != nil {
-		s.auth.Close()
-	}
-	if s.agyAuth != nil {
-		s.agyAuth.Close()
+	if s.authClose != nil {
+		s.authClose()
 	}
 	if s.mcpCleanup != nil {
 		s.mcpCleanup()

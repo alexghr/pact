@@ -135,7 +135,7 @@ func TestLiveOAuthRenewal(t *testing.T) {
 	var homes, bridges []string
 	var hosts []*HostAuth
 	for range 2 {
-		host := &HostAuth{dir: hostDir}
+		host := newHostAuth(hostDir)
 		t.Cleanup(host.Close)
 		url := authBridge(t, ctx, host)
 		bridges = append(bridges, url)

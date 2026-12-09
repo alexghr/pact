@@ -150,14 +150,13 @@ func TestRefresherHandlerAndRefreshCoalesceBackoffAndDrain(t *testing.T) {
 	httpClient := NewHTTPClient(HTTPClientOptions{RootCAs: pool, DisableProxy: true})
 	cfg := oauth2.Config{Endpoint: oauth2.Endpoint{TokenURL: srv.URL}}
 
-	// Non-POST must return 405.
 	getResp, err := httpClient.Get(srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	getResp.Body.Close()
-	if getResp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("GET status = %d, want 405", getResp.StatusCode)
+	if allow, cache := getResp.Header.Get("Allow"), getResp.Header.Get("Cache-Control"); getResp.StatusCode != http.StatusMethodNotAllowed || allow != http.MethodPost || cache != "no-store" {
+		t.Fatalf("GET status=%d Allow=%q Cache-Control=%q, want 405, POST, no-store", getResp.StatusCode, allow, cache)
 	}
 
 	// 1. Concurrent callers coalesce onto one refresh; host refresh_token is never leaked.

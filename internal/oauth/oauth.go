@@ -12,16 +12,10 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
 )
-
-const defaultRefreshTimeout = 60 * time.Second
-
-// ErrClosed is returned when Token is called after Close.
-var ErrClosed = errors.New("oauth refresher closed")
 
 // ErrBackoff is returned when a refresh is suppressed during failure backoff.
 var ErrBackoff = errors.New("oauth refresh in backoff")
@@ -163,83 +157,38 @@ type RefresherConfig struct {
 	Now          func() time.Time
 }
 
-type refreshJob struct {
-	done    chan struct{}
-	token   *oauth2.Token
-	err     error
-	waiters int
-}
-
-// Refresher coordinates OAuth token renewal with in-process coalescing,
-// optional cross-process LockFile serialization, detached refresh execution,
-// failure backoff with immediate fresh-token recovery, and Close draining.
+// Refresher coordinates OAuth token renewal with optional cross-process locking
+// and failure backoff. A Coalescer serializes renewal and drains it on Close.
 type Refresher struct {
+	*Coalescer[*oauth2.Token]
 	cfg          RefresherConfig
-	mu           sync.Mutex
-	active       *refreshJob
-	lastFailedAt time.Time
-	closed       bool
+	lastFailedAt time.Time // accessed only by the coalescer's serialized jobs
 }
 
 // NewRefresher constructs a Refresher from cfg.
 func NewRefresher(cfg RefresherConfig) *Refresher {
-	if cfg.Timeout <= 0 {
-		cfg.Timeout = defaultRefreshTimeout
-	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Refresher{cfg: cfg}
+	r := &Refresher{cfg: cfg}
+	r.Coalescer = NewCoalescer(cfg.Timeout, r.refresh)
+	return r
 }
 
 // Token returns a fresh token, coalescing concurrent callers onto one job.
 // Canceling ctx releases the caller without aborting an in-flight refresh.
 func (r *Refresher) Token(ctx context.Context) (*oauth2.Token, error) {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return nil, ErrClosed
-	}
-	job := r.active
-	if job == nil {
-		job = &refreshJob{done: make(chan struct{})}
-		r.active = job
-		go r.runJob(job)
-	}
-	job.waiters++
-	r.mu.Unlock()
-
-	defer func() {
-		r.mu.Lock()
-		job.waiters--
-		r.mu.Unlock()
-	}()
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-job.done:
-		return job.token, job.err
-	}
+	return r.get(ctx)
 }
 
-func (r *Refresher) runJob(job *refreshJob) {
-	// Detach from caller cancellation so a rotated refresh token finishes persisting.
-	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.Timeout)
-	defer cancel()
-
+func (r *Refresher) refresh(ctx context.Context) (*oauth2.Token, error) {
 	tok, err, recordFailure := r.renew(ctx)
-
-	r.mu.Lock()
 	if err == nil {
 		r.lastFailedAt = time.Time{}
 	} else if recordFailure {
 		r.lastFailedAt = r.cfg.Now()
 	}
-	job.token, job.err = tok, err
-	r.active = nil
-	close(job.done)
-	r.mu.Unlock()
+	return tok, err
 }
 
 func (r *Refresher) renew(ctx context.Context) (*oauth2.Token, error, bool) {
@@ -263,10 +212,7 @@ func (r *Refresher) renew(ctx context.Context) (*oauth2.Token, error, bool) {
 		return tok, nil, false
 	}
 
-	r.mu.Lock()
-	lastFailed := r.lastFailedAt
-	r.mu.Unlock()
-	if r.cfg.RetryBackoff > 0 && !lastFailed.IsZero() && now.Sub(lastFailed) < r.cfg.RetryBackoff {
+	if r.cfg.RetryBackoff > 0 && !r.lastFailedAt.IsZero() && now.Sub(r.lastFailedAt) < r.cfg.RetryBackoff {
 		return nil, ErrBackoff, false
 	}
 	if r.cfg.Refresh == nil {
@@ -289,49 +235,9 @@ func (r *Refresher) Handler(unavailableError string) http.Handler {
 	if unavailableError == "" {
 		unavailableError = "OAuth token refresh unavailable"
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if req.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		tok, err := r.Token(req.Context())
-		if err != nil {
-			if req.Context().Err() != nil && errors.Is(err, req.Context().Err()) {
-				return
-			}
-			WriteError(w, http.StatusServiceUnavailable, "temporarily_unavailable", unavailableError)
-			return
-		}
+	return r.Coalescer.Handler(func(w http.ResponseWriter, tok *oauth2.Token) {
 		WriteTokenResponse(w, NewTokenResponse(tok, r.cfg.Now()))
+	}, func(w http.ResponseWriter, _ error) {
+		WriteError(w, http.StatusServiceUnavailable, "temporarily_unavailable", unavailableError)
 	})
-}
-
-// Close rejects new Token calls immediately and waits for any active refresh.
-func (r *Refresher) Close() {
-	r.mu.Lock()
-	r.closed = true
-	job := r.active
-	r.mu.Unlock()
-	if job != nil {
-		<-job.done
-	}
-}
-
-// Closed reports whether Close has been called.
-func (r *Refresher) Closed() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.closed
-}
-
-// Waiters reports how many callers are currently awaiting an in-flight refresh.
-func (r *Refresher) Waiters() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.active == nil {
-		return 0
-	}
-	return r.active.waiters
 }
