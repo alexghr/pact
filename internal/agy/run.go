@@ -158,9 +158,12 @@ func isIdleStopExit(err error) bool {
 }
 
 func buildAgyArgs(options harness.Options, settingsPath string) []string {
-	// Container isolation enforces host filesystem and credential boundaries,
-	// so agy runs unattended without pausing on interactive tool approvals.
-	args := []string{"--dangerously-skip-permissions"}
+	var args []string
+	// Keep --dangerously-skip-permissions when no permissions rules are
+	// configured so unattended setups have zero behavior change.
+	if options.Permissions.Empty() {
+		args = append(args, "--dangerously-skip-permissions")
+	}
 	if options.Model != "" {
 		args = append(args, "--model", options.Model)
 	}

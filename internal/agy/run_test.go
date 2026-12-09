@@ -140,6 +140,16 @@ func TestValidateSavedConversationAndResumeArgs(t *testing.T) {
 	if !slices.Contains(resumedArgs, "--conversation") || slices.Contains(resumedArgs, "--prompt-interactive") {
 		t.Fatalf("resumed args replayed prompt or omitted conversation: %v", resumedArgs)
 	}
+	if !slices.Contains(resumedArgs, "--dangerously-skip-permissions") {
+		t.Fatalf("empty permissions should pass --dangerously-skip-permissions: %v", resumedArgs)
+	}
+
+	gatedArgs := buildAgyArgs(harness.Options{
+		Permissions: harness.Permissions{Ask: harness.PermissionRules{Commands: []string{"git push"}}},
+	}, "")
+	if slices.Contains(gatedArgs, "--dangerously-skip-permissions") {
+		t.Fatalf("non-empty permissions must omit --dangerously-skip-permissions: %v", gatedArgs)
+	}
 }
 
 func TestWriteHooksConfigSchema(t *testing.T) {
@@ -235,9 +245,9 @@ func TestSupervisorHooksBindingActivityAndIdleShutdown(t *testing.T) {
 		t.Fatalf("bindings = %+v, want %+v", got, wantBindings)
 	}
 
-	// PreToolUse returns allow and PostToolUse returns {} even for payloads > 1 MiB.
-	if got := invokeHook("PreToolUse", `{"toolCall":{"args":{"Content":"`+largeBlob+`"}}}`); got != `{"decision":"allow"}` {
-		t.Fatalf("large PreToolUse reply = %q, want allow", got)
+	// PreToolUse returns auto_approve and PostToolUse returns {} even for payloads > 1 MiB.
+	if got := invokeHook("PreToolUse", `{"toolCall":{"args":{"Content":"`+largeBlob+`"}}}`); got != `{"decision":"auto_approve"}` {
+		t.Fatalf("large PreToolUse reply = %q, want auto_approve", got)
 	}
 	if got := invokeHook("PostToolUse", `{"toolCall":{"args":{"Content":"`+largeBlob+`"}}}`); got != "{}" {
 		t.Fatalf("large PostToolUse reply = %q, want {}", got)
@@ -264,8 +274,8 @@ func TestSupervisorHooksBindingActivityAndIdleShutdown(t *testing.T) {
 	if got := invokeHook("PreInvocation", `{"conversationId":"sub-1","rootConversationId":"conv-1"}`); got != "{}" {
 		t.Fatalf("child PreInvocation reply = %q, want {}", got)
 	}
-	if got := invokeHook("PreToolUse", `{"toolCall":{"args":{"Content":"`+largeBlob+`"}},"conversationId":"sub-1","rootConversationId":"conv-1"}`); got != `{"decision":"allow"}` {
-		t.Fatalf("child PreToolUse reply = %q, want allow", got)
+	if got := invokeHook("PreToolUse", `{"toolCall":{"args":{"Content":"`+largeBlob+`"}},"conversationId":"sub-1","rootConversationId":"conv-1"}`); got != `{"decision":"auto_approve"}` {
+		t.Fatalf("child PreToolUse reply = %q, want auto_approve", got)
 	}
 	if got := invokeHook("PostToolUse", `{"conversationId":"sub-1","rootConversationId":"conv-1"}`); got != "{}" {
 		t.Fatalf("child PostToolUse reply = %q, want {}", got)
@@ -879,4 +889,129 @@ func invokeHookErr(ctx context.Context, socketPath, event, stdinJSON string) (st
 		return "", err
 	}
 	return strings.TrimSpace(out.String()), nil
+}
+
+func TestSupervisorPreToolUsePermissionsAndBlockedTransitions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	bindings := newBindingRecorder(t)
+	activities := newActivityRecorder(t)
+
+	perms := harness.Permissions{
+		Ask: harness.PermissionRules{
+			Commands: []string{`\bgit\b.*\bpush\b`},
+			MCP:      []string{`^linear/create_`},
+		},
+	}
+	child := startSupervisedChild(t, ctx, cancel, harness.Options{Permissions: perms}, bindings.server.URL, activities, nil, nil, nil)
+	activities.await(t, ctx, "initial unknown heartbeat", func(a harness.Activity) bool { return a.State == harness.ActivityUnknown })
+	socketPath := readHookSocketPath(t, child.stateRoot)
+
+	invoke := func(event, stdinJSON string) string {
+		t.Helper()
+		reply, err := invokeHookErr(ctx, socketPath, event, stdinJSON)
+		if err != nil {
+			t.Fatalf("RunHook(%s): %v", event, err)
+		}
+		return reply
+	}
+	parseDecision := func(raw string) hookDecision {
+		t.Helper()
+		var d hookDecision
+		if err := json.Unmarshal([]byte(raw), &d); err != nil {
+			t.Fatalf("decode hook decision %q: %v", raw, err)
+		}
+		return d
+	}
+
+	// Bind root conversation on PreInvocation.
+	_ = invoke("PreInvocation", `{"conversationId":"conv-1"}`)
+	activities.await(t, ctx, "initial working", func(a harness.Activity) bool { return a.State == harness.ActivityWorking })
+
+	// Unlisted command auto-approves and stays working.
+	rev := activities.latestRevision()
+	if d := parseDecision(invoke("PreToolUse", `{"conversationId":"conv-1","toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}`)); d.Decision != "auto_approve" {
+		t.Fatalf("unlisted command decision = %+v, want auto_approve", d)
+	}
+	afterAllow := activities.await(t, ctx, "working after auto_approve", func(a harness.Activity) bool { return a.Revision > rev })
+	if afterAllow.State != harness.ActivityWorking {
+		t.Fatalf("state after auto_approve = %q, want working", afterAllow.State)
+	}
+
+	// Ask-matched command (with flag reordering) returns ask and transitions to blocked.
+	rev = activities.latestRevision()
+	if d := parseDecision(invoke("PreToolUse", `{"conversationId":"conv-1","toolCall":{"name":"run_command","args":{"CommandLine":"git -C repo push origin main"}}}`)); d.Decision != "ask" {
+		t.Fatalf("ask command decision = %+v, want ask", d)
+	}
+	afterAsk := activities.await(t, ctx, "blocked on ask command", func(a harness.Activity) bool { return a.Revision > rev })
+	if afterAsk.State != harness.ActivityBlocked || afterAsk.Detail != "PreToolUse(ask: run_command)" {
+		t.Fatalf("state after ask command = %+v, want blocked with run_command detail", afterAsk)
+	}
+
+	// PostToolUse clears blocked back to working.
+	rev = activities.latestRevision()
+	_ = invoke("PostToolUse", `{"conversationId":"conv-1"}`)
+	afterPost := activities.await(t, ctx, "working after PostToolUse", func(a harness.Activity) bool { return a.Revision > rev })
+	if afterPost.State != harness.ActivityWorking {
+		t.Fatalf("state after PostToolUse = %q, want working", afterPost.State)
+	}
+
+	// Ask-matched MCP tool returns ask and transitions to blocked; Stop clears to idle.
+	rev = activities.latestRevision()
+	if d := parseDecision(invoke("PreToolUse", `{"conversationId":"conv-1","toolCall":{"name":"call_mcp_tool","args":{"ServerName":"linear","ToolName":"create_issue"}}}`)); d.Decision != "ask" {
+		t.Fatalf("ask mcp decision = %+v, want ask", d)
+	}
+	afterMCPAsk := activities.await(t, ctx, "blocked on ask mcp", func(a harness.Activity) bool { return a.Revision > rev })
+	if afterMCPAsk.State != harness.ActivityBlocked || afterMCPAsk.Detail != "PreToolUse(ask: mcp:linear/create_issue)" {
+		t.Fatalf("state after ask mcp = %+v, want blocked with mcp detail", afterMCPAsk)
+	}
+	rev = activities.latestRevision()
+	_ = invoke("Stop", `{"conversationId":"conv-1","fullyIdle":true}`)
+	afterStop := activities.await(t, ctx, "idle after Stop", func(a harness.Activity) bool { return a.Revision > rev })
+	if afterStop.State != harness.ActivityIdle {
+		t.Fatalf("state after Stop = %q, want idle", afterStop.State)
+	}
+
+	// Unlisted MCP tool auto-approves.
+	if d := parseDecision(invoke("PreToolUse", `{"conversationId":"conv-1","toolCall":{"name":"call_mcp_tool","args":{"ServerName":"linear","ToolName":"list_issues"}}}`)); d.Decision != "auto_approve" {
+		t.Fatalf("unlisted mcp decision = %+v, want auto_approve", d)
+	}
+
+	// Parallel sibling tool calls must not overwrite blocked while an ask call is still pending.
+	rev = activities.latestRevision()
+	if d := parseDecision(invoke("PreToolUse", `{"conversationId":"conv-1","toolCall":{"id":"call-ask","name":"call_mcp_tool","args":{"ServerName":"linear","ToolName":"create_issue"}}}`)); d.Decision != "ask" {
+		t.Fatalf("parallel ask mcp decision = %+v, want ask", d)
+	}
+	activities.await(t, ctx, "blocked on parallel ask", func(a harness.Activity) bool { return a.Revision > rev && a.State == harness.ActivityBlocked })
+
+	rev = activities.latestRevision()
+	if d := parseDecision(invoke("PreToolUse", `{"conversationId":"conv-1","toolCall":{"id":"call-allow","name":"run_command","args":{"CommandLine":"git status"}}}`)); d.Decision != "auto_approve" {
+		t.Fatalf("parallel sibling decision = %+v, want auto_approve", d)
+	}
+	afterSiblingPre := activities.await(t, ctx, "still blocked after sibling PreToolUse", func(a harness.Activity) bool { return a.Revision > rev })
+	if afterSiblingPre.State != harness.ActivityBlocked || afterSiblingPre.Detail != "PreToolUse(ask: mcp:linear/create_issue)" {
+		t.Fatalf("sibling PreToolUse cleared blocked: %+v", afterSiblingPre)
+	}
+
+	rev = activities.latestRevision()
+	_ = invoke("PostToolUse", `{"conversationId":"conv-1","toolCall":{"id":"call-allow"}}`)
+	afterSiblingPost := activities.await(t, ctx, "still blocked after sibling PostToolUse", func(a harness.Activity) bool { return a.Revision > rev })
+	if afterSiblingPost.State != harness.ActivityBlocked {
+		t.Fatalf("sibling PostToolUse cleared blocked: %+v", afterSiblingPost)
+	}
+
+	rev = activities.latestRevision()
+	_ = invoke("PostToolUse", `{"conversationId":"conv-1","toolCall":{"id":"call-ask"}}`)
+	afterAskPost := activities.await(t, ctx, "working after pending ask completes", func(a harness.Activity) bool { return a.Revision > rev })
+	if afterAskPost.State != harness.ActivityWorking {
+		t.Fatalf("state after pending ask PostToolUse = %q, want working", afterAskPost.State)
+	}
+
+	// Child subagent PreToolUse still enforces ask without mutating root revision.
+	revBeforeChild := activities.latestRevision()
+	if d := parseDecision(invoke("PreToolUse", `{"conversationId":"sub-1","rootConversationId":"conv-1","toolCall":{"name":"run_command","args":{"CommandLine":"git push origin main"}}}`)); d.Decision != "ask" {
+		t.Fatalf("child ask command decision = %+v, want ask", d)
+	}
+	if got := activities.latestRevision(); got != revBeforeChild {
+		t.Fatalf("child PreToolUse mutated root revision from %d to %d", revBeforeChild, got)
+	}
 }

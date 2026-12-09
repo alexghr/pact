@@ -132,8 +132,7 @@ Reports are ordered across native reloads; replacing the Pact execution creates
 a separate handler and timer state. Native `!`/`!!` shell commands conservatively
 leave activity unknown until another model run or runtime replacement, because Pi
 has no corresponding completion notification. Unknown activity is never idle.
-Host service calls are tracked independently and cancelled with their execution;
-a cancelled live approval cannot later authorize dispatch.
+Host service calls are tracked independently and cancelled with their execution.
 
 ## Validation
 

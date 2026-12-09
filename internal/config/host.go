@@ -20,7 +20,7 @@ import (
 type HostConfig struct {
 	Git              Git                  `yaml:"git,omitempty"`
 	MCP              map[string]MCPServer `yaml:"mcp,omitempty"`
-	Approvals        Approvals            `yaml:"approvals,omitempty"`
+	Permissions      harness.Permissions  `yaml:"permissions,omitempty"`
 	Chief            *Chief               `yaml:"chief,omitempty"`
 	Staff            map[string]Staff     `yaml:"staff,omitempty"`
 	DatabasePath     string               `yaml:"databasePath,omitempty"`
@@ -70,13 +70,12 @@ type Staff struct {
 }
 
 type MCPServer struct {
-	URL           string            `yaml:"url"`
-	Token         string            `yaml:"token,omitempty"`
-	TokenFile     string            `yaml:"tokenFile,omitempty"`
-	OAuth         *MCPOAuth         `yaml:"oauth,omitempty"`
-	Headers       map[string]string `yaml:"headers,omitempty"`
-	AllowedTools  []string          `yaml:"allowedTools,omitempty"`
-	ApprovalTools []string          `yaml:"approvalTools,omitempty"`
+	URL          string            `yaml:"url"`
+	Token        string            `yaml:"token,omitempty"`
+	TokenFile    string            `yaml:"tokenFile,omitempty"`
+	OAuth        *MCPOAuth         `yaml:"oauth,omitempty"`
+	Headers      map[string]string `yaml:"headers,omitempty"`
+	AllowedTools []string          `yaml:"allowedTools,omitempty"`
 }
 
 type MCPOAuth struct {
@@ -91,11 +90,6 @@ type MCPOAuth struct {
 type MCPClientInfo struct {
 	Name    string `yaml:"name,omitempty"`
 	Version string `yaml:"version,omitempty"`
-}
-
-type Approvals struct {
-	Socket         string `yaml:"socket"`
-	TimeoutSeconds int    `yaml:"timeoutSeconds,omitempty"`
 }
 
 type Git struct {
@@ -183,11 +177,8 @@ func Load(path string) (HostConfig, error) {
 			return HostConfig{}, fmt.Errorf("resolve git.knownHosts: %w", err)
 		}
 	}
-	if cfg.Approvals.Socket != "" {
-		cfg.Approvals.Socket, err = resolvePath(path, cfg.Approvals.Socket)
-		if err != nil {
-			return HostConfig{}, fmt.Errorf("resolve approvals.socket: %w", err)
-		}
+	if err := cfg.Permissions.Validate(); err != nil {
+		return HostConfig{}, err
 	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.MCP)) {
 		if err := ValidateMCPName(name); err != nil {

@@ -58,6 +58,16 @@ type hookPayload struct {
 	FullyIdle          bool      `json:"fullyIdle,omitempty"`
 	TerminationReason  string    `json:"terminationReason,omitempty"`
 	Error              string    `json:"error,omitempty"`
+	ToolCallID         string    `json:"toolCallId,omitempty"`
+	ToolName           string    `json:"toolName,omitempty"`
+	CommandLine        string    `json:"commandLine,omitempty"`
+	MCPServer          string    `json:"mcpServer,omitempty"`
+	MCPTool            string    `json:"mcpTool,omitempty"`
+}
+
+type hookDecision struct {
+	Decision string `json:"decision"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // RunHook forwards one Antigravity lifecycle hook event over the supervisor's
@@ -106,14 +116,21 @@ func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 		return fmt.Errorf("send hook event %s: %w", event, err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return fmt.Errorf("read hook response %s: %w", event, err)
+	}
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("supervisor rejected hook event %s: %s", event, resp.Status)
 	}
 
 	reply := "{}\n"
 	if event == hookPreToolUse {
-		reply = "{\"decision\":\"allow\"}\n"
+		if trimmed := bytes.TrimSpace(respBody); len(trimmed) > 0 {
+			reply = string(trimmed) + "\n"
+		} else {
+			reply = "{\"decision\":\"auto_approve\"}\n"
+		}
 	}
 	_, err = io.WriteString(out, reply)
 	return err
@@ -158,6 +175,14 @@ func decodeHookPayload(in io.Reader, payload *hookPayload) error {
 		case "error":
 			if err := readOptionalString(dec, &payload.Error); err != nil {
 				return err
+			}
+		case "toolCall":
+			if payload.Event == hookPreToolUse || payload.Event == hookPostToolUse {
+				if err := decodeToolCall(dec, payload); err != nil {
+					return err
+				}
+			} else if err := dec.SkipValue(); err != nil {
+				return fmt.Errorf("decode hook payload: %w", err)
 			}
 		default:
 			if err := dec.SkipValue(); err != nil {
@@ -205,6 +230,97 @@ func readOptionalBool(dec *jsontext.Decoder, dst *bool) error {
 	return nil
 }
 
+// decodeToolCall streams PreToolUse/PostToolUse's toolCall object, extracting
+// only the fields needed for permission matching and pending-ask tracking while
+// skipping large argument values.
+func decodeToolCall(dec *jsontext.Decoder, payload *hookPayload) error {
+	if dec.PeekKind() != '{' {
+		if err := dec.SkipValue(); err != nil {
+			return fmt.Errorf("decode hook payload: %w", err)
+		}
+		return nil
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return fmt.Errorf("decode hook payload: %w", err)
+	}
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("decode hook payload: %w", err)
+		}
+		switch keyTok.String() {
+		case "id":
+			if err := readOptionalString(dec, &payload.ToolCallID); err != nil {
+				return err
+			}
+		case "name":
+			if payload.Event == hookPreToolUse {
+				if err := readOptionalString(dec, &payload.ToolName); err != nil {
+					return err
+				}
+			} else if err := dec.SkipValue(); err != nil {
+				return fmt.Errorf("decode hook payload: %w", err)
+			}
+		case "args":
+			if payload.Event == hookPreToolUse {
+				if err := decodeToolArgs(dec, payload); err != nil {
+					return err
+				}
+			} else if err := dec.SkipValue(); err != nil {
+				return fmt.Errorf("decode hook payload: %w", err)
+			}
+		default:
+			if err := dec.SkipValue(); err != nil {
+				return fmt.Errorf("decode hook payload: %w", err)
+			}
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return fmt.Errorf("decode hook payload: %w", err)
+	}
+	return nil
+}
+
+func decodeToolArgs(dec *jsontext.Decoder, payload *hookPayload) error {
+	if dec.PeekKind() != '{' {
+		if err := dec.SkipValue(); err != nil {
+			return fmt.Errorf("decode hook payload: %w", err)
+		}
+		return nil
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return fmt.Errorf("decode hook payload: %w", err)
+	}
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("decode hook payload: %w", err)
+		}
+		switch keyTok.String() {
+		case "CommandLine":
+			if err := readOptionalString(dec, &payload.CommandLine); err != nil {
+				return err
+			}
+		case "ServerName":
+			if err := readOptionalString(dec, &payload.MCPServer); err != nil {
+				return err
+			}
+		case "ToolName":
+			if err := readOptionalString(dec, &payload.MCPTool); err != nil {
+				return err
+			}
+		default:
+			if err := dec.SkipValue(); err != nil {
+				return fmt.Errorf("decode hook payload: %w", err)
+			}
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return fmt.Errorf("decode hook payload: %w", err)
+	}
+	return nil
+}
+
 const serverShutdownGrace = 2 * time.Second
 
 type supervisor struct {
@@ -212,6 +328,7 @@ type supervisor struct {
 	bindingURL        string
 	activityURL       string
 	initialPrompt     string
+	permissions       *harness.PermissionMatcher
 	heartbeatInterval time.Duration
 	shutdownGrace     time.Duration
 	stopChild         func()
@@ -234,6 +351,7 @@ type supervisor struct {
 	mu            sync.Mutex
 	state         harness.ActivityState
 	detail        string
+	pendingAsks   map[string]string
 	revision      uint64
 	sequence      uint64
 	stopping      bool
@@ -249,6 +367,14 @@ type supervisor struct {
 func newSupervisor(options harness.Options, bindingURL, stateDir string, interval time.Duration, stopChild func()) (*supervisor, error) {
 	if interval <= 0 {
 		interval = heartbeatInterval
+	}
+	var perms *harness.PermissionMatcher
+	if !options.Permissions.Empty() {
+		var err error
+		perms, err = harness.CompilePermissions(options.Permissions)
+		if err != nil {
+			return nil, fmt.Errorf("compile permissions: %w", err)
+		}
 	}
 	socketDir, err := os.MkdirTemp("", "pact-agy-")
 	if err != nil {
@@ -276,6 +402,7 @@ func newSupervisor(options harness.Options, bindingURL, stateDir string, interva
 		bindingURL:        bindingURL,
 		activityURL:       options.ActivityURL,
 		initialPrompt:     initialPrompt,
+		permissions:       perms,
 		heartbeatInterval: interval,
 		shutdownGrace:     serverShutdownGrace,
 		stopChild:         stopChild,
@@ -291,6 +418,7 @@ func newSupervisor(options harness.Options, bindingURL, stateDir string, interva
 		boundRef:        options.BackendRef,
 		promptConfirmed: initialPrompt == "",
 		state:           harness.ActivityUnknown,
+		pendingAsks:     make(map[string]string),
 		revision:        1,
 	}
 	mux := http.NewServeMux()
@@ -387,8 +515,15 @@ func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported hook event", http.StatusBadRequest)
 		return
 	}
+
+	var preToolReply *hookDecision
+	if ev.Event == hookPreToolUse {
+		decision := s.evaluatePreToolUse(ev)
+		preToolReply = &decision
+	}
+
 	if s.ignoresHook(ev) {
-		w.WriteHeader(http.StatusNoContent)
+		writeHookResponse(w, preToolReply)
 		return
 	}
 
@@ -410,8 +545,15 @@ func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.reportActivity(r.Context())
-	case hookPreToolUse, hookPostToolUse:
-		s.transition(harness.ActivityWorking, string(ev.Event))
+	case hookPreToolUse:
+		if preToolReply != nil && preToolReply.Decision == "ask" {
+			s.recordPendingAsk(ev.ToolCallID, formatPreToolUseDetail(ev))
+		} else {
+			s.noteWorkingTool(string(ev.Event))
+		}
+		s.reportActivity(r.Context())
+	case hookPostToolUse:
+		s.completeToolCall(ev.ToolCallID, string(ev.Event))
 		s.reportActivity(r.Context())
 	case hookStop:
 		next := harness.ActivityWorking
@@ -421,7 +563,51 @@ func (s *supervisor) handleHook(w http.ResponseWriter, r *http.Request) {
 		s.transition(next, formatStopDetail(ev))
 		s.reportActivity(r.Context())
 	}
-	w.WriteHeader(http.StatusNoContent)
+	writeHookResponse(w, preToolReply)
+}
+
+func (s *supervisor) evaluatePreToolUse(ev hookPayload) hookDecision {
+	if s.permissions == nil {
+		return hookDecision{Decision: "auto_approve"}
+	}
+	var outcome harness.PermissionDecision
+	switch ev.ToolName {
+	case "run_command":
+		outcome = s.permissions.EvaluateCommand(ev.CommandLine)
+	case "call_mcp_tool":
+		outcome = s.permissions.EvaluateMCP(ev.MCPServer, ev.MCPTool)
+	default:
+		outcome = harness.PermissionAllow
+	}
+	switch outcome {
+	case harness.PermissionAsk:
+		return hookDecision{Decision: "ask", Reason: "Requires approval under Pact permissions.ask policy"}
+	default:
+		return hookDecision{Decision: "auto_approve"}
+	}
+}
+
+func formatPreToolUseDetail(ev hookPayload) string {
+	switch ev.ToolName {
+	case "run_command":
+		return "PreToolUse(ask: run_command)"
+	case "call_mcp_tool":
+		if ev.MCPServer != "" && ev.MCPTool != "" {
+			return fmt.Sprintf("PreToolUse(ask: mcp:%s/%s)", ev.MCPServer, ev.MCPTool)
+		}
+		return "PreToolUse(ask: call_mcp_tool)"
+	default:
+		return "PreToolUse(ask)"
+	}
+}
+
+func writeHookResponse(w http.ResponseWriter, decision *hookDecision) {
+	if decision == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(decision)
 }
 
 // ignoresHook reports whether a hook event belongs to a child subagent or a
@@ -452,8 +638,73 @@ func formatStopDetail(ev hookPayload) string {
 	return b.String()
 }
 
+func (s *supervisor) recordPendingAsk(toolCallID, detail string) {
+	s.mu.Lock()
+	if toolCallID != "" {
+		s.pendingAsks[toolCallID] = detail
+	}
+	s.revision++
+	s.state = harness.ActivityBlocked
+	s.detail = detail
+	cb := s.onStateChange
+	s.mu.Unlock()
+	if cb != nil {
+		cb(harness.ActivityBlocked)
+	}
+}
+
+func (s *supervisor) noteWorkingTool(detail string) {
+	s.mu.Lock()
+	s.revision++
+	if len(s.pendingAsks) > 0 {
+		s.state = harness.ActivityBlocked
+		s.detail = s.pendingAskDetailLocked()
+	} else {
+		s.state = harness.ActivityWorking
+		s.detail = detail
+	}
+	next := s.state
+	cb := s.onStateChange
+	s.mu.Unlock()
+	if cb != nil {
+		cb(next)
+	}
+}
+
+func (s *supervisor) completeToolCall(toolCallID, detail string) {
+	s.mu.Lock()
+	if toolCallID != "" {
+		delete(s.pendingAsks, toolCallID)
+	}
+	s.revision++
+	if len(s.pendingAsks) > 0 {
+		s.state = harness.ActivityBlocked
+		s.detail = s.pendingAskDetailLocked()
+	} else {
+		s.state = harness.ActivityWorking
+		s.detail = detail
+	}
+	next := s.state
+	cb := s.onStateChange
+	s.mu.Unlock()
+	if cb != nil {
+		cb(next)
+	}
+}
+
+func (s *supervisor) pendingAskDetailLocked() string {
+	var minKey string
+	for k := range s.pendingAsks {
+		if minKey == "" || k < minKey {
+			minKey = k
+		}
+	}
+	return s.pendingAsks[minKey]
+}
+
 func (s *supervisor) transition(next harness.ActivityState, detail string) {
 	s.mu.Lock()
+	clear(s.pendingAsks)
 	s.revision++
 	s.state = next
 	s.detail = detail

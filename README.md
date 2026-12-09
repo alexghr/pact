@@ -348,8 +348,30 @@ servers, run `pact mcp login [--config PATH] NAME` on the host (and
 `pact mcp status` or `pact mcp logout NAME` to inspect or remove local grants):
 grants are stored host-only under `oauthDir` (default `~/.local/state/pact/mcp-oauth`),
 refresh automatically on the host, and take effect immediately in running
-sessions without entering containers. Use `allowedTools` for automatic allowance
-and `approvalTools` for per-call decisions from an external service over a host
-Unix socket. Other tool calls are denied.
+sessions without entering containers. Use `allowedTools` to allow specific
+upstream tool names; other tool calls are denied on the host.
 
-See [the approval protocol](docs/approval-protocol.md) for setup.
+## Permissions
+
+Optionally configure top-level `permissions.ask` in `config.yaml` with Go
+regular expressions to pause for confirmation before matching shell commands or
+MCP tool calls (`<server>/<tool>`) in `agy` sessions:
+
+```yaml
+permissions:
+  ask:
+    commands:
+      - '\bgit\b.*\bpush\b'
+    mcp:
+      - '^linear/create_'
+```
+
+When `permissions` is omitted or empty, `agy` runs with
+`--dangerously-skip-permissions`. When non-empty, matching calls prompt via
+`agy`'s confirmation card (`ask`) and report `blocked` to the daemon
+(preventing detached idle shutdown and logging the transition) until you run
+`pact attach <id>` to approve or reject the action; unlisted actions run
+unattended. `permissions` is a best-effort
+cooperative guardrail currently supported for `agy` only. Keep hard security
+boundaries on the host with `mcp.<name>.allowedTools`, `git.allowedRemotes`,
+and upstream IAM/RBAC.

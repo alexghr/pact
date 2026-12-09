@@ -33,8 +33,6 @@ func run(ctx context.Context, args []string) error {
 		case "version":
 			_, err := fmt.Fprintf(os.Stdout, "pact %s\n", version.Version)
 			return err
-		case "approvals":
-			return serveApprovals(ctx, args[1:])
 		case "sessions":
 			return manageSessions(ctx, args[1:])
 		case "inbox":
@@ -67,7 +65,6 @@ func run(ctx context.Context, args []string) error {
 				mcpLoginUsage,
 				mcpLogoutUsage,
 				mcpStatusUsage,
-				approvalUsage,
 			)
 			return nil
 		default:

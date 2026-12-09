@@ -29,7 +29,7 @@ settings; it uses current host credentials and service endpoints.
 The daemon selects `databasePath` and `workspaceRoot` at startup. Start, resume,
 and setup requests load their selected config and reject storage paths that differ
 from the daemon's. Another config with matching storage paths can supply Git,
-MCP, harness state, and approval settings for a new execution. Reattaching a live execution
+MCP, harness state, and permissions settings for a new execution. Reattaching a live execution
 keeps the config it started with.
 
 A new session allocates a managed directory when no workspace is supplied,
@@ -241,7 +241,7 @@ and additive `children` when child items exist.
 
 The daemon stops manual and resumed executions after 30 continuous minutes both
 detached and semantically idle (3 seconds for automated inbox executions:
-`chief`, `worker`, and named `staff`). Attachment, new work, active MCP calls (`tools/call` — including approvals —
+`chief`, `worker`, and named `staff`). Attachment, new work, active MCP calls (`tools/call`,
 `resources/read`, `prompts/get`, `completion/complete`, and mutating/blocking
 `tasks/*` calls; excluding passive listeners such as `GET` event streams and
 `POST` `subscriptions/listen`, notifications, keepalives, and discovery/list

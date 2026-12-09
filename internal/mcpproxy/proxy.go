@@ -3,7 +3,6 @@ package mcpproxy
 
 import (
 	"bytes"
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -17,9 +16,7 @@ import (
 )
 
 type Policy struct {
-	AllowedTools  []string
-	ApprovalTools []string
-	Approve       func(ctx context.Context, tool string, arguments jsontext.Value, rule string) (bool, error)
+	AllowedTools []string
 }
 
 // New forwards Streamable HTTP MCP with a deny-by-default tool allow-list.
@@ -29,13 +26,6 @@ func New(endpoint string, authenticate httpproxy.Authenticator, policy Policy) (
 	allowed, err := compilePatterns("allowedTools", policy.AllowedTools)
 	if err != nil {
 		return nil, err
-	}
-	approval, err := compilePatterns("approvalTools", policy.ApprovalTools)
-	if err != nil {
-		return nil, err
-	}
-	if len(approval) != 0 && policy.Approve == nil {
-		return nil, errors.New("approvalTools requires approvals.socket")
 	}
 	proxy, err := httpproxy.NewHTTP(endpoint, authenticate)
 	if err != nil {
@@ -81,13 +71,6 @@ func New(endpoint string, authenticate httpproxy.Authenticator, policy Policy) (
 				http.Error(w, "tools/call requires a tool name", http.StatusBadRequest)
 				return
 			}
-			var rule *regexp.Regexp
-			for _, pattern := range approval {
-				if pattern.MatchString(name) {
-					rule = pattern
-					break
-				}
-			}
 			permitted := false
 			for _, pattern := range allowed {
 				if pattern.MatchString(name) {
@@ -95,24 +78,8 @@ func New(endpoint string, authenticate httpproxy.Authenticator, policy Policy) (
 					break
 				}
 			}
-			if rule != nil {
-				arguments := message.Params.Arguments
-				if len(arguments) == 0 {
-					arguments = jsontext.Value(`{}`)
-				}
-				var err error
-				permitted, err = policy.Approve(r.Context(), name, arguments, rule.String())
-				if err != nil {
-					rpcError(w, message.ID, http.StatusServiceUnavailable, "Pact approval service unavailable")
-					return
-				}
-				if !permitted {
-					rpcError(w, message.ID, http.StatusForbidden, fmt.Sprintf("Pact approval rejected for tool %q", name))
-					return
-				}
-			}
 			if !permitted {
-				rpcError(w, message.ID, http.StatusForbidden, fmt.Sprintf("Pact denied tool %q: not in allowedTools or approvalTools", name))
+				rpcError(w, message.ID, http.StatusForbidden, fmt.Sprintf("Pact denied tool %q: not in allowedTools", name))
 				return
 			}
 		}

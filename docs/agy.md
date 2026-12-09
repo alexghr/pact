@@ -97,6 +97,12 @@ On every new or resumed `agy` execution, `agy.PrepareContainer`:
    into `onboarding.json` and mirrors `<harnessStateRoot>/agy/settings.json`
    (or `{}` when absent) with `"/home/pact/workspace"` ensured in
    `trustedWorkspaces` into the same snapshot directory, then releases `auth.lock`.
+   When top-level `permissions.ask` is non-empty in `config.yaml`, Pact also
+   sets `agentMode: "accept-edits"`, `allowNonWorkspaceAccess: true`, and
+   `artifactReviewPolicy: "always-proceed"` (clearing any host `toolPermission`
+   override) in the read-only settings snapshot; rule evaluation is handled
+   solely by Pact's `PreToolUse` hook rather than projecting rules into
+   `agy-settings.json`.
 6. Mounts the session's persistent state volume read-write at `/home/pact/.gemini`,
    the projected token read-only at
    `/home/pact/.gemini/antigravity-cli/antigravity-oauth-token`, the projected
@@ -181,9 +187,12 @@ state under `/home/pact/.gemini/`:
   `SessionStart`, `PreInvocation`, and `Stop`; matcher-grouped arrays for
   `PreToolUse` and `PostToolUse`).
 
-`agy` runs with `--dangerously-skip-permissions`, optional `--model`, `--effort`,
-`--settings /opt/pact/agy-settings.json`, and either `--conversation <backendRef>`
-(on resume) or `--prompt-interactive <prompt>` (on fresh launch, never on resume).
+When `permissions` is empty, `agy` runs with `--dangerously-skip-permissions`.
+When `permissions` is non-empty, `--dangerously-skip-permissions` is omitted so
+`agy`'s interactive confirmation cards apply. Both modes pass optional
+`--model`, `--effort`, `--settings /opt/pact/agy-settings.json`, and either
+`--conversation <backendRef>` (on resume) or `--prompt-interactive <prompt>`
+(on fresh launch, never on resume).
 
 ## Hook IPC, binding, and detached idle shutdown
 
@@ -191,8 +200,8 @@ state under `/home/pact/.gemini/`:
 Unix socket (`0600` in a `0700` temp directory). Each hook invocation runs
 `pact-agent agy-hook <event> <socketPath>`, reads Antigravity's stdin JSON,
 POSTs the normalized event over HTTP-over-Unix (`internal/unixhttp.Dialer`) to
-`POST http://pact/hook`, and writes the JSON reply (`{"decision":"allow"}` for
-`PreToolUse`, `{}` for all other events):
+`POST http://pact/hook`, and writes the JSON reply (`{"decision":"auto_approve"}`
+or `{"decision":"ask",...}` for `PreToolUse`, `{}` for all other events):
 
 ```json
 {
@@ -208,8 +217,8 @@ Key supervisor invariants:
 - **Root conversation filtering**: Hooks belonging to child subagents
   (`rootConversationId` set and differing from `conversationId`) or to a
   different conversation than the bound `backendRef` are acknowledged without
-  mutating root binding, state, or revision (`PreToolUse` still replies
-  `{"decision":"allow"}`).
+  mutating root binding, state, or revision (`PreToolUse` still evaluates
+  configured `permissions.ask` and replies with `ask` or `auto_approve`).
 - **Write-once binding**: `SessionStart` posts `{backendRef, initialPrompt: false}`
   to `/harness/binding` once a non-empty `conversations/<conversationId>.db`
   file exists; otherwise `PreInvocation` binds on the first turn so empty
@@ -225,8 +234,16 @@ Key supervisor invariants:
   - `SessionStart` transitions `"unknown"` to `"idle"` when no initial prompt
     is pending (promptless starts and cold resumes) so detached idle shutdown
     applies.
-  - `PreInvocation`, `PreToolUse`, and `PostToolUse` bump `revision` and report
-    `"working"`.
+  - `PreInvocation` and `PostToolUse` bump `revision` and report `"working"`.
+  - `PreToolUse` evaluates `options.Permissions` (`permissions.ask` Go regexes)
+    against `run_command` (`CommandLine`) and `call_mcp_tool`
+    (`ServerName/ToolName`):
+    - Matching `ask` replies `{"decision":"ask",...}` and transitions activity
+      to `"blocked"` (tracked by `toolCall.id` so concurrent auto-approved tool
+      calls do not clear it), keeping detached sessions alive and recording the
+      transition in daemon activity logs until the matching `PostToolUse`,
+      `PreInvocation`, or `Stop` clears the state.
+    - Unmatched calls reply `{"decision":"auto_approve"}` and report `"working"`.
   - `Stop` bumps `revision` and transitions to `"idle"` only when
     `fullyIdle == true`; otherwise it remains `"working"`.
   - On `Control{Shutdown: true}`, the supervisor rechecks under its mutex that
@@ -258,5 +275,5 @@ activity, revision-race, and `SIGTERM` idle-shutdown flows using a real child
 subprocess.
 
 Live Docker, `pact setup agy` OAuth login on macOS and Linux, concurrent host
-`agy usage` refresh, Git broker operations, and live MCP approval waits require
-separate manual validation.
+`agy usage` refresh, Git broker operations, and interactive `agy` permission
+prompts require separate manual validation.

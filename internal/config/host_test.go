@@ -811,6 +811,26 @@ mcp:
 			content:   "- pi\n- agy\n",
 			wantError: "decode Pact config",
 		},
+		{
+			name:      "removed approvals config rejected",
+			content:   "approvals:\n  socket: approvals.sock\n",
+			wantError: "not found",
+		},
+		{
+			name:      "invalid permissions regex",
+			content:   "permissions:\n  ask:\n    commands:\n      - \"[\"\n",
+			wantError: "permissions.ask.commands[0]",
+		},
+		{
+			name:      "empty permissions mcp rule",
+			content:   "permissions:\n  ask:\n    mcp:\n      - \"\"\n",
+			wantError: "permissions.ask.mcp[0]",
+		},
+		{
+			name:      "unsupported permissions deny rejected",
+			content:   "permissions:\n  deny:\n    commands:\n      - \"rm\"\n",
+			wantError: "not found",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -824,4 +844,20 @@ mcp:
 			}
 		})
 	}
+
+	t.Run("valid permissions load", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		content := "permissions:\n  ask:\n    commands:\n      - '\\bgit\\b.*\\bpush\\b'\n    mcp:\n      - '^linear/create_'\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if loaded.Permissions.Empty() || len(loaded.Permissions.Ask.Commands) != 1 || len(loaded.Permissions.Ask.MCP) != 1 {
+			t.Fatalf("unexpected permissions loaded: %+v", loaded.Permissions)
+		}
+	})
 }

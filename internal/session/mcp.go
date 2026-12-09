@@ -1,21 +1,18 @@
 package session
 
 import (
-	"context"
-	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
 
-	"github.com/alexghr/pact/internal/approval"
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/hostbridge"
 	"github.com/alexghr/pact/internal/mcpproxy"
 )
 
-func mcpServers(cfg config.HostConfig, approvals *approval.Client) ([]hostbridge.Server, func(), error) {
+func mcpServers(cfg config.HostConfig) ([]hostbridge.Server, func(), error) {
 	names := slices.Sorted(maps.Keys(cfg.MCP))
 	servers := make([]hostbridge.Server, 0, len(names))
 	closers := make([]func(), 0, len(names))
@@ -33,12 +30,7 @@ func mcpServers(cfg config.HostConfig, approvals *approval.Client) ([]hostbridge
 		}
 		closers = append(closers, closeAuth)
 
-		policy := mcpproxy.Policy{AllowedTools: server.AllowedTools, ApprovalTools: server.ApprovalTools}
-		if approvals != nil {
-			policy.Approve = func(ctx context.Context, tool string, arguments jsontext.Value, rule string) (bool, error) {
-				return approvals.Approve(ctx, approval.ToolCall{Server: name, Tool: tool, Arguments: arguments, Rule: rule})
-			}
-		}
+		policy := mcpproxy.Policy{AllowedTools: server.AllowedTools}
 		proxy, err := mcpproxy.New(server.URL, authenticate, policy)
 		if err != nil {
 			closeAll()

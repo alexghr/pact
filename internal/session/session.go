@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/agy"
-	"github.com/alexghr/pact/internal/approval"
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/docker"
 	"github.com/alexghr/pact/internal/gitbroker"
@@ -130,22 +129,10 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	if err != nil {
 		return err
 	}
-	var approvals *approval.Client
-	var approvalTimeout int
-	if settings.Approvals.Socket != "" {
-		approvals, err = approval.New(settings.Approvals, approval.Session{
-			ID: s.Record.ID, Key: s.Record.Storage.Key, ExecutionID: s.Record.ExecutionID, Title: s.Record.Title,
-			Workspace: s.Record.Workspace, Backend: s.Record.Backend,
-		})
-		if err != nil {
-			return err
-		}
-		approvalTimeout = int(approvals.Timeout.Seconds())
-	}
 	if err := prepareOAuthStorage(&settings, s.Record.Workspace); err != nil {
 		return err
 	}
-	servers, mcpCleanup, err := mcpServers(settings, approvals)
+	servers, mcpCleanup, err := mcpServers(settings)
 	if err != nil {
 		return err
 	}
@@ -178,7 +165,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		servers = append(servers, hostbridge.Server{Path: pi.AuthPath, Handler: s.auth})
 	case harness.Agy:
 		s.agyAuth, s.backendCleanup, err = agy.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume,
-			filepath.Join(settings.HarnessStateRoot, "agy"), func(refreshCtx context.Context, configure func(*docker.ContainerConfig)) error {
+			filepath.Join(settings.HarnessStateRoot, "agy"), settings.Permissions, func(refreshCtx context.Context, configure func(*docker.ContainerConfig)) error {
 				return runAgentCommand(refreshCtx, image, s.nix, configure)
 			})
 		if err != nil {
@@ -244,10 +231,10 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	switch s.Record.Backend {
 	case harness.Pi:
-		options.MCPApprovalTimeoutSeconds = approvalTimeout
 		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+pi.AuthPath)
 		s.backendCleanup, err = pi.PrepareContainer(&agent, s.Record.Storage.StateVolume)
 	case harness.Agy:
+		options.Permissions = settings.Permissions
 		agent.Env = append(agent.Env, "PACT_AUTH_URL="+s.bridge.AgentURL()+agy.AuthPath)
 	}
 	if err != nil {

@@ -104,23 +104,21 @@ Pact registers each server under its map key. Omit an entry to disable it.
 `allowedTools` is an allow-list of Go regular expressions for that server's
 upstream tool names, without a server or client-added prefix. A `tools/call`
 request is forwarded only if its `params.name` matches at least one pattern.
-Tools matching `approvalTools` instead require an external approval decision,
-even if they also match `allowedTools`. See [the approval protocol](approval-protocol.md)
-for configuration and the wire contract.
 Matching is case-sensitive by default and uses normal regex substring matching;
 use `^` and `$` to match a whole name. For example, `^get_issue$` allows exactly
 `get_issue`, and `^(get|list)_.*$` allows names beginning with `get_` or `list_`.
 
-Calls matching neither list are denied. Omitting both lists denies every tool
-call, including for existing server entries. To explicitly allow every tool,
-set `allowedTools: ['.*']` and omit `approvalTools`.
+Calls not matching `allowedTools` are denied. Omitting `allowedTools` denies
+every tool call, including for existing server entries. To explicitly allow
+every tool on the host, set `allowedTools: ['.*']`. For interactive confirmation
+prompts on allowed MCP tools in `agy`, configure top-level `permissions.ask.mcp`
+in `config.yaml`.
 Invalid regexes prevent session startup and identify the server and pattern index.
 Permissions are read when a session starts or resumes; restart the run to apply
 config edits. Token files continue to be read on every forwarded request.
 
 Denied calls receive HTTP 403 with a JSON-RPC error identifying Pact's policy
 rejection and preserving the request ID. They never reach the upstream server.
-Pact delegates approval UI and persistent rules to the external service.
 `tools/list` remains unchanged, so clients can
 still discover tools they cannot call. These rules restrict tool names only:
 tool arguments and other MCP methods (including resources and prompts) are not

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/docker"
+	"github.com/alexghr/pact/internal/harness"
 )
 
 func writeOnboardingFile(t *testing.T, harnessDir, content string) string {
@@ -32,7 +33,7 @@ func writeOnboardingFile(t *testing.T, harnessDir, content string) string {
 
 func prepareSnapshots(ctx context.Context, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (string, func() error, error) {
 	var cfg docker.ContainerConfig
-	hostAuth, cleanup, err := PrepareContainer(ctx, &cfg, "pact-state-test", harnessDir, runRefresh)
+	hostAuth, cleanup, err := PrepareContainer(ctx, &cfg, "pact-state-test", harnessDir, harness.Permissions{}, runRefresh)
 	if err != nil {
 		return "", nil, err
 	}
@@ -480,7 +481,7 @@ func TestAuthLockSerializesRefreshAndHonorsFlock(t *testing.T) {
 	blockedCtx, cancelBlocked := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancelBlocked()
 	var blockedCfg docker.ContainerConfig
-	if hostAuth, cleanup, err := PrepareContainer(blockedCtx, &blockedCfg, "state-blocked", harnessDir, func(context.Context, func(*docker.ContainerConfig)) error {
+	if hostAuth, cleanup, err := PrepareContainer(blockedCtx, &blockedCfg, "state-blocked", harnessDir, harness.Permissions{}, func(context.Context, func(*docker.ContainerConfig)) error {
 		refreshCalls.Add(1)
 		return nil
 	}); !errors.Is(err, context.DeadlineExceeded) {
@@ -613,11 +614,85 @@ func TestRefreshPreservesContextCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	var cfg docker.ContainerConfig
-	_, _, err := PrepareContainer(ctx, &cfg, "state-cancel", harnessDir, func(runCtx context.Context, _ func(*docker.ContainerConfig)) error {
+	_, _, err := PrepareContainer(ctx, &cfg, "state-cancel", harnessDir, harness.Permissions{}, func(runCtx context.Context, _ func(*docker.ContainerConfig)) error {
 		cancel()
 		return runCtx.Err()
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled refresh err = %v, want context.Canceled", err)
+	}
+}
+
+func TestPermissionsSettingsProjection(t *testing.T) {
+	harnessDir := filepath.Join(t.TempDir(), "agy")
+	if err := os.MkdirAll(harnessDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostSettings := `{"model":"custom","toolPermission":"strict","permissions":{"allow":["read_file(*)"]}}`
+	if err := os.WriteFile(filepath.Join(harnessDir, "settings.json"), []byte(hostSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty permissions leave host settings untouched (aside from workspace trust).
+	emptyRaw, err := readMirroredSettings(harnessDir, harness.Permissions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var emptyParsed map[string]any
+	if err := json.Unmarshal(emptyRaw, &emptyParsed); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := emptyParsed["agentMode"]; ok {
+		t.Fatalf("empty permissions unexpectedly set agentMode: %s", emptyRaw)
+	}
+	if _, ok := emptyParsed["allowNonWorkspaceAccess"]; ok {
+		t.Fatalf("empty permissions unexpectedly set allowNonWorkspaceAccess: %s", emptyRaw)
+	}
+	if _, ok := emptyParsed["artifactReviewPolicy"]; ok {
+		t.Fatalf("empty permissions unexpectedly set artifactReviewPolicy: %s", emptyRaw)
+	}
+	if emptyParsed["toolPermission"] != "strict" {
+		t.Fatalf("empty permissions unexpectedly modified toolPermission: %s", emptyRaw)
+	}
+
+	// Non-empty permissions configure unattended agy defaults while leaving
+	// rule evaluation solely to Pact's PreToolUse hook.
+	perms := harness.Permissions{
+		Ask: harness.PermissionRules{
+			Commands: []string{`\bgit\b.*\bpush\b`},
+			MCP:      []string{`^linear/create_`},
+		},
+	}
+	projectedRaw, err := readMirroredSettings(harnessDir, perms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projected struct {
+		Model                   string   `json:"model"`
+		TrustedWorkspaces       []string `json:"trustedWorkspaces"`
+		AgentMode               string   `json:"agentMode"`
+		AllowNonWorkspaceAccess bool     `json:"allowNonWorkspaceAccess"`
+		ArtifactReviewPolicy    string   `json:"artifactReviewPolicy"`
+		ToolPermission          string   `json:"toolPermission"`
+		Permissions             struct {
+			Allow []string `json:"allow"`
+			Ask   []string `json:"ask"`
+			Deny  []string `json:"deny"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(projectedRaw, &projected); err != nil {
+		t.Fatal(err)
+	}
+	if projected.Model != "custom" || !slices.Contains(projected.TrustedWorkspaces, workspaceDir) {
+		t.Fatalf("mirrored host fields lost: %s", projectedRaw)
+	}
+	if projected.AgentMode != "accept-edits" || !projected.AllowNonWorkspaceAccess || projected.ArtifactReviewPolicy != "always-proceed" {
+		t.Fatalf("missing unattended settings: %s", projectedRaw)
+	}
+	if projected.ToolPermission != "" {
+		t.Fatalf("toolPermission was not cleared: %s", projectedRaw)
+	}
+	if !slices.Equal(projected.Permissions.Allow, []string{"read_file(*)"}) || len(projected.Permissions.Ask) != 0 || len(projected.Permissions.Deny) != 0 {
+		t.Fatalf("Pact rules should not be projected into agy settings.json: %s", projectedRaw)
 	}
 }

@@ -168,7 +168,7 @@ export default function (pi: ExtensionAPI) {
   for (const [name, url] of Object.entries(options.mcp ?? {})) {
     pi.registerMcpServer(name, {
       url: url as string,
-      timeout: (options.mcpApprovalTimeoutSeconds ?? 0) + 60,
+      timeout: 60,
     });
   }
 

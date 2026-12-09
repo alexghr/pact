@@ -43,11 +43,10 @@ func (t Terminal) ServeActivity(w http.ResponseWriter, r *http.Request) {
 }
 
 // Service tracks active MCP work POSTs that should block detached idle shutdown
-// (including approvals that outlive a native turn's cancellation) and rejects
-// new tracked calls once shutdown is reserved. Passive listeners (such as GET
-// event streams and POST subscriptions/listen), notifications, keepalives, and
-// discovery/list requests are not tracked, while execution teardown still
-// cancels every in-flight request before bridge cleanup.
+// and rejects new tracked calls once shutdown is reserved. Passive listeners
+// (such as GET event streams and POST subscriptions/listen), notifications,
+// keepalives, and discovery/list requests are not tracked, while execution
+// teardown still cancels every in-flight request before bridge cleanup.
 func (t Terminal) Service(ctx context.Context, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && t.BeginCall != nil {

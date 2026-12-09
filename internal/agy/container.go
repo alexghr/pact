@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/docker"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/oauth"
 	"golang.org/x/oauth2"
 )
@@ -138,7 +139,10 @@ func Setup(ctx context.Context, harnessDir string, run func(context.Context, fun
 // refresh token when host renewal is available), onboarding marker, and
 // settings snapshot over any retained session login, and returns a HostAuth
 // handler for live in-session renewal.
-func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, stateVolume, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (*HostAuth, func() error, error) {
+func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, stateVolume, harnessDir string, permissions harness.Permissions, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (*HostAuth, func() error, error) {
+	if err := permissions.Validate(); err != nil {
+		return nil, nil, err
+	}
 	unlock, err := lockAuth(ctx, harnessDir)
 	if err != nil {
 		return nil, nil, err
@@ -180,7 +184,7 @@ func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, state
 		}
 	}
 
-	snapshots, err := writeSnapshots(harnessDir, login, onboarding)
+	snapshots, err := writeSnapshots(harnessDir, login, onboarding, permissions)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -346,7 +350,10 @@ func readHostOnboarding(source string, method authMethod) (onboardingStatus, err
 	return status, nil
 }
 
-func readMirroredSettings(harnessDir string) ([]byte, error) {
+func readMirroredSettings(harnessDir string, permissions harness.Permissions) ([]byte, error) {
+	if err := permissions.Validate(); err != nil {
+		return nil, err
+	}
 	raw, err := os.ReadFile(filepath.Join(harnessDir, "settings.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		raw = nil
@@ -379,6 +386,10 @@ func readMirroredSettings(harnessDir string) ([]byte, error) {
 	}
 	settings["trustedWorkspaces"] = trustedBytes
 
+	if !permissions.Empty() {
+		configureInteractivePermissionsSettings(settings)
+	}
+
 	data, err := json.Marshal(settings)
 	if err != nil {
 		return nil, fmt.Errorf("encode Antigravity settings snapshot: %w", err)
@@ -386,7 +397,17 @@ func readMirroredSettings(harnessDir string) ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-func writeSnapshots(harnessDir string, login hostLogin, onboarding onboardingStatus) (string, error) {
+func configureInteractivePermissionsSettings(settings map[string]json.RawMessage) {
+	// PreToolUse owns interactive ask/auto_approve gating; keep non-gated
+	// edits, external file access, and artifact reviews unattended while
+	// clearing any host toolPermission override (such as "strict").
+	settings["agentMode"] = json.RawMessage(`"accept-edits"`)
+	settings["allowNonWorkspaceAccess"] = json.RawMessage(`true`)
+	settings["artifactReviewPolicy"] = json.RawMessage(`"always-proceed"`)
+	delete(settings, "toolPermission")
+}
+
+func writeSnapshots(harnessDir string, login hostLogin, onboarding onboardingStatus, permissions harness.Permissions) (string, error) {
 	// Allowlist native fields: never forward real refresh tokens or future secrets.
 	// Project a per-session dummy refresh token when host renewal is available so
 	// agy triggers standard OAuth refresh calls intercepted by pact-agent.
@@ -417,7 +438,7 @@ func writeSnapshots(harnessDir string, login hostLogin, onboarding onboardingSta
 	}
 	onboardingBytes = append(onboardingBytes, '\n')
 
-	settings, err := readMirroredSettings(harnessDir)
+	settings, err := readMirroredSettings(harnessDir, permissions)
 	if err != nil {
 		return "", err
 	}
