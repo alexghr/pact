@@ -90,7 +90,7 @@ func (s *inboxScheduler) chiefTick(ctx context.Context, now time.Time) bool {
 	if !ready {
 		return false
 	}
-	item, ok, err := s.store.ClaimInbox(ctx, state.InboxTargetChief)
+	item, ok, err := s.claimChiefInbox(ctx, loaded)
 	if err != nil && ctx.Err() == nil {
 		log.Error("inbox claim failed", "target", state.InboxTargetChief, "err", err)
 	}
@@ -100,6 +100,25 @@ func (s *inboxScheduler) chiefTick(ctx context.Context, now time.Time) bool {
 	log.Info("inbox item claimed", "target", state.InboxTargetChief, "inbox_id", item.ID)
 	s.triageItem(ctx, loaded, item)
 	return true
+}
+
+func (s *inboxScheduler) claimChiefInbox(ctx context.Context, cfg config.HostConfig) (state.InboxItem, bool, error) {
+	workspace, err := config.CanonicalPath(chiefWorkspacePath(cfg))
+	if err != nil {
+		return state.InboxItem{}, false, err
+	}
+
+	// The running claim reserves the workspace until the live session is
+	// registered. Manual start and cold resume check both under this lock.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if activeWorkspaceSession(s.sessions, workspace) != 0 {
+		return state.InboxItem{}, false, nil
+	}
+	if id, err := s.store.UnconfirmedWorkspaceSession(ctx, workspace); id != 0 || err != nil {
+		return state.InboxItem{}, false, err
+	}
+	return s.store.ClaimInbox(ctx, state.InboxTargetChief)
 }
 
 func (s *inboxScheduler) fireDueWakeups(ctx context.Context, now time.Time) bool {
@@ -324,10 +343,50 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 	maxDispatches := cfg.Chief.EffectiveMaxDispatchesPerTurn()
 	maxHumanMessages := cfg.Chief.EffectiveMaxHumanMessagesPerTurn()
 
-	handler := chief.NewHandler(chief.Actions{
-		Staff:                   staffNames,
-		MaxDispatchesPerTurn:    maxDispatches,
-		MaxHumanMessagesPerTurn: maxHumanMessages,
+	handler := chief.NewHandler(s.chiefActions(ctx, cfg, item))
+
+	opts := session.Options{
+		InboxItemID:  item.ID,
+		Workspace:    chiefWorkspacePath(cfg),
+		Title:        fmt.Sprintf("Chief triage item %d", item.ID),
+		Backend:      chiefBackend,
+		Model:        chiefModel,
+		Effort:       chiefEffort,
+		ConfigPath:   cfg.Path,
+		SystemPrompt: chief.SystemPrompt(cfg.Chief.Prompt, defaultWorkerBackend, hasStaff, maxDispatches, maxHumanMessages),
+		Prompt: chief.UserPrompt(chief.Signal{
+			ID:        item.ID,
+			ParentID:  item.ParentID,
+			Source:    item.Source,
+			Text:      item.Text,
+			CreatedAt: item.CreatedAt,
+			ClaimedAt: time.Now().UnixMilli(),
+			Wakeup:    wakeupPtr,
+		}, roster, recent),
+		ExtraMCP: map[string]http.Handler{chief.MCPServerName: handler},
+	}
+	return handler, opts, nil
+}
+
+// Interactive runs have no claimed item. They share triage's routing and
+// inspection tools but write standalone items and apply wakeup changes directly.
+func (s *inboxScheduler) chiefActions(ctx context.Context, cfg config.HostConfig, item state.InboxItem) chief.Actions {
+	interactive := item.ID == 0
+	record := func(callCtx context.Context, decision state.ChiefDecision) (state.ChiefDecisionResult, error) {
+		if interactive {
+			ids, err := s.store.EnqueueChiefItems(callCtx, decision.Children)
+			return state.ChiefDecisionResult{ChildIDs: ids}, err
+		}
+		decision.InboxID = item.ID
+		decision.Now = time.Now()
+		return s.store.CommitChiefDecision(ctx, decision)
+	}
+
+	actions := chief.Actions{
+		Interactive:             interactive,
+		Staff:                   slices.Sorted(maps.Keys(cfg.Staff)),
+		MaxDispatchesPerTurn:    cfg.Chief.EffectiveMaxDispatchesPerTurn(),
+		MaxHumanMessagesPerTurn: cfg.Chief.EffectiveMaxHumanMessagesPerTurn(),
 		WakeupHop:               item.WakeupHop,
 		Dispatch: func(callCtx context.Context, req chief.DispatchRequest) ([]chief.CreatedItem, error) {
 			if err := ctx.Err(); err != nil {
@@ -385,14 +444,12 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 				detail = summarizeDispatch(req.Tasks, req.HumanMessages)
 			}
 
-			res, err := s.store.CommitChiefDecision(ctx, state.ChiefDecision{
-				InboxID:         item.ID,
+			res, err := record(callCtx, state.ChiefDecision{
 				Status:          state.InboxStatusCompleted,
 				Detail:          detail,
 				Children:        children,
 				ScheduleWakeup:  req.Wakeups.Schedule,
 				CancelWakeupIDs: req.Wakeups.CancelIDs,
-				Now:             time.Now(),
 			})
 			if err != nil {
 				return nil, err
@@ -405,12 +462,14 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			} else {
 				signalWake(s.wakeWorker)
 			}
-			s.log().Info("chief decision recorded",
-				"inbox_id", item.ID,
-				"decision", "dispatch",
-				"task_count", len(req.Tasks),
-				"human_message_count", len(req.HumanMessages),
-			)
+			if !interactive {
+				s.log().Info("chief decision recorded",
+					"inbox_id", item.ID,
+					"decision", "dispatch",
+					"task_count", len(req.Tasks),
+					"human_message_count", len(req.HumanMessages),
+				)
+			}
 			logWakeupDecision(s.log(), item.ID, res)
 			return created, nil
 		},
@@ -421,6 +480,9 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			if err := callCtx.Err(); err != nil {
 				return 0, err
 			}
+			if interactive && req.HumanNote == "" {
+				req.HumanNote = req.Summary
+			}
 			var children []state.EnqueueInboxItem
 			if req.HumanNote != "" {
 				children = []state.EnqueueInboxItem{{
@@ -429,14 +491,12 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 					Text:   chief.FormatHumanMessage(chief.HumanMessageKindNote, req.HumanNote),
 				}}
 			}
-			res, err := s.store.CommitChiefDecision(ctx, state.ChiefDecision{
-				InboxID:         item.ID,
+			res, err := record(callCtx, state.ChiefDecision{
 				Status:          state.InboxStatusCompleted,
 				Detail:          req.Summary,
 				Children:        children,
 				ScheduleWakeup:  req.Wakeups.Schedule,
 				CancelWakeupIDs: req.Wakeups.CancelIDs,
-				Now:             time.Now(),
 			})
 			if err != nil {
 				return 0, err
@@ -445,7 +505,9 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			if len(res.ChildIDs) > 0 {
 				humanID = res.ChildIDs[0]
 			}
-			s.log().Info("chief decision recorded", "inbox_id", item.ID, "decision", "complete", "human_note_id", humanID)
+			if !interactive {
+				s.log().Info("chief decision recorded", "inbox_id", item.ID, "decision", "complete", "human_note_id", humanID)
+			}
 			logWakeupDecision(s.log(), item.ID, res)
 			return humanID, nil
 		},
@@ -456,13 +518,11 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			if err := callCtx.Err(); err != nil {
 				return err
 			}
-			res, err := s.store.CommitChiefDecision(ctx, state.ChiefDecision{
-				InboxID:         item.ID,
+			res, err := record(callCtx, state.ChiefDecision{
 				Status:          state.InboxStatusDismissed,
 				Detail:          req.Reason,
 				ScheduleWakeup:  req.Wakeups.Schedule,
 				CancelWakeupIDs: req.Wakeups.CancelIDs,
-				Now:             time.Now(),
 			})
 			if err != nil {
 				return err
@@ -489,10 +549,9 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			if detail == "" {
 				detail = "requested human input"
 			}
-			res, err := s.store.CommitChiefDecision(ctx, state.ChiefDecision{
-				InboxID: item.ID,
-				Status:  state.InboxStatusCompleted,
-				Detail:  detail,
+			res, err := record(callCtx, state.ChiefDecision{
+				Status: state.InboxStatusCompleted,
+				Detail: detail,
 				Children: []state.EnqueueInboxItem{{
 					Target: state.InboxTargetHuman,
 					Source: state.InboxSourceChief,
@@ -500,12 +559,13 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 				}},
 				ScheduleWakeup:  req.Wakeups.Schedule,
 				CancelWakeupIDs: req.Wakeups.CancelIDs,
-				Now:             time.Now(),
 			})
 			if err != nil {
 				return 0, err
 			}
-			s.log().Info("chief decision recorded", "inbox_id", item.ID, "decision", "needs_human_input", "child_inbox_id", res.ChildIDs[0])
+			if !interactive {
+				s.log().Info("chief decision recorded", "inbox_id", item.ID, "decision", "needs_human_input", "child_inbox_id", res.ChildIDs[0])
+			}
 			logWakeupDecision(s.log(), item.ID, res)
 			return res.ChildIDs[0], nil
 		},
@@ -565,29 +625,14 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			}
 			return s.store.ChiefWakeups(callCtx, state.WakeupFilter{Status: status, Limit: limit})
 		},
-	})
-
-	opts := session.Options{
-		InboxItemID:  item.ID,
-		Workspace:    cfg.Chief.Workspace,
-		Title:        fmt.Sprintf("Chief triage item %d", item.ID),
-		Backend:      chiefBackend,
-		Model:        chiefModel,
-		Effort:       chiefEffort,
-		ConfigPath:   cfg.Path,
-		SystemPrompt: chief.SystemPrompt(cfg.Chief.Prompt, defaultWorkerBackend, hasStaff, maxDispatches, maxHumanMessages),
-		Prompt: chief.UserPrompt(chief.Signal{
-			ID:        item.ID,
-			ParentID:  item.ParentID,
-			Source:    item.Source,
-			Text:      item.Text,
-			CreatedAt: item.CreatedAt,
-			ClaimedAt: time.Now().UnixMilli(),
-			Wakeup:    wakeupPtr,
-		}, roster, recent),
-		ExtraMCP: map[string]http.Handler{chief.MCPServerName: handler},
 	}
-	return handler, opts, nil
+	if interactive {
+		actions.Dismiss = nil
+		actions.DismissInboxItem = s.store.DismissInboxItem
+		actions.ScheduleWakeup = s.store.ScheduleChiefWakeup
+		actions.CancelWakeup = s.store.CancelChiefWakeup
+	}
+	return actions
 }
 
 func logWakeupDecision(log *slog.Logger, inboxID int64, res state.ChiefDecisionResult) {

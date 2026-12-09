@@ -19,9 +19,11 @@ type startOptions struct {
 	model, effort, prompt string
 	harness               harness.Name
 	workspace             string
+	staff                 string
+	chief                 bool
 }
 
-var startUsage = "start [--config PATH] [--harness agy|pi] [--detach] [--prompt TEXT] [--workspace PATH] [--model MODEL] [--effort EFFORT]"
+var startUsage = "start [--config PATH] [--harness agy|pi] [--detach] [--prompt TEXT] [--workspace PATH | --staff NAME | --chief] [--model MODEL] [--effort EFFORT]"
 
 func startSession(ctx context.Context, args []string) error {
 	opts, err := parseStartOptions(args, os.Stderr)
@@ -34,16 +36,21 @@ func startSession(ctx context.Context, args []string) error {
 		return err
 	}
 
-	return daemon.Start(ctx, session.Options{
-		Workspace:    workspace,
-		Title:        "Interactive session",
-		Backend:      opts.harness,
-		Model:        opts.model,
-		Effort:       opts.effort,
-		Prompt:       opts.prompt,
-		ConfigPath:   opts.configPath,
-		Capabilities: session.Capabilities{DIND: opts.dind, HostNetwork: opts.hostNet},
-	}, opts.detach)
+	return daemon.Start(ctx, daemon.StartOptions{
+		Session: session.Options{
+			Workspace:    workspace,
+			Title:        "Interactive session",
+			Backend:      opts.harness,
+			Model:        opts.model,
+			Effort:       opts.effort,
+			Prompt:       opts.prompt,
+			ConfigPath:   opts.configPath,
+			Capabilities: session.Capabilities{DIND: opts.dind, HostNetwork: opts.hostNet},
+		},
+		Staff:  opts.staff,
+		Chief:  opts.chief,
+		Detach: opts.detach,
+	})
 }
 
 func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
@@ -77,6 +84,8 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 
 	flags.StringVar(&opts.workspace, "workspace", "", "Use an existing workspace directory (default: a fresh managed workspace)")
 	flags.StringVar(&opts.workspace, "w", "", "Alias for --workspace")
+	flags.StringVar(&opts.staff, "staff", "", "Start a session in the named staff member's workspace")
+	flags.BoolVar(&opts.chief, "chief", false, "Start a session in the Chief's workspace")
 
 	if err := flags.Parse(args); err != nil {
 		return opts, err
@@ -84,6 +93,22 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 
 	if flags.NArg() != 0 {
 		return opts, fmt.Errorf("unexpected argument: %s", flags.Arg(0))
+	}
+
+	var staffSet, workspaceSet bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "staff":
+			staffSet = true
+		case "w", "workspace":
+			workspaceSet = true
+		}
+	})
+	if (staffSet && opts.chief) || (workspaceSet && (staffSet || opts.chief)) {
+		return opts, fmt.Errorf("--workspace, --staff, and --chief are mutually exclusive")
+	}
+	if staffSet && opts.staff == "" {
+		return opts, fmt.Errorf("--staff requires a name")
 	}
 
 	if rawHarness != "" {

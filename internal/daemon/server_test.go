@@ -24,6 +24,74 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
+func TestStartStaffProfile(t *testing.T) {
+	ctx := t.Context()
+	path, startup, store := newInboxTestEnv(t, nil)
+	scheduler := newTestInboxScheduler(startup, store)
+
+	// Profiles added after daemon startup must be available to new requests.
+	cfg := startup
+	cfg.Staff = map[string]config.Staff{
+		"Bob": {Harness: "pi", Model: "staff-model", Effort: "high", Prompt: "  Review carefully.\n"},
+		"Amy": {},
+	}
+	writeHostConfig(t, path, cfg)
+	fresh, err := validateSessionConfig(startup, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	opts, err := scheduler.prepareStart(ctx, fresh, request{Staff: "Bob", Options: &session.Options{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := filepath.Join(fresh.WorkspaceRoot, "staff", "Bob")
+	info, err := os.Stat(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0o700 || opts.Workspace != workspace {
+		t.Fatalf("staff workspace = %s (%v), want private directory %s", opts.Workspace, info.Mode(), workspace)
+	}
+	if opts.Backend != "pi" || opts.Model != "staff-model" || opts.Effort != "high" ||
+		opts.SystemPrompt != "Review carefully." || opts.Title != "Staff Bob session" {
+		t.Fatalf("staff profile options = %+v", opts)
+	}
+
+	for _, tc := range []struct {
+		name                  string
+		opts                  session.Options
+		wantModel, wantEffort string
+	}{
+		{"explicit settings", session.Options{Model: "override", Effort: "low"}, "override", "low"},
+		{"switched harness", session.Options{Backend: "agy"}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := scheduler.prepareStart(t.Context(), fresh, request{Staff: "Bob", Options: &tc.opts})
+			if err != nil || got.Model != tc.wantModel || got.Effort != tc.wantEffort ||
+				(tc.opts.Backend != "" && got.Backend != tc.opts.Backend) {
+				t.Fatalf("profile overrides = %+v, %v", got, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		req  request
+		want string
+	}{
+		{request{Staff: "bob", Options: &session.Options{}}, `unknown staff "bob" (configured staff: Amy, Bob)`},
+		{request{Staff: "../Bob", Options: &session.Options{}}, "invalid staff name"},
+		{request{Chief: true, Options: &session.Options{}}, "requires a configured chief"},
+		{request{Staff: "Bob", Chief: true, Options: &session.Options{}}, "mutually exclusive"},
+		{request{Staff: "Bob", Options: &session.Options{Workspace: workspace}}, "mutually exclusive"},
+		{request{Chief: true, Options: &session.Options{Workspace: workspace}}, "mutually exclusive"},
+	} {
+		if _, err := scheduler.prepareStart(ctx, fresh, tc.req); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("prepareStart(%+v) error = %v, want %q", tc.req, err, tc.want)
+		}
+	}
+}
+
 func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 	store, err := state.Open(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
 	if err != nil {
@@ -48,7 +116,8 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 	if _, _, err := resumeTarget(t.Context(), store, sessions, saved.ID); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {
 		t.Fatalf("resume with unfinished execution = %v, want unconfirmed stop", err)
 	}
-	if _, live, err := provision(t.Context(), store, config.HostConfig{}, config.HostConfig{}, sessions, nil, request{SessionID: saved.ID}, nil, nil); err != nil || live != nil {
+	scheduler := inboxScheduler{store: store, sessions: sessions}
+	if _, live, err := scheduler.provision(t.Context(), config.HostConfig{}, request{SessionID: saved.ID}); err != nil || live != nil {
 		t.Fatalf("attach with finished liveSession = (%p, %v), want (nil, nil)", live, err)
 	}
 	if err := closedSessionError(t.Context(), store, saved.ID); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {

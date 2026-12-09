@@ -11,12 +11,15 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/alexghr/pact/internal/chief"
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/docker"
 	"github.com/alexghr/pact/internal/harness"
@@ -25,14 +28,19 @@ import (
 )
 
 type request struct {
-	Options    *session.Options    `json:"options,omitempty"`
-	Setup      harness.Name        `json:"setup,omitempty"`
-	SessionID  int64               `json:"sessionId,omitempty"`
-	ResumeID   *int64              `json:"resumeId,omitempty"`
-	ConfigPath string              `json:"configPath,omitempty"`
-	Detach     bool                `json:"detach,omitempty"`
-	Data       []byte              `json:"data,omitempty"`
-	Size       docker.TerminalSize `json:"size"`
+	Options *session.Options `json:"options,omitempty"`
+	// Older daemons ignore profileOptions and reject the request as an
+	// unknown session instead of provisioning an ordinary session.
+	ProfileOptions *session.Options    `json:"profileOptions,omitempty"`
+	Staff          string              `json:"staff,omitempty"`
+	Chief          bool                `json:"chief,omitempty"`
+	Setup          harness.Name        `json:"setup,omitempty"`
+	SessionID      int64               `json:"sessionId,omitempty"`
+	ResumeID       *int64              `json:"resumeId,omitempty"`
+	ConfigPath     string              `json:"configPath,omitempty"`
+	Detach         bool                `json:"detach,omitempty"`
+	Data           []byte              `json:"data,omitempty"`
+	Size           docker.TerminalSize `json:"size"`
 }
 
 type response struct {
@@ -104,7 +112,6 @@ func Serve(ctx context.Context, cfg config.HostConfig, logger *slog.Logger) erro
 	workers.Go(func() { scheduler.runChief(ctx) })
 	workers.Go(func() { scheduler.runWorker(ctx) })
 	workers.Go(func() { scheduler.runStaff(ctx) })
-	onSessionDone := func() { signalWake(scheduler.wakeStaff) }
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	daemonLog.Info("daemon listening", "socket", socket, "database", store.Path(), "workspace_root", cfg.WorkspaceRoot)
@@ -128,6 +135,17 @@ func Serve(ctx context.Context, cfg config.HostConfig, logger *slog.Logger) erro
 				if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) && ctx.Err() == nil {
 					daemonLog.Debug("failed to decode client request", "err", err)
 				}
+				return
+			}
+			hasProfile := req.Staff != "" || req.Chief
+			if req.ProfileOptions != nil {
+				if !hasProfile || req.Options != nil || req.Setup != "" || req.ResumeID != nil || req.SessionID != 0 {
+					_ = encoder.Encode(response{Error: "invalid profile start request"})
+					return
+				}
+				req.Options = req.ProfileOptions
+			} else if hasProfile {
+				_ = encoder.Encode(response{Error: "staff and chief require a profile start request"})
 				return
 			}
 			if req.Setup != "" {
@@ -154,7 +172,7 @@ func Serve(ctx context.Context, cfg config.HostConfig, logger *slog.Logger) erro
 			}
 			// Serialize provisioning; the actual executions run independently.
 			mu.Lock()
-			id, current, err := provision(ctx, store, cfg, requested, sessions, &workers, req, onSessionDone, sessionLog)
+			id, current, err := scheduler.provision(ctx, requested, req)
 			mu.Unlock()
 			req.SessionID = id
 			if err == nil && current != nil {
@@ -187,48 +205,33 @@ func Serve(ctx context.Context, cfg config.HostConfig, logger *slog.Logger) erro
 
 // Called under the registry lock: a retry observes the committed identity even
 // if the first connection disappeared during allocation or after launch.
-func provision(ctx context.Context, store *state.Store, daemonCfg, requested config.HostConfig, sessions map[int64]*liveSession, workers *sync.WaitGroup, req request, onDone func(), logger *slog.Logger) (int64, *liveSession, error) {
+func (s *inboxScheduler) provision(ctx context.Context, requested config.HostConfig, req request) (int64, *liveSession, error) {
 	var run *session.Session
+	var handler *chief.Handler
 	var err error
 	switch {
 	case req.Options != nil:
-		options := *req.Options
-		if options.Backend == "" {
-			options.Backend = requested.DefaultHarness
+		options, prepareErr := s.prepareStart(ctx, requested, req)
+		if prepareErr != nil {
+			return 0, nil, prepareErr
 		}
-		if options.Workspace != "" {
-			staffCfg, cfgErr := resolveStaffConfig(daemonCfg, requested)
-			if cfgErr != nil {
-				return 0, nil, cfgErr
-			}
-			if len(staffCfg.Staff) > 0 {
-				canonical, pathErr := config.CanonicalPath(options.Workspace)
-				if pathErr != nil {
-					return 0, nil, pathErr
-				}
-				if busyErr := checkStaffWorkspaceFree(ctx, store, staffCfg, sessions, canonical); busyErr != nil {
-					return 0, nil, busyErr
-				}
-			}
-		}
-		run, err = newSessionRun(ctx, store, daemonCfg.WorkspaceRoot, options)
+		handler, _ = options.ExtraMCP[chief.MCPServerName].(*chief.Handler)
+		run, err = newSessionRun(ctx, s.store, s.startupCfg.WorkspaceRoot, options)
 	case req.ResumeID != nil:
-		saved, current, lookupErr := resumeTarget(ctx, store, sessions, *req.ResumeID)
+		saved, current, lookupErr := resumeTarget(ctx, s.store, s.sessions, *req.ResumeID)
 		if lookupErr != nil || current != nil {
 			return saved.ID, current, lookupErr
 		}
-		staffCfg, cfgErr := resolveStaffConfig(daemonCfg, requested)
+		profiles, cfgErr := s.profileConfig(requested)
 		if cfgErr != nil {
 			return 0, nil, cfgErr
 		}
-		if len(staffCfg.Staff) > 0 {
-			if busyErr := checkStaffWorkspaceFree(ctx, store, staffCfg, sessions, saved.Workspace); busyErr != nil {
-				return 0, nil, busyErr
-			}
+		if busyErr := checkProfileWorkspaceFree(ctx, s.store, profiles, s.sessions, saved.Workspace); busyErr != nil {
+			return 0, nil, busyErr
 		}
-		run, err = restoreSessionRun(ctx, store, saved.ID, req.ConfigPath)
+		run, err = restoreSessionRun(ctx, s.store, saved.ID, req.ConfigPath)
 	default:
-		current := sessions[req.SessionID]
+		current := s.sessions[req.SessionID]
 		if current != nil {
 			select {
 			case <-current.done:
@@ -244,18 +247,98 @@ func provision(ctx context.Context, store *state.Store, daemonCfg, requested con
 	current := newLiveSession()
 	current.id = run.Record.ID
 	current.workspace = run.Record.Workspace
-	current.onDone = onDone
-	current.logger = sessionLogger(logger, run.Record, 0, "")
-	sessions[current.id] = current
-	workers.Go(func() { startLiveSession(current, ctx, run, req.Size) })
+	current.onDone = func() {
+		if handler != nil {
+			handler.Close()
+		}
+		signalWake(s.wakeStaff)
+		signalWake(s.wakeChief)
+	}
+	current.logger = sessionLogger(s.sessionLog, run.Record, 0, "")
+	s.sessions[current.id] = current
+	s.workers.Go(func() { startLiveSession(current, ctx, run, req.Size) })
 	return current.id, current, nil
 }
 
-func resolveStaffConfig(daemonCfg, requested config.HostConfig) (config.HostConfig, error) {
-	if daemonCfg.Path != "" && requested.Path == daemonCfg.Path {
+func (s *inboxScheduler) prepareStart(ctx context.Context, requested config.HostConfig, req request) (session.Options, error) {
+	options := *req.Options
+	useProfile := req.Staff != "" || req.Chief
+	if (req.Staff != "" && req.Chief) || (useProfile && options.Workspace != "") {
+		return session.Options{}, errors.New("--workspace, --staff, and --chief are mutually exclusive")
+	}
+	if !useProfile && options.Backend == "" {
+		options.Backend = requested.DefaultHarness
+	}
+	if !useProfile && options.Workspace == "" {
+		return options, nil
+	}
+
+	profiles, err := s.profileConfig(requested)
+	if err != nil {
+		return session.Options{}, err
+	}
+	if useProfile {
+		if err := applyStartProfile(&options, profiles, req); err != nil {
+			return session.Options{}, err
+		}
+	}
+	workspace, err := config.CanonicalPath(options.Workspace)
+	if err != nil {
+		return session.Options{}, err
+	}
+	if err := checkProfileWorkspaceFree(ctx, s.store, profiles, s.sessions, workspace); err != nil {
+		return session.Options{}, err
+	}
+	if useProfile {
+		if err := os.MkdirAll(options.Workspace, 0o700); err != nil {
+			return session.Options{}, fmt.Errorf("create profile workspace: %w", err)
+		}
+	}
+	if req.Chief {
+		handler := chief.NewHandler(s.chiefActions(ctx, profiles, state.InboxItem{}))
+		options.ExtraMCP = map[string]http.Handler{chief.MCPServerName: handler}
+	}
+	return options, nil
+}
+
+func applyStartProfile(options *session.Options, cfg config.HostConfig, req request) error {
+	target := req.Staff
+	if req.Chief {
+		if cfg.Chief == nil {
+			return errors.New("--chief requires a configured chief profile")
+		}
+		target = state.InboxTargetChief
+		options.Workspace = chiefWorkspacePath(cfg)
+		options.Title = "Chief session"
+		options.SystemPrompt = chief.InteractiveSystemPrompt(cfg.Chief.Prompt)
+	} else {
+		if err := config.ValidateStaffName(target); err != nil {
+			return err
+		}
+		member, ok := cfg.Staff[target]
+		if !ok {
+			names := strings.Join(slices.Sorted(maps.Keys(cfg.Staff)), ", ")
+			if names == "" {
+				names = "(none)"
+			}
+			return fmt.Errorf("unknown staff %q (configured staff: %s)", target, names)
+		}
+		options.Workspace = staffWorkspacePath(cfg, target, member)
+		options.Title = fmt.Sprintf("Staff %s session", target)
+		options.SystemPrompt = strings.TrimSpace(member.Prompt)
+	}
+	var err error
+	options.Backend, options.Model, options.Effort, err = cfg.ResolveTargetSettings(target, options.Backend, options.Model, options.Effort)
+	return err
+}
+
+// Profiles and inbox routing come from the daemon's configuration, even when
+// a client selects different per-session settings with --config.
+func (s *inboxScheduler) profileConfig(requested config.HostConfig) (config.HostConfig, error) {
+	if s.startupCfg.Path != "" && requested.Path == s.startupCfg.Path {
 		return requested, nil
 	}
-	return loadInboxConfig(daemonCfg)
+	return loadInboxConfig(s.startupCfg)
 }
 
 func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoot string, mu *sync.Mutex, sessions map[int64]*liveSession, workers *sync.WaitGroup, opts session.Options, logger *slog.Logger, target string) (*liveSession, error) {
@@ -310,6 +393,13 @@ func sessionLogger(base *slog.Logger, rec state.Session, inboxID int64, target s
 	return base.With(attrs...)
 }
 
+func chiefWorkspacePath(cfg config.HostConfig) string {
+	if cfg.Chief.Workspace != "" {
+		return cfg.Chief.Workspace
+	}
+	return filepath.Join(cfg.WorkspaceRoot, "chief")
+}
+
 func staffWorkspacePath(cfg config.HostConfig, name string, profile config.Staff) string {
 	if profile.Workspace != "" {
 		return profile.Workspace
@@ -348,28 +438,35 @@ func staffForWorkspace(cfg config.HostConfig, canonicalWorkspace string) (string
 }
 
 // Requires the daemon registry lock. Prevents starting or restoring another
-// session on a configured staff workspace while that staff member is active.
-func checkStaffWorkspaceFree(ctx context.Context, store *state.Store, cfg config.HostConfig, sessions map[int64]*liveSession, canonicalWorkspace string) error {
-	name, ok := staffForWorkspace(cfg, canonicalWorkspace)
+// session on a profile workspace while it is reserved or active.
+func checkProfileWorkspaceFree(ctx context.Context, store *state.Store, cfg config.HostConfig, sessions map[int64]*liveSession, canonicalWorkspace string) error {
+	target, ok := staffForWorkspace(cfg, canonicalWorkspace)
+	profile := fmt.Sprintf("staff %q", target)
+	if cfg.Chief != nil {
+		workspace, err := config.CanonicalPath(chiefWorkspacePath(cfg))
+		if err == nil && workspace == canonicalWorkspace {
+			target, profile, ok = state.InboxTargetChief, "chief", true
+		}
+	}
 	if !ok {
 		return nil
 	}
 	if activeID := activeWorkspaceSession(sessions, canonicalWorkspace); activeID != 0 {
-		return fmt.Errorf("staff %q workspace is busy with active session %d; attach with pact attach %d or wait for it to stop", name, activeID, activeID)
+		return fmt.Errorf("%s workspace is busy with active session %d; attach with pact attach %d or wait for it to stop", profile, activeID, activeID)
 	}
-	running, err := store.HasRunningInbox(ctx, name)
+	running, err := store.HasRunningInbox(ctx, target)
 	if err != nil {
 		return err
 	}
 	if running {
-		return fmt.Errorf("staff %q has a running inbox item; wait for it to finish before starting another session on this workspace", name)
+		return fmt.Errorf("%s has a running inbox item; wait for it to finish before starting another session on this workspace", profile)
 	}
 	unconfirmedID, err := store.UnconfirmedWorkspaceSession(ctx, canonicalWorkspace)
 	if err != nil {
 		return err
 	}
 	if unconfirmedID != 0 {
-		return fmt.Errorf("staff %q workspace is blocked: %w", name, unconfirmedSession(ctx, store, unconfirmedID))
+		return fmt.Errorf("%s workspace is blocked: %w", profile, unconfirmedSession(ctx, store, unconfirmedID))
 	}
 	return nil
 }

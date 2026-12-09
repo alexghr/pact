@@ -52,7 +52,7 @@ func ParseWakeupStatus(raw string) (WakeupStatus, error) {
 // ChiefWakeup is a persisted one-shot wakeup scheduled by the Chief of Staff.
 type ChiefWakeup struct {
 	ID            int64        `json:"id"`
-	SourceInboxID int64        `json:"sourceInboxId"`
+	SourceInboxID int64        `json:"sourceInboxId,omitempty"`
 	Kind          WakeupKind   `json:"kind"`
 	Note          string       `json:"note"`
 	WakeAt        int64        `json:"wakeAt"`
@@ -92,7 +92,7 @@ type ChiefDecision struct {
 	Now             time.Time
 }
 
-// ChiefDecisionResult returns the IDs created or updated by CommitChiefDecision.
+// ChiefDecisionResult describes the effects of a committed Chief decision.
 type ChiefDecisionResult struct {
 	ChildIDs           []int64
 	ScheduledWakeup    *ChiefWakeup
@@ -192,7 +192,7 @@ func ValidateWakeupNote(raw string) (string, error) {
 }
 
 const wakeupSelectColumns = `
-	id, source_inbox_id, kind, note, wake_at,
+	id, COALESCE(source_inbox_id, 0), kind, note, wake_at,
 	hop, status, COALESCE(fired_inbox_id, 0),
 	created_at, COALESCE(fired_at, 0), COALESCE(cancelled_at, 0)`
 
@@ -208,7 +208,31 @@ func (s *Store) CommitChiefDecision(ctx context.Context, decision ChiefDecision)
 	default:
 		return ChiefDecisionResult{}, fmt.Errorf("invalid chief decision status %q", decision.Status)
 	}
+	return s.applyChiefActions(ctx, decision)
+}
 
+// EnqueueChiefItems atomically queues a batch from an interactive Chief, with no parent.
+func (s *Store) EnqueueChiefItems(ctx context.Context, items []EnqueueInboxItem) ([]int64, error) {
+	res, err := s.applyChiefActions(ctx, ChiefDecision{Children: items, Now: time.Now()})
+	return res.ChildIDs, err
+}
+
+func (s *Store) ScheduleChiefWakeup(ctx context.Context, schedule WakeupSchedule, now time.Time) (ChiefWakeup, error) {
+	res, err := s.applyChiefActions(ctx, ChiefDecision{ScheduleWakeup: &schedule, Now: now})
+	if err != nil {
+		return ChiefWakeup{}, err
+	}
+	return *res.ScheduledWakeup, nil
+}
+
+func (s *Store) CancelChiefWakeup(ctx context.Context, id int64) error {
+	_, err := s.applyChiefActions(ctx, ChiefDecision{CancelWakeupIDs: []int64{id}, Now: time.Now()})
+	return err
+}
+
+// Without an inbox ID, persist the actions directly, without a parent or a
+// triage decision. Both modes use the same validation and transaction.
+func (s *Store) applyChiefActions(ctx context.Context, decision ChiefDecision) (ChiefDecisionResult, error) {
 	normalized := make([]EnqueueInboxItem, len(decision.Children))
 	for i, child := range decision.Children {
 		child.ParentID = decision.InboxID
@@ -255,12 +279,14 @@ func (s *Store) CommitChiefDecision(ctx context.Context, decision ChiefDecision)
 	}
 	defer tx.Rollback()
 
-	result, err := tx.ExecContext(ctx, `
-		UPDATE inbox_items SET status = ?, detail = ?
-		WHERE id = ? AND status = 'running'
-	`, decision.Status, strings.TrimSpace(decision.Detail), decision.InboxID)
-	if err := recordUpdate(result, err); err != nil {
-		return ChiefDecisionResult{}, fmt.Errorf("finish chief inbox item %d: %w", decision.InboxID, err)
+	if decision.InboxID != 0 {
+		result, err := tx.ExecContext(ctx, `
+			UPDATE inbox_items SET status = ?, detail = ?
+			WHERE id = ? AND status = 'running'
+		`, decision.Status, strings.TrimSpace(decision.Detail), decision.InboxID)
+		if err := recordUpdate(result, err); err != nil {
+			return ChiefDecisionResult{}, fmt.Errorf("finish chief inbox item %d: %w", decision.InboxID, err)
+		}
 	}
 
 	nowMs := decision.Now.UnixMilli()
@@ -273,7 +299,7 @@ func (s *Store) CommitChiefDecision(ctx context.Context, decision ChiefDecision)
 				INSERT INTO inbox_items(
 					parent_id, target, source, text, request_key,
 					harness, model, effort, status, created_at
-				) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'queued', ?)
+				) VALUES (NULLIF(?, 0), ?, ?, ?, NULL, ?, ?, ?, 'queued', ?)
 				RETURNING id
 			`, decision.InboxID, child.Target, child.Source, child.Text,
 				child.Harness, child.Model, child.Effort, nowMs).Scan(&childID)
@@ -312,8 +338,10 @@ func (s *Store) CommitChiefDecision(ctx context.Context, decision ChiefDecision)
 
 	if decision.ScheduleWakeup != nil {
 		var sourceHop int
-		if err := tx.QueryRowContext(ctx, "SELECT wakeup_hop FROM inbox_items WHERE id = ?", decision.InboxID).Scan(&sourceHop); err != nil {
-			return ChiefDecisionResult{}, fmt.Errorf("read source inbox item %d: %w", decision.InboxID, err)
+		if decision.InboxID != 0 {
+			if err := tx.QueryRowContext(ctx, "SELECT wakeup_hop FROM inbox_items WHERE id = ?", decision.InboxID).Scan(&sourceHop); err != nil {
+				return ChiefDecisionResult{}, fmt.Errorf("read source inbox item %d: %w", decision.InboxID, err)
+			}
 		}
 		if sourceHop >= MaxWakeupHops {
 			return ChiefDecisionResult{}, fmt.Errorf("cannot schedule wakeup: chained auto-wakeup limit reached (hop %d/%d)", sourceHop, MaxWakeupHops)
@@ -330,7 +358,7 @@ func (s *Store) CommitChiefDecision(ctx context.Context, decision ChiefDecision)
 		w, err := scanChiefWakeup(tx.QueryRowContext(ctx, `
 			INSERT INTO chief_wakeups(
 				source_inbox_id, kind, note, wake_at, hop, status, created_at
-			) VALUES (?, 'time', ?, ?, ?, 'pending', ?)
+			) VALUES (NULLIF(?, 0), 'time', ?, ?, ?, 'pending', ?)
 			RETURNING `+wakeupSelectColumns,
 			decision.InboxID, decision.ScheduleWakeup.Note, scheduledWakeAt.UnixMilli(), sourceHop+1, nowMs,
 		))
@@ -341,7 +369,7 @@ func (s *Store) CommitChiefDecision(ctx context.Context, decision ChiefDecision)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return ChiefDecisionResult{}, fmt.Errorf("commit chief decision: %w", err)
+		return ChiefDecisionResult{}, fmt.Errorf("commit chief actions: %w", err)
 	}
 	return out, nil
 }
@@ -471,7 +499,7 @@ func (s *Store) FireDueTimeWakeups(ctx context.Context, now time.Time) ([]ChiefW
 			INSERT INTO inbox_items(
 				parent_id, target, source, text, request_key,
 				harness, model, effort, status, wakeup_hop, created_at
-			) VALUES (?, ?, 'wakeup', ?, NULL, '', '', '', 'queued', ?, ?)
+			) VALUES (NULLIF(?, 0), ?, 'wakeup', ?, NULL, '', '', '', 'queued', ?, ?)
 			RETURNING id
 		`, w.SourceInboxID, InboxTargetChief, w.Note, w.Hop, nowMs).Scan(&inboxID)
 		if err != nil {

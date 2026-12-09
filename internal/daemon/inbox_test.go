@@ -1131,39 +1131,41 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		live := newLiveSession()
 		live.id = liveSessRecord.ID
 		live.workspace = bobCanonical
-		sessions := map[int64]*liveSession{live.id: live}
-		var workers sync.WaitGroup
+		scheduler := newTestInboxScheduler(loadedCfg, store)
+		scheduler.sessions[live.id] = live
+		brokenScheduler := newTestInboxScheduler(brokenDaemonCfg, store)
+		brokenScheduler.sessions = scheduler.sessions
 
-		if _, _, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
+		if _, _, err := scheduler.provision(ctx, loadedCfg, request{
 			Options: &session.Options{Workspace: bobLink, ConfigPath: configPath},
-		}, nil, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+		}); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
 			t.Fatalf("concurrent -w via symlink error = %v, want busy error", err)
 		}
-		if _, _, err := provision(ctx, store, loadedCfg, clientCfg, sessions, &workers, request{
+		if _, _, err := scheduler.provision(ctx, clientCfg, request{
 			Options: &session.Options{Workspace: bobWorkspace, ConfigPath: clientConfigPath},
-		}, nil, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+		}); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
 			t.Fatalf("concurrent -w with client config lacking staff error = %v, want busy error", err)
 		}
 		stoppedID := stoppedSessRecord.ID
-		if _, _, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
+		if _, _, err := scheduler.provision(ctx, loadedCfg, request{
 			ResumeID: &stoppedID, ConfigPath: configPath,
-		}, nil, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+		}); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
 			t.Fatalf("cold resume of other bob session error = %v, want busy error", err)
 		}
-		if _, _, err := provision(ctx, store, loadedCfg, clientCfg, sessions, &workers, request{
+		if _, _, err := scheduler.provision(ctx, clientCfg, request{
 			ResumeID: &stoppedID, ConfigPath: clientConfigPath,
-		}, nil, nil); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
+		}); err == nil || !strings.Contains(err.Error(), "workspace is busy with active session") {
 			t.Fatalf("cold resume with client config lacking staff error = %v, want busy error", err)
 		}
-		if _, _, err := provision(ctx, store, brokenDaemonCfg, clientCfg, sessions, &workers, request{
+		if _, _, err := brokenScheduler.provision(ctx, clientCfg, request{
 			Options: &session.Options{Workspace: bobWorkspace, ConfigPath: clientConfigPath},
-		}, nil, nil); err == nil {
+		}); err == nil {
 			t.Fatal("provision with unreadable daemon config succeeded, want fail-closed error")
 		}
 		liveID := liveSessRecord.ID
-		gotID, gotLive, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
+		gotID, gotLive, err := scheduler.provision(ctx, loadedCfg, request{
 			ResumeID: &liveID, ConfigPath: configPath,
-		}, nil, nil)
+		})
 		if err != nil || gotID != liveID || gotLive != live {
 			t.Fatalf("live reattach via resume = (%d, %p, %v), want (%d, %p, nil)", gotID, gotLive, err, liveID, live)
 		}
@@ -1177,14 +1179,14 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
 			t.Fatalf("ClaimInbox(bob) = (%v, %v)", ok, err)
 		}
-		if _, _, err := provision(ctx, store, loadedCfg, loadedCfg, sessions, &workers, request{
+		if _, _, err := scheduler.provision(ctx, loadedCfg, request{
 			Options: &session.Options{Workspace: bobWorkspace, ConfigPath: configPath},
-		}, nil, nil); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
+		}); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
 			t.Fatalf("start -w while bob running error = %v, want running inbox error", err)
 		}
-		if _, _, err := provision(ctx, store, loadedCfg, clientCfg, sessions, &workers, request{
+		if _, _, err := scheduler.provision(ctx, clientCfg, request{
 			ResumeID: &stoppedID, ConfigPath: clientConfigPath,
-		}, nil, nil); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
+		}); err == nil || !strings.Contains(err.Error(), "has a running inbox item") {
 			t.Fatalf("resume while bob running with client config lacking staff error = %v, want running inbox error", err)
 		}
 
@@ -1225,7 +1227,7 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 			t.Fatal(err)
 		}
 
-		// 1. A manual session with an unconfirmed stop blocks checkStaffWorkspaceFree,
+		// 1. A manual session with an unconfirmed stop blocks checkProfileWorkspaceFree,
 		//    drainQueuedStaff, and surfaces as busy in Chief's roster until confirmed stopped.
 		manual, err := store.CreateSession(ctx, state.Workspace{Path: bobCanonical, Status: "ready"}, state.Session{Backend: "pi"}, 0)
 		if err != nil {
@@ -1244,8 +1246,8 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 			t.Fatal(err)
 		}
 
-		if err := checkStaffWorkspaceFree(ctx, store, loadedCfg, scheduler.sessions, bobCanonical); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {
-			t.Fatalf("checkStaffWorkspaceFree(stopUnconfirmed) = %v", err)
+		if err := checkProfileWorkspaceFree(ctx, store, loadedCfg, scheduler.sessions, bobCanonical); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {
+			t.Fatalf("checkProfileWorkspaceFree(stopUnconfirmed) = %v", err)
 		}
 		if scheduler.drainQueuedStaff(ctx) {
 			t.Fatal("drainQueuedStaff claimed bob item while manual stopUnconfirmed exists")
@@ -1258,12 +1260,12 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 			t.Fatalf("buildStaffRoster(stopUnconfirmed) = (%+v, %v)", roster, err)
 		}
 
-		// Confirming the stop unblocks checkStaffWorkspaceFree and lets drainQueuedStaff launch bob.
+		// Confirming the stop unblocks checkProfileWorkspaceFree and lets drainQueuedStaff launch bob.
 		if err := store.RecoverExecution(ctx, manual.ExecutionID, true, "agent container is gone"); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkStaffWorkspaceFree(ctx, store, loadedCfg, scheduler.sessions, bobCanonical); err != nil {
-			t.Fatalf("checkStaffWorkspaceFree(after confirm) = %v", err)
+		if err := checkProfileWorkspaceFree(ctx, store, loadedCfg, scheduler.sessions, bobCanonical); err != nil {
+			t.Fatalf("checkProfileWorkspaceFree(after confirm) = %v", err)
 		}
 		if !scheduler.drainQueuedStaff(ctx) {
 			t.Fatal("drainQueuedStaff did not claim bob item after confirmed stop")
@@ -1532,10 +1534,10 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 
 	// 4. Manual start and cold resume via provision keep manualIdleTimeout (30m).
 	scheduler.mu.Lock()
-	manualID, _, err := provision(runCtx, store, loadedCfg, loadedCfg, scheduler.sessions, scheduler.workers, request{
+	manualID, _, err := scheduler.provision(runCtx, loadedCfg, request{
 		Options: &session.Options{Workspace: manualWorkspace, Backend: "pi", ConfigPath: configPath},
 		Detach:  true,
-	}, nil, nil)
+	})
 	scheduler.mu.Unlock()
 	if err != nil {
 		t.Fatalf("provision manual: %v", err)
@@ -1545,11 +1547,11 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 	<-manualRun.live.done
 
 	scheduler.mu.Lock()
-	resumedID, _, err := provision(runCtx, store, loadedCfg, loadedCfg, scheduler.sessions, scheduler.workers, request{
+	resumedID, _, err := scheduler.provision(runCtx, loadedCfg, request{
 		ResumeID:   &manualID,
 		ConfigPath: configPath,
 		Detach:     true,
-	}, nil, nil)
+	})
 	scheduler.mu.Unlock()
 	if err != nil || resumedID != manualID {
 		t.Fatalf("provision resume = (%d, %v), want %d", resumedID, err, manualID)
@@ -1762,6 +1764,176 @@ func TestChiefMultiDispatchAndFreshConfigOverHostBridge(t *testing.T) {
 	}
 
 	scheduler.finishTriage(ctx, ctx, handler, parent.ID, nil)
+}
+
+func TestInteractiveChiefTools(t *testing.T) {
+	ctx := t.Context()
+	path, cfg, store := newInboxTestEnv(t, &config.Chief{
+		Harness: "agy", Model: "chief-model", Effort: "low", Prompt: "Keep a release log.",
+		MaxDispatchesPerTurn: new(1), MaxHumanMessagesPerTurn: new(1),
+	})
+	cfg.Staff = map[string]config.Staff{"Bob": {Harness: "pi", Model: "staff-model"}}
+	writeHostConfig(t, path, cfg)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := newTestInboxScheduler(cfg, store)
+	opts, err := scheduler.prepareStart(ctx, cfg, request{Chief: true, Options: &session.Options{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := filepath.Join(cfg.WorkspaceRoot, "chief")
+	if info, err := os.Stat(workspace); err != nil || !info.IsDir() || opts.Workspace != workspace {
+		t.Fatalf("chief workspace = %s, stat(%s) = %v, %v", opts.Workspace, workspace, info, err)
+	}
+	if opts.Backend != "agy" || opts.Model != "chief-model" || opts.Effort != "low" || opts.Title != "Chief session" ||
+		!strings.Contains(opts.SystemPrompt, "## Operator instructions\n\nKeep a release log.") ||
+		!strings.Contains(opts.SystemPrompt, "/home/pact/workspace") || strings.Contains(opts.SystemPrompt, "## Decision contract") {
+		t.Fatalf("interactive Chief profile = %+v", opts)
+	}
+	handler := opts.ExtraMCP[chief.MCPServerName]
+	if handler == nil {
+		t.Fatal("interactive Chief has no pact_chief endpoint")
+	}
+	call := func(name string, args map[string]any, want string) {
+		t.Helper()
+		body := postChiefToolDirect(handler, name, args)
+		if reply := chiefToolReplyText(t, body); strings.Contains(body, `"isError":true`) || !strings.Contains(reply, want) {
+			t.Fatalf("%s = %s, want successful reply containing %q", name, body, want)
+		}
+	}
+	call("list_staff", map[string]any{}, "Bob")
+	call("schedule_wakeup", map[string]any{"delay": "10m", "note": "review first dispatch"}, "Scheduled wakeup")
+	bob := map[string]any{"staff": "Bob", "brief": "review the release"}
+	call("dispatch", map[string]any{"tasks": []map[string]any{bob}}, `staff "Bob"`)
+
+	cfg.Staff = map[string]config.Staff{"Amy": {Model: "new-model"}}
+	writeHostConfig(t, path, cfg)
+	call("list_staff", map[string]any{}, "Amy")
+
+	reject := func(args map[string]any, want string) {
+		t.Helper()
+		body := postChiefToolDirect(handler, "dispatch", args)
+		if !strings.Contains(body, `"isError":true`) || !strings.Contains(chiefToolReplyText(t, body), want) {
+			t.Fatalf("dispatch = %s, want error containing %q", body, want)
+		}
+	}
+	amy := map[string]any{"staff": "Amy", "brief": "verify the release"}
+	tasks := []map[string]any{amy, {"staff": "Amy", "brief": "check release notes"}}
+	messages := []map[string]any{{"text": "Verification queued"}, {"text": "Release notes queued"}}
+	reject(map[string]any{"tasks": []map[string]any{bob}}, "unknown staff")
+	reject(map[string]any{"tasks": tasks}, "limit is 1")
+	reject(map[string]any{"tasks": []map[string]any{amy}, "humanMessages": messages}, "limit is 1")
+
+	cfg.Chief.MaxDispatchesPerTurn = new(2)
+	cfg.Chief.MaxHumanMessagesPerTurn = new(2)
+	writeHostConfig(t, path, cfg)
+	call("dispatch", map[string]any{"tasks": tasks, "humanMessages": messages}, `staff "Amy"`)
+	call("complete", map[string]any{"summary": "Release review underway"}, "Queued human note")
+	call("needs_human_input", map[string]any{"reason": "When should we publish?"}, "Queued human inbox item")
+
+	items, err := store.InboxItems(ctx, state.InboxFilter{})
+	if err != nil || len(items) != 7 {
+		t.Fatalf("standalone inbox items = %+v, %v", items, err)
+	}
+	for _, item := range items {
+		if item.ParentID != 0 || item.Source != state.InboxSourceChief {
+			t.Fatalf("not a standalone Chief action: %+v", item)
+		}
+	}
+	first := items[6]
+	if first.Target != "Bob" || first.Model != "staff-model" || first.Text != "review the release" ||
+		items[5].Target != "Amy" || items[5].Model != "new-model" || items[3].Text != "[note] Verification queued" ||
+		items[0].Text != "[question] When should we publish?" || items[1].Text != "[note] Release review underway" {
+		t.Fatalf("interactive actions stored wrong payloads: %+v", items)
+	}
+	call("list_inbox", map[string]any{"target": "Bob"}, "review the release")
+	call("get_inbox_item", map[string]any{"id": first.ID}, "review the release")
+	call("dismiss", map[string]any{"id": first.ID}, "Dismissed inbox item")
+	if item, err := store.InboxItem(ctx, first.ID); err != nil || item.Status != state.InboxStatusDismissed {
+		t.Fatalf("explicitly dismissed item = %+v, %v", item, err)
+	}
+
+	call("schedule_wakeup", map[string]any{"delay": "20m", "note": "follow up on release"}, "Scheduled wakeup")
+	call("list_wakeups", map[string]any{}, "review first dispatch")
+	wakeups, err := store.ChiefWakeups(ctx, state.WakeupFilter{Status: state.WakeupStatusPending})
+	if err != nil || len(wakeups) != 2 {
+		t.Fatalf("immediately persisted wakeups = %+v, %v", wakeups, err)
+	}
+	call("cancel_wakeup", map[string]any{"id": wakeups[0].ID}, "Cancelled wakeup")
+	fired, err := store.FireDueTimeWakeups(ctx, time.UnixMilli(wakeups[1].WakeAt))
+	if err != nil || len(fired) != 1 || fired[0].ID != wakeups[1].ID {
+		t.Fatalf("fired wakeups = %+v, %v", fired, err)
+	}
+	if item, err := store.InboxItem(ctx, fired[0].FiredInboxID); err != nil ||
+		item.ParentID != 0 || item.Source != state.InboxSourceWakeup || item.Text != "follow up on release" {
+		t.Fatalf("interactive wakeup inbox item = %+v, %v", item, err)
+	}
+}
+
+func TestChiefWorkspaceGuards(t *testing.T) {
+	ctx := t.Context()
+	_, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: t.TempDir()})
+	scheduler := newTestInboxScheduler(cfg, store)
+	workspace, err := config.CanonicalPath(cfg.Chief.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.CreateSession(ctx, state.Workspace{Path: workspace, Status: "ready"}, state.Session{Backend: "pi"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, saved.ExecutionID, state.Succeeded, 0, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	live := newLiveSession()
+	live.workspace = workspace
+	scheduler.sessions[saved.ID+1] = live
+
+	queued, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: state.InboxTargetChief, Text: "wait for the desk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scheduler.chiefTick(ctx, time.Now()) {
+		t.Fatal("Chief scheduler claimed work while an interactive session held the desk")
+	}
+	for _, req := range []request{
+		{Chief: true, Options: &session.Options{}},
+		{Options: &session.Options{Workspace: workspace}},
+		{ResumeID: &saved.ID},
+	} {
+		if _, _, err := scheduler.provision(ctx, cfg, req); err == nil || !strings.Contains(err.Error(), "chief workspace is busy") {
+			t.Errorf("provision(%+v) = %v, want busy Chief workspace", req, err)
+		}
+	}
+	close(live.done)
+
+	unconfirmed, err := store.CreateSession(ctx, state.Workspace{Path: workspace, Status: "ready"}, state.Session{Backend: "pi"}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordExecutionRuntime(ctx, unconfirmed.ExecutionID, "previous-engine", strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecoverExecution(ctx, unconfirmed.ExecutionID, false, "container may still run"); err != nil {
+		t.Fatal(err)
+	}
+	if scheduler.chiefTick(ctx, time.Now()) {
+		t.Fatal("Chief scheduler claimed work with an unconfirmed stop on the desk")
+	}
+	if err := store.RecoverExecution(ctx, unconfirmed.ExecutionID, true, "container is gone"); err != nil {
+		t.Fatal(err)
+	}
+
+	item, ok, err := scheduler.claimChiefInbox(ctx, cfg)
+	if err != nil || !ok || item.ID != queued {
+		t.Fatalf("claim after desk freed = %+v, %v, %v", item, ok, err)
+	}
+	if _, _, err := scheduler.provision(ctx, cfg, request{Chief: true, Options: &session.Options{}}); err == nil ||
+		!strings.Contains(err.Error(), "chief has a running inbox item") {
+		t.Fatalf("start Chief between claim and launch = %v, want running inbox error", err)
+	}
 }
 
 func TestChiefScheduledWakeupLifecycle(t *testing.T) {

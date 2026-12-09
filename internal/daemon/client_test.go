@@ -2,14 +2,14 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/alexghr/pact/internal/session"
 )
 
 func TestMissingDaemonHint(t *testing.T) {
@@ -20,11 +20,56 @@ func TestMissingDaemonHint(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := Start(t.Context(), session.Options{}, false); err == nil || !strings.Contains(err.Error(), "start it with pact daemon") {
+		if err := Start(t.Context(), StartOptions{}); err == nil || !strings.Contains(err.Error(), "start it with pact daemon") {
 			t.Fatalf("missing daemon start error (directory=%t): %v", createDirectory, err)
 		}
 		if err := Setup(t.Context(), "agy", ""); err == nil || !strings.Contains(err.Error(), "start it with pact daemon") {
 			t.Fatalf("missing daemon setup error (directory=%t): %v", createDirectory, err)
+		}
+	}
+}
+
+func TestProfileStartAgainstOlderDaemon(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", shortRuntimeDir(t))
+	path, err := socketPath(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			func() {
+				defer conn.Close()
+				// Recognize only the older daemon's regular start request.
+				var req struct {
+					Options json.RawMessage
+				}
+				if err := json.NewDecoder(conn).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				if req.Options != nil {
+					_ = json.NewEncoder(conn).Encode(response{SessionID: 1})
+				} else {
+					_ = json.NewEncoder(conn).Encode(response{Error: "unknown session 0"})
+				}
+			}()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for _, opts := range []StartOptions{{Chief: true, Detach: true}, {Staff: "Bob", Detach: true}} {
+		if err := Start(ctx, opts); err == nil || !strings.Contains(err.Error(), "restart it with the updated pact daemon") {
+			t.Errorf("profile start against older daemon: %v, want restart error", err)
 		}
 	}
 }

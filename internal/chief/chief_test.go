@@ -120,9 +120,12 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 
 		listW := postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
-		for _, tool := range []string{`"dispatch"`, `"complete"`, `"dismiss"`, `"needs_human_input"`, `"list_staff"`, `"list_inbox"`, `"get_inbox_item"`, `"schedule_wakeup"`, `"list_wakeups"`, `"cancel_wakeup"`} {
-			if listW.Code != http.StatusOK || !strings.Contains(listW.Body.String(), tool) {
-				t.Fatalf("tools/list missing %s: %d %s", tool, listW.Code, listW.Body.String())
+		if listW.Code != http.StatusOK {
+			t.Fatalf("tools/list = %d %s", listW.Code, listW.Body.String())
+		}
+		for _, tool := range []string{`"dispatch"`, `"complete"`, `"dismiss"`, `"needs_human_input"`} {
+			if strings.Contains(listW.Body.String(), tool) {
+				t.Fatalf("tools/list advertised unavailable %s: %s", tool, listW.Body.String())
 			}
 		}
 
@@ -666,7 +669,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 	t.Run("staff mode schema validation and multi-dispatch", func(t *testing.T) {
 		var calls int
 		var got DispatchRequest
-		h := NewHandler(Actions{
+		actions := Actions{
 			Staff: []string{"lexy", "bob"},
 			Dispatch: func(_ context.Context, req DispatchRequest) ([]CreatedItem, error) {
 				calls++
@@ -676,7 +679,8 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 					{ID: 43, Target: "lexy"},
 				}, nil
 			},
-		})
+		}
+		h := NewHandler(actions)
 
 		listW := postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 		if listW.Code != http.StatusOK {
@@ -749,7 +753,9 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 
 		// Anonymous mode schema must omit staff and require only brief.
-		anonList := postMCP(t, NewHandler(Actions{MaxDispatchesPerTurn: 2}), `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
+		actions.Staff = nil
+		actions.MaxDispatchesPerTurn = 2
+		anonList := postMCP(t, NewHandler(actions), `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
 		if anonList.Code != http.StatusOK {
 			t.Fatalf("anonymous tools/list status = %d: %s", anonList.Code, anonList.Body.String())
 		}

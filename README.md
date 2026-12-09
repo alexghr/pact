@@ -14,6 +14,8 @@ Build with `./shell p-build`, then run `./pact daemon` in a separate terminal
 ./pact start --harness agy --model flash --effort low  # Start Antigravity instead of Pi
 ./pact -d                   # Create a session without attaching yet (--detach)
 ./pact start -d -p "Review PR <link>" # Start work before attaching
+./pact start --staff bob    # Talk to Bob in his persistent workspace
+./pact start --chief        # Work with the Chief at its persistent desk
 ```
 
 `pact start` is an alias for starting a new session. Both accept `--harness agy|pi`, workspace, model,
@@ -24,6 +26,23 @@ Detached starts return the Pact ID without waiting for the model. Attach to the
 same session to inspect startup errors or continue the conversation. The initial
 task is not replayed on resume or native navigation. Prompt text is task input,
 not a shell command. Ctrl-C reaches the harness. Ctrl-] only disconnects the terminal.
+
+Use `--staff NAME` or `--chief` with either `pact` or `pact start` to open an
+interactive session using a profile from the daemon's config. Staff names are
+case-sensitive. These flags cannot be combined with each other or with
+`-w`/`--workspace`. Pact creates the profile workspace if needed and uses its
+role prompt and harness, model, and effort defaults. Override them with the
+usual flags; switching harnesses drops the profile's model and effort defaults.
+A busy profile workspace rejects new starts and cold resumes, and queued inbox
+work waits for the live session to exit. If upgrading from a version without
+these shortcuts, restart the daemon with the updated binary before using them.
+
+Interactive Chief sessions can inspect staff, inbox items, and wakeups, dispatch
+work, leave notes or questions in the human inbox, dismiss a specific queued
+item by ID, and schedule or cancel wakeups. Actions take effect immediately:
+there is no parent inbox item or required triage decision. Cold resume keeps
+the workspace and conversation but does not re-inject the role prompt or the
+private `pact_chief` tools.
 
 Detached manual and resumed sessions (both Pi and Antigravity) shut down
 gracefully after 30 continuous minutes of genuine idleness; automated inbox runs
@@ -117,9 +136,9 @@ show items created since that time across all statuses. `dismiss ID` marks a
 `list` and `show` also accept `--json`.
 
 The daemon runs independent per-target schedulers (`chief`, `worker`, and
-configured `staff` targets, at most one running execution per target). Manual
-`pact` and `pact start` sessions bypass the inbox unless targeting a configured
-staff workspace.
+configured `staff` targets, at most one running execution per target).
+Starting a manual session does not create an inbox item, but an interactive
+Chief can queue items using its tools.
 
 To enable Chief of Staff triage for `target = "chief"` items, add a `chief`
 block to `config.yaml`:
@@ -214,8 +233,7 @@ When `staff` is configured:
   member until it stops.
 
 Omitting `staff` (or leaving it empty) preserves anonymous `worker` target
-behavior. Manual `pact`, `pact start`, and `pact resume` workflows remain
-unchanged when `staff` is omitted or when using non-staff workspaces.
+behavior.
 
 Items interrupted by a daemon stop or crash become `interrupted` on restart.
 

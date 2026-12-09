@@ -109,8 +109,18 @@ delegations and replies to their parent item). Each row has a `target`
 (`chief`, `worker`, `human`, or a valid staff name), a `source` (`manual`,
 `chief`, etc.), optional `harness`/`model`/`effort` overrides, a
 `status` (`queued`, `running`, `completed`, `dismissed`, `failed`, or
-`interrupted`), at most one linked `execution_id`, and `delivered_at`. Ad-hoc
-`pact` / `pact start` sessions do not touch `inbox_items`.
+`interrupted`), at most one linked `execution_id`, and `delivered_at`.
+Ad-hoc starts, including `--staff NAME`, do not create or claim inbox items.
+
+An interactive `pact start --chief` session also starts without an inbox item,
+but its private `pact_chief` tools can write to the inbox. Each `dispatch` call
+atomically queues a batch of standalone tasks and optional operator messages
+using the reloaded staff roster and limits. `complete` and `needs_human_input`
+queue standalone notes and questions, and `dismiss` acts on an explicit queued
+item ID. Unlike inbox triage below, there is no parent item or required final
+decision: writes are repeatable, and scheduling or cancelling a wakeup takes
+effect immediately. A due wakeup waits for the Chief workspace to be free
+before it starts a triage run.
 
 The daemon runs independent per-target schedulers (at most one `running` item
 per target). All

@@ -18,8 +18,23 @@ import (
 	"github.com/alexghr/pact/internal/session"
 )
 
-func Start(ctx context.Context, options session.Options, detach bool) error {
-	return connect(ctx, request{Options: &options, Detach: detach})
+type StartOptions struct {
+	Session session.Options
+	Staff   string
+	Chief   bool
+	Detach  bool
+}
+
+func Start(ctx context.Context, opts StartOptions) error {
+	req := request{Detach: opts.Detach}
+	if opts.Staff != "" || opts.Chief {
+		req.ProfileOptions = &opts.Session
+		req.Staff = opts.Staff
+		req.Chief = opts.Chief
+	} else {
+		req.Options = &opts.Session
+	}
+	return connect(ctx, req)
 }
 
 func Attach(ctx context.Context, id int64) error {
@@ -67,6 +82,9 @@ func connect(ctx context.Context, req request) error {
 		return err
 	}
 	if initial.Error != "" {
+		if req.ProfileOptions != nil && initial.Error == "unknown session 0" {
+			return errors.New("running Pact daemon does not support profile starts; restart it with the updated pact daemon")
+		}
 		return errors.New(initial.Error)
 	}
 	if initial.SessionID != 0 {
