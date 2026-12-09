@@ -2,6 +2,7 @@ package mcpproxy
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -20,6 +21,28 @@ func NewAuthenticator(cfg config.HostConfig, name string) (httpproxy.Authenticat
 	if !ok {
 		return nil, nil, errors.New("unknown MCP server")
 	}
+
+	auth, closeFn, err := newAuthFunc(cfg, name, server)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(server.Headers) == 0 {
+		return auth, closeFn, nil
+	}
+
+	headers := maps.Clone(server.Headers)
+	return func(r *http.Request) error {
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		if auth != nil {
+			return auth(r)
+		}
+		return nil
+	}, closeFn, nil
+}
+
+func newAuthFunc(cfg config.HostConfig, name string, server config.MCPServer) (httpproxy.Authenticator, func(), error) {
 	if server.OAuth != nil {
 		client, err := mcpoauth.New(cfg, name)
 		if err != nil {

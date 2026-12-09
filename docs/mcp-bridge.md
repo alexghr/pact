@@ -26,7 +26,9 @@ mcp:
 `url` is the complete MCP endpoint, rather than a web or REST API URL.
 Authentication selects `oauth`, `token` (a literal bearer token), or `tokenFile`
 in that order; omitting all three forwards requests without an `Authorization`
-header. Relative file paths (`tokenFile`, `oauth.clientSecretFile`) resolve
+header. Optional `headers` adds static HTTP headers to every upstream request
+(for example, `X-MCP-Toolsets: default,actions`), and cannot set `Authorization`.
+Relative file paths (`tokenFile`, `oauth.clientSecretFile`) resolve
 against the config directory; `~/` resolves against the host user's home
 directory. Whitespace around tokens and client secrets is trimmed, and line
 breaks are rejected. `tokenFile` is checked at startup and read again on every

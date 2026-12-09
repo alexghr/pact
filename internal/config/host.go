@@ -70,12 +70,13 @@ type Staff struct {
 }
 
 type MCPServer struct {
-	URL           string    `yaml:"url"`
-	Token         string    `yaml:"token,omitempty"`
-	TokenFile     string    `yaml:"tokenFile,omitempty"`
-	OAuth         *MCPOAuth `yaml:"oauth,omitempty"`
-	AllowedTools  []string  `yaml:"allowedTools,omitempty"`
-	ApprovalTools []string  `yaml:"approvalTools,omitempty"`
+	URL           string            `yaml:"url"`
+	Token         string            `yaml:"token,omitempty"`
+	TokenFile     string            `yaml:"tokenFile,omitempty"`
+	OAuth         *MCPOAuth         `yaml:"oauth,omitempty"`
+	Headers       map[string]string `yaml:"headers,omitempty"`
+	AllowedTools  []string          `yaml:"allowedTools,omitempty"`
+	ApprovalTools []string          `yaml:"approvalTools,omitempty"`
 }
 
 type MCPOAuth struct {
@@ -203,6 +204,17 @@ func Load(path string) (HostConfig, error) {
 			server.OAuth.ClientSecretFile, err = resolvePath(path, server.OAuth.ClientSecretFile)
 			if err != nil {
 				return HostConfig{}, fmt.Errorf("resolve mcp.%s.oauth.clientSecretFile: %w", name, err)
+			}
+		}
+		for _, header := range slices.Sorted(maps.Keys(server.Headers)) {
+			if strings.TrimSpace(header) == "" || strings.ContainsAny(header, ":\r\n \t") {
+				return HostConfig{}, fmt.Errorf("invalid mcp.%s.headers key %q", name, header)
+			}
+			if strings.ContainsAny(server.Headers[header], "\r\n") {
+				return HostConfig{}, fmt.Errorf("invalid mcp.%s.headers[%q] value (must not contain line breaks)", name, header)
+			}
+			if strings.EqualFold(header, "Authorization") {
+				return HostConfig{}, fmt.Errorf("mcp.%s.headers must not set Authorization", name)
 			}
 		}
 		cfg.MCP[name] = server
