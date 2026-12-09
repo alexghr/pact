@@ -1,4 +1,4 @@
-package inbox
+package view
 
 import (
 	"bytes"
@@ -11,7 +11,7 @@ import (
 	"github.com/alexghr/pact/internal/state"
 )
 
-func TestWriteShowSingleAndMultiline(t *testing.T) {
+func TestWriteInboxShowSingleAndMultiline(t *testing.T) {
 	created := time.Date(2026, 12, 7, 8, 30, 0, 0, time.UTC)
 
 	t.Run("single-line text and detail render inline without Go quoting", func(t *testing.T) {
@@ -26,8 +26,8 @@ func TestWriteShowSingleAndMultiline(t *testing.T) {
 		}
 
 		var buf bytes.Buffer
-		if err := WriteShow(&buf, item, nil, false); err != nil {
-			t.Fatalf("WriteShow: %v", err)
+		if err := WriteInboxShow(&buf, item, nil, false); err != nil {
+			t.Fatalf("WriteInboxShow: %v", err)
 		}
 
 		want := strings.Join([]string{
@@ -40,7 +40,7 @@ func TestWriteShowSingleAndMultiline(t *testing.T) {
 			"Detail: duplicate of #6",
 		}, "\n") + "\n"
 		if got := buf.String(); got != want {
-			t.Fatalf("WriteShow mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+			t.Fatalf("WriteInboxShow mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 		}
 	})
 
@@ -63,8 +63,8 @@ func TestWriteShowSingleAndMultiline(t *testing.T) {
 		}
 
 		var buf bytes.Buffer
-		if err := WriteShow(&buf, item, nil, false); err != nil {
-			t.Fatalf("WriteShow: %v", err)
+		if err := WriteInboxShow(&buf, item, nil, false); err != nil {
+			t.Fatalf("WriteInboxShow: %v", err)
 		}
 
 		want := strings.Join([]string{
@@ -93,7 +93,7 @@ func TestWriteShowSingleAndMultiline(t *testing.T) {
 			"  second error line",
 		}, "\n") + "\n"
 		if got := buf.String(); got != want {
-			t.Fatalf("WriteShow mismatch:\ngot:\n%q\nwant:\n%q", got, want)
+			t.Fatalf("WriteInboxShow mismatch:\ngot:\n%q\nwant:\n%q", got, want)
 		}
 	})
 
@@ -104,22 +104,22 @@ func TestWriteShowSingleAndMultiline(t *testing.T) {
 			Source:    "manual",
 			CreatedAt: created.UnixMilli(),
 			Status:    "failed",
-			Text:      "Line 1 \x1b[31mred\x1b[0m\nLine 2\rspoof\x07\x00\u202e",
+			Text:      "Line 1 \x1b[31mred\x1b[0m\nLine 2\rspoof\x07\x00\u202e\u2028",
 			Detail:    "bad byte: \xff",
 		}
 
 		var buf bytes.Buffer
-		if err := WriteShow(&buf, item, nil, false); err != nil {
-			t.Fatalf("WriteShow: %v", err)
+		if err := WriteInboxShow(&buf, item, nil, false); err != nil {
+			t.Fatalf("WriteInboxShow: %v", err)
 		}
 
 		got := buf.String()
-		for _, forbidden := range []string{"\x1b", "\r", "\x07", "\x00", "\u202e", "\xff"} {
+		for _, forbidden := range []string{"\x1b", "\r", "\x07", "\x00", "\u202e", "\u2028", "\xff"} {
 			if strings.Contains(got, forbidden) {
 				t.Errorf("output contains unescaped control/invalid sequence %q:\n%q", forbidden, got)
 			}
 		}
-		wantTextBlock := "Text:\n  Line 1 \\x1b[31mred\\x1b[0m\n  Line 2\\rspoof\\a\\x00\\u202e\n"
+		wantTextBlock := "Text:\n  Line 1 \\x1b[31mred\\x1b[0m\n  Line 2\\rspoof\\a\\x00\\u202e\\u2028\n"
 		if !strings.Contains(got, wantTextBlock) {
 			t.Errorf("output missing sanitized text block %q:\n%q", wantTextBlock, got)
 		}
@@ -130,7 +130,7 @@ func TestWriteShowSingleAndMultiline(t *testing.T) {
 	})
 }
 
-func TestWriteShowJSONPreservesRawFields(t *testing.T) {
+func TestWriteInboxShowJSONPreservesRawFields(t *testing.T) {
 	item := state.InboxItem{
 		ID:          20,
 		ParentID:    19,
@@ -146,8 +146,8 @@ func TestWriteShowJSONPreservesRawFields(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := WriteShow(&buf, item, nil, true); err != nil {
-		t.Fatalf("WriteShow JSON: %v", err)
+	if err := WriteInboxShow(&buf, item, nil, true); err != nil {
+		t.Fatalf("WriteInboxShow JSON: %v", err)
 	}
 
 	var decoded state.InboxItem
@@ -162,7 +162,7 @@ func TestWriteShowJSONPreservesRawFields(t *testing.T) {
 	}
 }
 
-func TestWriteShowChildrenTextAndJSON(t *testing.T) {
+func TestWriteInboxShowChildrenTextAndJSON(t *testing.T) {
 	created := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC).UnixMilli()
 	parent := state.InboxItem{
 		ID:        10,
@@ -179,8 +179,8 @@ func TestWriteShowChildrenTextAndJSON(t *testing.T) {
 	}
 
 	var textBuf bytes.Buffer
-	if err := WriteShow(&textBuf, parent, children, false); err != nil {
-		t.Fatalf("WriteShow text: %v", err)
+	if err := WriteInboxShow(&textBuf, parent, children, false); err != nil {
+		t.Fatalf("WriteInboxShow text: %v", err)
 	}
 	gotText := textBuf.String()
 	for _, want := range []string{
@@ -192,16 +192,16 @@ func TestWriteShowChildrenTextAndJSON(t *testing.T) {
 		"12", "human", "queued", "-", `"[note] Split into #11 and #12\x1b[31m"`,
 	} {
 		if !strings.Contains(gotText, want) {
-			t.Fatalf("WriteShow text missing %q:\n%s", want, gotText)
+			t.Fatalf("WriteInboxShow text missing %q:\n%s", want, gotText)
 		}
 	}
 	if strings.Contains(gotText, "\x1b") {
-		t.Fatalf("WriteShow text leaked raw escape sequence:\n%q", gotText)
+		t.Fatalf("WriteInboxShow text leaked raw escape sequence:\n%q", gotText)
 	}
 
 	var jsonBuf bytes.Buffer
-	if err := WriteShow(&jsonBuf, parent, children, true); err != nil {
-		t.Fatalf("WriteShow JSON: %v", err)
+	if err := WriteInboxShow(&jsonBuf, parent, children, true); err != nil {
+		t.Fatalf("WriteInboxShow JSON: %v", err)
 	}
 	var decoded struct {
 		state.InboxItem

@@ -1,4 +1,4 @@
-package sessions
+package view
 
 import (
 	"bytes"
@@ -9,22 +9,21 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/alexghr/pact/internal/inbox"
 	"github.com/alexghr/pact/internal/state"
 )
 
-func TestWriteListTableRendering(t *testing.T) {
+func TestWriteSessionListTableRendering(t *testing.T) {
 	updated := time.Date(2026, 12, 8, 7, 10, 0, 0, time.UTC).UnixMilli()
 	longRoot := "Customers report duplicate billing webhooks: " + strings.Repeat("word ", 20)
 	unicodeMultiLine := "  Line 1\r\n\t" + strings.Repeat("🚀日本語", 25) + "\x1b[31mred\x1b[0m"
-	exactRunes := strings.Repeat("a", inbox.PreviewMaxRunes)
+	exactRunes := strings.Repeat("a", previewMaxRunes)
 
 	sessions := []state.Session{
 		{ID: 44, Backend: "pi", Status: state.Running, UpdatedAt: updated, Title: "Staff cleo item 87"},
 		{ID: 43, Backend: "agy", Status: state.Running, UpdatedAt: updated, Title: "Chief triage item 85"},
 		{ID: 42, Backend: "pi", Status: state.Succeeded, UpdatedAt: updated, Title: "Inbox item 84"},
 		{ID: 41, Backend: "pi", Status: state.Running, UpdatedAt: updated, Title: "Staff bob item 88"},
-		{ID: 40, Backend: "pi", Status: state.Running, UpdatedAt: updated, Title: "  Interactive\n\tsession  "},
+		{ID: 40, Backend: "pi", Status: state.Running, UpdatedAt: updated, Title: "  Interactive\n\tsession\u2028bad byte: \xff  "},
 	}
 	inboxes := map[int64]state.SessionInbox{
 		44: {
@@ -59,8 +58,8 @@ func TestWriteListTableRendering(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := WriteList(&buf, sessions, inboxes, false); err != nil {
-		t.Fatalf("WriteList: %v", err)
+	if err := WriteSessionList(&buf, sessions, inboxes, false); err != nil {
+		t.Fatalf("WriteSessionList: %v", err)
 	}
 
 	output := buf.String()
@@ -80,11 +79,11 @@ func TestWriteListTableRendering(t *testing.T) {
 	}
 
 	wantSummaries := []string{
-		"cleo (#87 ← #85): " + strings.TrimRight(longRoot[:inbox.PreviewMaxRunes-1], " ") + "…",
-		"chief (#85): " + formatPreview(unicodeMultiLine, inbox.PreviewMaxRunes),
+		"cleo (#87 ← #85): " + strings.TrimRight(longRoot[:previewMaxRunes-1], " ") + "…",
+		"chief (#85): Line 1 " + strings.Repeat("🚀日本語", 18) + "…",
 		"worker (#84): " + exactRunes,
 		"bob (#88): Fix backend timeout",
-		"Interactive session",
+		`Interactive session bad byte: \xff`,
 	}
 
 	summaryCol := strings.Index(lines[0], "SUMMARY")
@@ -103,16 +102,16 @@ func TestWriteListTableRendering(t *testing.T) {
 	}
 	// Verify Unicode preview stayed strictly within rune limit.
 	chiefPreview := strings.TrimPrefix(lines[2][summaryCol:], "chief (#85): ")
-	if got := utf8.RuneCountInString(chiefPreview); got != inbox.PreviewMaxRunes {
-		t.Errorf("chief preview rune count = %d, want %d (%q)", got, inbox.PreviewMaxRunes, chiefPreview)
+	if got := utf8.RuneCountInString(chiefPreview); got != previewMaxRunes {
+		t.Errorf("chief preview rune count = %d, want %d (%q)", got, previewMaxRunes, chiefPreview)
 	}
 }
 
-func TestWriteListJSONBackwardsCompatibleAndAdditive(t *testing.T) {
+func TestWriteSessionListJSONBackwardsCompatibleAndAdditive(t *testing.T) {
 	// Empty list encodes as [] rather than null.
 	var emptyBuf bytes.Buffer
-	if err := WriteList(&emptyBuf, []state.Session{}, nil, true); err != nil {
-		t.Fatalf("WriteList empty JSON: %v", err)
+	if err := WriteSessionList(&emptyBuf, []state.Session{}, nil, true); err != nil {
+		t.Fatalf("WriteSessionList empty JSON: %v", err)
 	}
 	if strings.TrimSpace(emptyBuf.String()) != "[]" {
 		t.Fatalf("empty JSON = %q, want []", emptyBuf.String())
@@ -148,8 +147,8 @@ func TestWriteListJSONBackwardsCompatibleAndAdditive(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := WriteList(&buf, sessions, inboxes, true); err != nil {
-		t.Fatalf("WriteList JSON: %v", err)
+	if err := WriteSessionList(&buf, sessions, inboxes, true); err != nil {
+		t.Fatalf("WriteSessionList JSON: %v", err)
 	}
 
 	var raw []map[string]any
@@ -176,7 +175,7 @@ func TestWriteListJSONBackwardsCompatibleAndAdditive(t *testing.T) {
 	}
 }
 
-func TestWriteShowTextAndJSON(t *testing.T) {
+func TestWriteSessionShowTextAndJSON(t *testing.T) {
 	updated := time.Date(2026, 12, 8, 7, 10, 0, 0, time.UTC)
 	stopped := updated.Add(2 * time.Minute)
 	rec := state.Session{
@@ -209,8 +208,8 @@ func TestWriteShowTextAndJSON(t *testing.T) {
 
 	t.Run("dispatched inbox session text", func(t *testing.T) {
 		var buf bytes.Buffer
-		if err := WriteShow(&buf, rec, linked, blocking, false); err != nil {
-			t.Fatalf("WriteShow: %v", err)
+		if err := WriteSessionShow(&buf, rec, linked, blocking, false); err != nil {
+			t.Fatalf("WriteSessionShow: %v", err)
 		}
 		want := strings.Join([]string{
 			"Session: 42",
@@ -232,15 +231,15 @@ func TestWriteShowTextAndJSON(t *testing.T) {
 			"Blocking error: docker rm timed out",
 		}, "\n") + "\n"
 		if got := buf.String(); got != want {
-			t.Fatalf("WriteShow mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+			t.Fatalf("WriteSessionShow mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 		}
 	})
 
 	t.Run("direct root inbox session omits originating lines", func(t *testing.T) {
 		direct := &state.SessionInbox{InboxRef: *linked.Root}
 		var buf bytes.Buffer
-		if err := WriteShow(&buf, rec, direct, nil, false); err != nil {
-			t.Fatalf("WriteShow direct: %v", err)
+		if err := WriteSessionShow(&buf, rec, direct, nil, false); err != nil {
+			t.Fatalf("WriteSessionShow direct: %v", err)
 		}
 		got := buf.String()
 		if !strings.Contains(got, "Inbox item: 85 (target: chief, source: manual, status: completed)\n") {
@@ -253,15 +252,15 @@ func TestWriteShowTextAndJSON(t *testing.T) {
 
 	t.Run("manual session omits inbox lines in text and JSON", func(t *testing.T) {
 		var textBuf, jsonBuf bytes.Buffer
-		if err := WriteShow(&textBuf, rec, nil, nil, false); err != nil {
-			t.Fatalf("WriteShow manual text: %v", err)
+		if err := WriteSessionShow(&textBuf, rec, nil, nil, false); err != nil {
+			t.Fatalf("WriteSessionShow manual text: %v", err)
 		}
 		if strings.Contains(textBuf.String(), "Inbox item:") {
 			t.Fatalf("manual session rendered inbox lines:\n%s", textBuf.String())
 		}
 
-		if err := WriteShow(&jsonBuf, rec, nil, nil, true); err != nil {
-			t.Fatalf("WriteShow manual JSON: %v", err)
+		if err := WriteSessionShow(&jsonBuf, rec, nil, nil, true); err != nil {
+			t.Fatalf("WriteSessionShow manual JSON: %v", err)
 		}
 		if strings.Contains(jsonBuf.String(), `"inbox"`) {
 			t.Fatalf("manual JSON unexpectedly serialized inbox: %s", jsonBuf.String())
@@ -270,8 +269,8 @@ func TestWriteShowTextAndJSON(t *testing.T) {
 
 	t.Run("inbox session JSON preserves raw fields", func(t *testing.T) {
 		var buf bytes.Buffer
-		if err := WriteShow(&buf, rec, linked, blocking, true); err != nil {
-			t.Fatalf("WriteShow JSON: %v", err)
+		if err := WriteSessionShow(&buf, rec, linked, blocking, true); err != nil {
+			t.Fatalf("WriteSessionShow JSON: %v", err)
 		}
 		var decoded sessionView
 		if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {

@@ -1,4 +1,4 @@
-package inbox
+package view
 
 import (
 	"bytes"
@@ -12,14 +12,14 @@ import (
 	"github.com/alexghr/pact/internal/state"
 )
 
-func TestWriteListHumanOutput(t *testing.T) {
-	exactASCII := strings.Repeat("a", PreviewMaxRunes)
+func TestWriteInboxListHumanOutput(t *testing.T) {
+	exactASCII := strings.Repeat("a", previewMaxRunes)
 	longASCII := "Explore issue #205: " + strings.Repeat("word ", 20)
 	multiLineShort := "  First line\n\n\tSecond   line\r\nThird line  "
 	multiLineLong := "Summary:\n\n" + strings.Repeat("detail line\n", 15)
 	utf8FitsRunes := strings.Repeat("日", 40) // 40 runes, 120 bytes (> 80 bytes)
 	utf8OverRunes := strings.Repeat("🚀日本語", 30)
-	spaceAtBoundary := strings.Repeat("x", PreviewMaxRunes-2) + " yyyyy"
+	spaceAtBoundary := strings.Repeat("x", previewMaxRunes-2) + " yyyyy"
 
 	items := []state.InboxItem{
 		{ID: 1, Target: "chief", Source: "manual", Status: "completed", SessionID: 10, Text: "Fix login bug"},
@@ -33,8 +33,8 @@ func TestWriteListHumanOutput(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := WriteList(&buf, items, false); err != nil {
-		t.Fatalf("WriteList table: %v", err)
+	if err := WriteInboxList(&buf, items, false); err != nil {
+		t.Fatalf("WriteInboxList table: %v", err)
 	}
 
 	output := buf.String()
@@ -53,12 +53,12 @@ func TestWriteListHumanOutput(t *testing.T) {
 	wantTexts := []string{
 		"Fix login bug",
 		exactASCII,
-		strings.TrimRight(longASCII[:PreviewMaxRunes-1], " ") + "…",
+		strings.TrimRight(longASCII[:previewMaxRunes-1], " ") + "…",
 		"First line Second line Third line",
-		strings.TrimRight(strings.Join(strings.Fields(multiLineLong), " ")[:PreviewMaxRunes-1], " ") + "…",
+		strings.TrimRight(strings.Join(strings.Fields(multiLineLong), " ")[:previewMaxRunes-1], " ") + "…",
 		utf8FitsRunes,
-		string([]rune(utf8OverRunes)[:PreviewMaxRunes-1]) + "…",
-		strings.Repeat("x", PreviewMaxRunes-2) + "…",
+		string([]rune(utf8OverRunes)[:previewMaxRunes-1]) + "…",
+		strings.Repeat("x", previewMaxRunes-2) + "…",
 	}
 
 	for i, want := range wantTexts {
@@ -75,8 +75,8 @@ func TestWriteListHumanOutput(t *testing.T) {
 			t.Errorf("row %d text = %q (runes=%d), want %q (runes=%d)",
 				i+1, got, utf8.RuneCountInString(got), want, utf8.RuneCountInString(want))
 		}
-		if utf8.RuneCountInString(got) > PreviewMaxRunes {
-			t.Errorf("row %d rune count = %d, exceeds %d", i+1, utf8.RuneCountInString(got), PreviewMaxRunes)
+		if utf8.RuneCountInString(got) > previewMaxRunes {
+			t.Errorf("row %d rune count = %d, exceeds %d", i+1, utf8.RuneCountInString(got), previewMaxRunes)
 		}
 	}
 
@@ -89,7 +89,7 @@ func TestWriteListHumanOutput(t *testing.T) {
 	}
 }
 
-func TestWriteListJSONPreservesFullPrompt(t *testing.T) {
+func TestWriteInboxListJSONPreservesFullPrompt(t *testing.T) {
 	items := []state.InboxItem{
 		{
 			ID:     1,
@@ -108,8 +108,8 @@ func TestWriteListJSONPreservesFullPrompt(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := WriteList(&buf, items, true); err != nil {
-		t.Fatalf("WriteList JSON: %v", err)
+	if err := WriteInboxList(&buf, items, true); err != nil {
+		t.Fatalf("WriteInboxList JSON: %v", err)
 	}
 
 	var decoded []state.InboxItem

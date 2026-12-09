@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/harness"
-	"github.com/alexghr/pact/internal/inbox"
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
+	"github.com/alexghr/pact/internal/view"
 )
 
 const (
@@ -164,7 +164,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if err != nil {
 			return err
 		}
-		return inbox.WriteList(os.Stdout, items, asJSON)
+		return view.WriteInboxList(os.Stdout, items, asJSON)
 	case "show":
 		item, err := store.InboxItem(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -177,7 +177,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if err != nil {
 			return err
 		}
-		return inbox.WriteShow(os.Stdout, item, children, asJSON)
+		return view.WriteInboxShow(os.Stdout, item, children, asJSON)
 	case "dismiss":
 		return store.DismissInboxItem(ctx, id)
 	}

@@ -1,19 +1,15 @@
-// Package sessions formats session views for CLI output.
-package sessions
+// Package view formats session and inbox records for CLI output.
+package view
 
 import (
 	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
-	"github.com/alexghr/pact/internal/inbox"
 	"github.com/alexghr/pact/internal/state"
 )
 
@@ -22,10 +18,10 @@ type sessionView struct {
 	Inbox *state.SessionInbox `json:"inbox,omitempty"`
 }
 
-// WriteList writes sessions as either machine-readable JSON (with additive
+// WriteSessionList writes sessions as either machine-readable JSON (with additive
 // inbox metadata when present) or a human-readable table summarizing manual
 // titles and linked inbox work.
-func WriteList(out io.Writer, sessions []state.Session, inboxes map[int64]state.SessionInbox, asJSON bool) error {
+func WriteSessionList(out io.Writer, sessions []state.Session, inboxes map[int64]state.SessionInbox, asJSON bool) error {
 	if asJSON {
 		views := make([]sessionView, len(sessions))
 		for i, rec := range sessions {
@@ -57,9 +53,9 @@ func WriteList(out io.Writer, sessions []state.Session, inboxes map[int64]state.
 	return writer.Flush()
 }
 
-// WriteShow writes one session as either machine-readable JSON (with additive
+// WriteSessionShow writes one session as either machine-readable JSON (with additive
 // inbox metadata when present) or a human-readable detail view.
-func WriteShow(out io.Writer, rec state.Session, linked *state.SessionInbox, blocking *state.UnfinishedExecution, asJSON bool) error {
+func WriteSessionShow(out io.Writer, rec state.Session, linked *state.SessionInbox, blocking *state.UnfinishedExecution, asJSON bool) error {
 	if asJSON {
 		return json.NewEncoder(out).Encode(sessionView{
 			Session: rec,
@@ -76,11 +72,11 @@ func WriteShow(out io.Writer, rec state.Session, linked *state.SessionInbox, blo
 	if linked != nil {
 		fmt.Fprintf(writer, "Inbox item: %d (target: %s, source: %s, status: %s)\n",
 			linked.ID, linked.Target, linked.Source, linked.Status)
-		fmt.Fprintf(writer, "Inbox brief: %s\n", formatPreview(linked.Text, inbox.PreviewMaxRunes))
+		fmt.Fprintf(writer, "Inbox brief: %s\n", sessionPreview(linked.Text))
 		if linked.Root != nil {
 			fmt.Fprintf(writer, "Originating item: %d (target: %s, source: %s, status: %s)\n",
 				linked.Root.ID, linked.Root.Target, linked.Root.Source, linked.Root.Status)
-			fmt.Fprintf(writer, "Originating brief: %s\n", formatPreview(linked.Root.Text, inbox.PreviewMaxRunes))
+			fmt.Fprintf(writer, "Originating brief: %s\n", sessionPreview(linked.Root.Text))
 		}
 	}
 
@@ -103,7 +99,7 @@ func WriteShow(out io.Writer, rec state.Session, linked *state.SessionInbox, blo
 
 func sessionSummary(rec state.Session, linked *state.SessionInbox) string {
 	if linked == nil {
-		return formatPreview(rec.Title, inbox.PreviewMaxRunes)
+		return sessionPreview(rec.Title)
 	}
 
 	var prefix, previewSource string
@@ -118,34 +114,13 @@ func sessionSummary(rec state.Session, linked *state.SessionInbox) string {
 		previewSource = linked.Text
 	}
 
-	preview := formatPreview(previewSource, inbox.PreviewMaxRunes)
+	preview := sessionPreview(previewSource)
 	if preview == "" {
 		return prefix
 	}
 	return prefix + ": " + preview
 }
 
-func formatPreview(raw string, limit int) string {
-	return inbox.PreviewText(sanitizeInlineText(raw), limit)
-}
-
-func sanitizeInlineText(raw string) string {
-	var b strings.Builder
-	b.Grow(len(raw))
-	for i := 0; i < len(raw); {
-		r, size := utf8.DecodeRuneInString(raw[i:])
-		if r == utf8.RuneError && size == 1 {
-			fmt.Fprintf(&b, "\\x%02x", raw[i])
-			i++
-			continue
-		}
-		i += size
-		if unicode.IsSpace(r) || unicode.IsPrint(r) {
-			b.WriteRune(r)
-			continue
-		}
-		escaped := strconv.QuoteRune(r)
-		b.WriteString(escaped[1 : len(escaped)-1])
-	}
-	return b.String()
+func sessionPreview(raw string) string {
+	return PreviewText(sanitizeText(raw, false), previewMaxRunes)
 }

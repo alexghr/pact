@@ -1,4 +1,4 @@
-package inbox
+package view
 
 import (
 	"bufio"
@@ -9,17 +9,15 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/alexghr/pact/internal/state"
 )
 
-// WriteShow writes one inbox item (and any direct children) as either
+// WriteInboxShow writes one inbox item (and any direct children) as either
 // machine-readable JSON or a human-readable view. Multi-line text and detail
 // values render with actual newlines as indented blocks while escaping
 // non-printable control characters.
-func WriteShow(out io.Writer, item state.InboxItem, children []state.InboxItem, asJSON bool) error {
+func WriteInboxShow(out io.Writer, item state.InboxItem, children []state.InboxItem, asJSON bool) error {
 	if asJSON {
 		type showItem struct {
 			state.InboxItem
@@ -65,7 +63,7 @@ func WriteShow(out io.Writer, item state.InboxItem, children []state.InboxItem, 
 				sess = strconv.FormatInt(child.SessionID, 10)
 			}
 			fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\t%q\n",
-				child.ID, child.Target, child.Source, child.Status, sess, PreviewText(child.Text, PreviewMaxRunes))
+				child.ID, child.Target, child.Source, child.Status, sess, PreviewText(child.Text, previewMaxRunes))
 		}
 		if err := tw.Flush(); err != nil {
 			return err
@@ -75,7 +73,7 @@ func WriteShow(out io.Writer, item state.InboxItem, children []state.InboxItem, 
 }
 
 func writeShowField(w io.Writer, label, raw string) {
-	text := strings.TrimRight(sanitizeShowText(raw), "\n")
+	text := strings.TrimRight(sanitizeText(raw, true), "\n")
 	if text == "" {
 		fmt.Fprintf(w, "%s:\n", label)
 		return
@@ -93,26 +91,4 @@ func writeShowField(w io.Writer, label, raw string) {
 		}
 		fmt.Fprintf(w, "  %s\n", line)
 	}
-}
-
-func sanitizeShowText(raw string) string {
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
-	var b strings.Builder
-	b.Grow(len(normalized))
-	for i := 0; i < len(normalized); {
-		r, size := utf8.DecodeRuneInString(normalized[i:])
-		if r == utf8.RuneError && size == 1 {
-			fmt.Fprintf(&b, "\\x%02x", normalized[i])
-			i++
-			continue
-		}
-		i += size
-		if r == '\n' || r == '\t' || unicode.IsPrint(r) {
-			b.WriteRune(r)
-			continue
-		}
-		escaped := strconv.QuoteRune(r)
-		b.WriteString(escaped[1 : len(escaped)-1])
-	}
-	return b.String()
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/state"
+	"github.com/alexghr/pact/internal/view"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -1057,7 +1058,7 @@ func toStaffView(member StaffMember) staffView {
 		for _, item := range member.Queued[:n] {
 			queued = append(queued, staffQueuedView{
 				ID:    item.ID,
-				Brief: truncateSummary(item.Brief, queuedPreviewRunes),
+				Brief: view.PreviewText(item.Brief, queuedPreviewRunes),
 			})
 		}
 	}
@@ -1068,8 +1069,8 @@ func toStaffView(member StaffMember) staffView {
 			Status:    member.LastItem.Status,
 			SessionID: member.LastItem.SessionID,
 			Timestamp: formatTimestamp(member.LastItem.Timestamp),
-			Brief:     truncateSummary(member.LastItem.Brief, readPreviewRunes),
-			Detail:    truncateSummary(member.LastItem.Detail, readPreviewRunes),
+			Brief:     view.PreviewText(member.LastItem.Brief, readPreviewRunes),
+			Detail:    view.PreviewText(member.LastItem.Detail, readPreviewRunes),
 		}
 	}
 	return staffView{
@@ -1083,7 +1084,7 @@ func toStaffView(member StaffMember) staffView {
 		ActiveItemID:     member.ActiveItemID,
 		ActiveItemStatus: member.ActiveItemStatus,
 		ActiveSessionID:  member.ActiveSessionID,
-		ActiveBrief:      truncateSummary(member.ActiveBrief, readPreviewRunes),
+		ActiveBrief:      view.PreviewText(member.ActiveBrief, readPreviewRunes),
 		QueuedCount:      member.QueuedCount,
 		Queued:           queued,
 		LastItem:         lastItem,
@@ -1117,8 +1118,8 @@ func toInboxSummaryView(item InboxItemSummary) inboxSummaryView {
 		Model:       item.Model,
 		Effort:      item.Effort,
 		CreatedAt:   formatTimestamp(item.CreatedAt),
-		Detail:      truncateSummary(item.Detail, readPreviewRunes),
-		TextPreview: truncateSummary(item.Text, readPreviewRunes),
+		Detail:      view.PreviewText(item.Detail, readPreviewRunes),
+		TextPreview: view.PreviewText(item.Text, readPreviewRunes),
 	}
 }
 
@@ -1315,7 +1316,7 @@ func UserPrompt(signal Signal, staff []StaffMember, recent []RecentItem) string 
 			if item.Detail != "" {
 				summary = item.Detail
 			}
-			summary = truncateSummary(summary, 140)
+			summary = view.PreviewText(summary, 140)
 			if item.SessionID != 0 {
 				fmt.Fprintf(&b, "- #%d [%s/%s] (session %d): %s\n", item.ID, item.Target, item.Status, item.SessionID, summary)
 			} else {
@@ -1365,7 +1366,7 @@ func writeStaffLine(b *strings.Builder, member StaffMember) {
 	if shown := min(len(member.Queued), promptQueuedMax); shown > 0 {
 		parts := make([]string, 0, shown)
 		for _, item := range member.Queued[:shown] {
-			parts = append(parts, fmt.Sprintf("#%d %q", item.ID, truncateSummary(item.Brief, promptQueuedRunes)))
+			parts = append(parts, fmt.Sprintf("#%d %q", item.ID, view.PreviewText(item.Brief, promptQueuedRunes)))
 		}
 		fmt.Fprintf(b, "  queued: %s", strings.Join(parts, "; "))
 		if extra := member.QueuedCount - shown; extra > 0 {
@@ -1387,10 +1388,10 @@ func writeStaffLine(b *strings.Builder, member StaffMember) {
 		if len(meta) > 0 {
 			fmt.Fprintf(b, " (%s)", strings.Join(meta, ", "))
 		}
-		if brief := truncateSummary(last.Brief, promptBriefRunes); brief != "" {
+		if brief := view.PreviewText(last.Brief, promptBriefRunes); brief != "" {
 			fmt.Fprintf(b, ": %q", brief)
 		}
-		if detail := truncateSummary(last.Detail, promptBriefRunes); detail != "" {
+		if detail := view.PreviewText(last.Detail, promptBriefRunes); detail != "" {
 			fmt.Fprintf(b, " — detail: %q", detail)
 		}
 		b.WriteByte('\n')
@@ -1398,7 +1399,7 @@ func writeStaffLine(b *strings.Builder, member StaffMember) {
 }
 
 func formatStaffActiveDetail(member StaffMember) string {
-	brief := truncateSummary(member.ActiveBrief, promptBriefRunes)
+	brief := view.PreviewText(member.ActiveBrief, promptBriefRunes)
 	var labelParts []string
 	switch member.ActiveKind {
 	case StaffActiveInbox:
@@ -1454,15 +1455,6 @@ func formatActiveInboxRef(id int64, status state.InboxStatus) string {
 		return fmt.Sprintf("inbox #%d %s", id, status)
 	}
 	return fmt.Sprintf("inbox #%d", id)
-}
-
-func truncateSummary(text string, limit int) string {
-	text = strings.Join(strings.Fields(text), " ")
-	runes := []rune(text)
-	if len(runes) <= limit {
-		return text
-	}
-	return string(runes[:limit-1]) + "…"
 }
 
 func falseSchema() *jsonschema.Schema {

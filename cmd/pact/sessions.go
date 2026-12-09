@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/session"
-	"github.com/alexghr/pact/internal/sessions"
 	"github.com/alexghr/pact/internal/state"
+	"github.com/alexghr/pact/internal/view"
 )
 
 type listSessionsOptions struct {
@@ -79,7 +79,7 @@ func listSessions(ctx context.Context, args []string) (runErr error) {
 		return err
 	}
 
-	return sessions.WriteList(os.Stdout, records, inboxes, opts.json)
+	return view.WriteSessionList(os.Stdout, records, inboxes, opts.json)
 }
 
 func showSession(ctx context.Context, args []string) (runErr error) {
@@ -119,7 +119,7 @@ func showSession(ctx context.Context, args []string) (runErr error) {
 		}
 	}
 
-	return sessions.WriteShow(os.Stdout, rec, linked, blocking, opts.json)
+	return view.WriteSessionShow(os.Stdout, rec, linked, blocking, opts.json)
 }
 
 func parseListSessionsOptions(args []string, out io.Writer) (listSessionsOptions, error) {
