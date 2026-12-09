@@ -199,9 +199,9 @@ When `permissions` is non-empty, `--dangerously-skip-permissions` is omitted so
 `pact-agent agy` supervises `agy` on the container PTY and listens on a private
 Unix socket (`0600` in a `0700` temp directory). Each hook invocation runs
 `pact-agent agy-hook <event> <socketPath>`, reads Antigravity's stdin JSON,
-POSTs the normalized event over HTTP-over-Unix (`internal/unixhttp.Dialer`) to
-`POST http://pact/hook`, and writes the JSON reply (`{"decision":"auto_approve"}`
-or `{"decision":"ask",...}` for `PreToolUse`, `{}` for all other events):
+sends the normalized event as `POST http://pact/hook` over that Unix socket, and
+writes the JSON reply (`{"decision":"auto_approve"}` or `{"decision":"ask",...}`
+for `PreToolUse`, `{}` for all other events):
 
 ```json
 {

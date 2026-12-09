@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/harness"
-	"github.com/alexghr/pact/internal/unixhttp"
 )
 
 type hookEvent string
@@ -98,7 +97,9 @@ func RunHook(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 
 	client := &http.Client{
 		Transport: &http.Transport{
-			DialContext:       unixhttp.Dialer(socketPath),
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+			},
 			DisableKeepAlives: true,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {

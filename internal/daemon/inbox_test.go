@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,7 +29,6 @@ import (
 	"github.com/alexghr/pact/internal/hostbridge"
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
-	"github.com/alexghr/pact/internal/unixhttp"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -151,7 +151,14 @@ func startChiefBridge(t *testing.T, ctx context.Context, handler *chief.Handler)
 	var client *http.Client
 	var baseURL string
 	if mounts := bridge.ContainerConfig().ReadOnlyMounts; len(mounts) > 0 {
-		client = &http.Client{Transport: &http.Transport{DialContext: unixhttp.Dialer(mounts[0].Source)}}
+		socketPath := mounts[0].Source
+		client = &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+				},
+			},
+		}
 		baseURL = "http://pact"
 	} else {
 		client = &http.Client{}
