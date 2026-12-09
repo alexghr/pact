@@ -65,7 +65,7 @@ func Serve(ctx context.Context, cfg config.HostConfig, logger *slog.Logger) erro
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	store, err := session.OpenStore(ctx, cfg.DatabasePath)
+	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		return err
 	}
@@ -379,7 +379,7 @@ func serveSetup(ctx context.Context, cfg config.HostConfig, logger *slog.Logger,
 		_ = encoder.Encode(response{Error: "setup must be an interactive standalone request"})
 		return
 	}
-	if err := session.ValidateSetupBackend(req.Setup); err != nil {
+	if err := req.Setup.ValidateSetup(); err != nil {
 		_ = encoder.Encode(response{Error: err.Error()})
 		return
 	}

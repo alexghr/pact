@@ -12,7 +12,6 @@ import (
 
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/harness"
-	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
 )
 
@@ -103,7 +102,7 @@ func TestDaemonStructuredLoggingLifecycleRecoveryAndInbox(t *testing.T) {
 	// Seed an unfinished execution and an inbox item for an unconfigured staff
 	// member to exercise startup recovery and inbox error logging end to end.
 	ctx := t.Context()
-	store, err := session.OpenStore(ctx, cfg.DatabasePath)
+	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +131,7 @@ func TestDaemonStructuredLoggingLifecycleRecoveryAndInbox(t *testing.T) {
 	socket, stop := serveTestDaemonWithLogger(t, cfg, jsonLogger)
 
 	// Wait until the inbox scheduler finishes failing the unconfigured staff item.
-	verifyStore, err := session.OpenStore(ctx, cfg.DatabasePath)
+	verifyStore, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
 	}

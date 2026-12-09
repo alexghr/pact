@@ -201,7 +201,7 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
-	store, err := session.OpenStore(ctx, cfg.DatabasePath)
+	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +444,7 @@ func TestDaemonSetupValidationAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := session.OpenStore(ctx, cfg.DatabasePath)
+	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
 	}

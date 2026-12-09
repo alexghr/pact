@@ -55,7 +55,7 @@ func newInboxTestEnv(t *testing.T, chiefCfg *config.Chief) (string, config.HostC
 			t.Fatal(err)
 		}
 	}
-	store, err := session.OpenStore(t.Context(), cfg.DatabasePath)
+	store, err := state.Open(t.Context(), cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
 	}

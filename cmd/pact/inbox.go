@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/harness"
-	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
 	"github.com/alexghr/pact/internal/view"
 )
@@ -136,7 +135,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	if err != nil {
 		return err
 	}
-	store, err := session.OpenStore(ctx, cfg.DatabasePath)
+	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		return err
 	}

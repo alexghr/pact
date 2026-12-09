@@ -16,7 +16,7 @@ func TestManagedLaunchFailureCanResume(t *testing.T) {
 	// A real unreachable endpoint fails startup before any agent can run.
 	t.Setenv("DOCKER_CONTEXT", "")
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
-	store, err := OpenStore(t.Context(), filepath.Join(os.Getenv("XDG_STATE_HOME"), "pact", "sessions.db"))
+	store, err := state.Open(t.Context(), filepath.Join(os.Getenv("XDG_STATE_HOME"), "pact", "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func TestRecoverExecutionsOutcomes(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
 
 	dbPath := filepath.Join(t.TempDir(), "sessions.db")
-	store, err := OpenStore(ctx, dbPath)
+	store, err := state.Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

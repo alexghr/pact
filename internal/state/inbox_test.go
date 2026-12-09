@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -16,7 +17,8 @@ import (
 
 func TestConcurrentFirstSubmissions(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "store.sqlite")
+	dir := filepath.Join(t.TempDir(), "state", "pact")
+	path := filepath.Join(dir, "store.sqlite")
 	start := make(chan struct{})
 	var submissions sync.WaitGroup
 	for i := range 4 {
@@ -44,6 +46,13 @@ func TestConcurrentFirstSubmissions(t *testing.T) {
 	items, err := store.InboxItems(ctx, InboxFilter{})
 	if err != nil || len(items) != 4 {
 		t.Fatalf("concurrent submissions: %+v, %v", items, err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("store directory is not private: %v", info.Mode())
 	}
 }
 

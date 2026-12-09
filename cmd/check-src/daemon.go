@@ -93,10 +93,8 @@ func (dockerDaemonOnly) Check(src *srcFiles, out io.Writer) (bool, error) {
 					fmt.Fprintf(out, "%s: Docker calls must happen in the daemon (%s.%s)\n", src.Position(call.Pos()), pkg, fn)
 					failed = true
 				case sessionName:
-					if !allowedSessionCall(fn) {
-						fmt.Fprintf(out, "%s: session lifecycle calls must happen in the daemon (%s.%s)\n", src.Position(call.Pos()), pkg, fn)
-						failed = true
-					}
+					fmt.Fprintf(out, "%s: session lifecycle calls must happen in the daemon (%s.%s)\n", src.Position(call.Pos()), pkg, fn)
+					failed = true
 				}
 			}
 
@@ -131,8 +129,4 @@ func selectorCall(call *ast.CallExpr) (string, string, bool) {
 		return "", "", false
 	}
 	return ident.Name, sel.Sel.Name, true
-}
-
-func allowedSessionCall(name string) bool {
-	return name == "OpenStore" || strings.HasPrefix(name, "Validate")
 }

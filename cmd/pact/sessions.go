@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
 	"github.com/alexghr/pact/internal/view"
 )
@@ -58,7 +57,7 @@ func listSessions(ctx context.Context, args []string) (runErr error) {
 		return err
 	}
 
-	store, err := session.OpenStore(ctx, cfg.DatabasePath)
+	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		return err
 	}
@@ -93,7 +92,7 @@ func showSession(ctx context.Context, args []string) (runErr error) {
 		return err
 	}
 
-	store, err := session.OpenStore(ctx, cfg.DatabasePath)
+	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		return err
 	}

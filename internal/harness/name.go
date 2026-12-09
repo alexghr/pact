@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -25,6 +26,18 @@ func (n Name) Valid() bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// ValidateSetup rejects harnesses that do not support pact setup.
+func (n Name) ValidateSetup() error {
+	switch n {
+	case Agy:
+		return nil
+	case Pi:
+		return errors.New("pact setup is currently only supported for agy")
+	default:
+		return fmt.Errorf("unsupported harness %q (expected agy or pi)", n)
 	}
 }
 

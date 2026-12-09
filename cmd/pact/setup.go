@@ -11,7 +11,6 @@ import (
 
 	"github.com/alexghr/pact/internal/daemon"
 	"github.com/alexghr/pact/internal/harness"
-	"github.com/alexghr/pact/internal/session"
 )
 
 type setupOptions struct {
@@ -69,7 +68,7 @@ func parseSetupOptions(args []string, out io.Writer) (setupOptions, error) {
 	}
 
 	opts.harness = harness.Name(rawHarness)
-	if err := session.ValidateSetupBackend(opts.harness); err != nil {
+	if err := opts.harness.ValidateSetup(); err != nil {
 		return opts, err
 	}
 

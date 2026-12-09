@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/mattn/go-sqlite3"
@@ -17,11 +19,15 @@ type Store struct {
 	path string
 }
 
-// Open creates or opens the host catalogue and applies pending migrations.
+// Open creates missing parent directories, opens the host catalogue, and applies pending migrations.
 func Open(ctx context.Context, path string) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("catalogue path is required")
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create store directory: %w", err)
+	}
+
 	options := url.Values{
 		"_journal_mode": {"WAL"},
 		"_foreign_keys": {"on"},

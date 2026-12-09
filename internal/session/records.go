@@ -15,21 +15,13 @@ import (
 	"github.com/alexghr/pact/internal/state"
 )
 
-// ValidateBackend rejects unsupported harnesses before allocating session resources.
-func ValidateBackend(backend harness.Name) error {
-	if !backend.Valid() {
-		return fmt.Errorf("unsupported harness %q (expected agy or pi)", backend)
-	}
-	return nil
-}
-
 // createRecord records resource identities before allocating a managed workspace.
 func createRecord(ctx context.Context, store *state.Store, workspaceRoot string, options Options) (state.Session, error) {
 	if options.Backend == "" {
 		options.Backend = harness.Pi
 	}
-	if err := ValidateBackend(options.Backend); err != nil {
-		return state.Session{}, err
+	if !options.Backend.Valid() {
+		return state.Session{}, fmt.Errorf("unsupported harness %q (expected agy or pi)", options.Backend)
 	}
 	workspace := state.Workspace{Owner: "uid:" + strconv.Itoa(os.Getuid()), Managed: options.Workspace == "", Status: state.WorkspaceReady}
 	var err error
@@ -78,8 +70,8 @@ func restoreRecord(ctx context.Context, store *state.Store, id int64) (state.Ses
 	if err != nil {
 		return state.Session{}, err
 	}
-	if err := ValidateBackend(record.Backend); err != nil {
-		return state.Session{}, err
+	if !record.Backend.Valid() {
+		return state.Session{}, fmt.Errorf("unsupported harness %q (expected agy or pi)", record.Backend)
 	}
 	workspace, err := store.Workspace(ctx, record.WorkspaceID)
 	if err != nil {

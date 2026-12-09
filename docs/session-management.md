@@ -17,8 +17,8 @@ persistent resources. `StartTerminal` owns transient service startup and termina
 execution. Config loading resolves `databasePath`, `workspaceRoot`, and `harnessStateRoot`,
 validates their layout, and validates optional `defaultHarness`.
 `session.New` receives the configured root for managed allocation.
-`session.OpenStore` creates the catalogue parent directory;
-`state.Open` accepts an explicit database path and applies migrations.
+`state.Open` accepts an explicit database path, creates missing catalogue parent
+directories, and applies migrations.
 
 `session.Options` contains the workspace, initial title, backend, model, effort,
 current config path, capabilities, and optional initial prompt. The prompt is
@@ -327,7 +327,8 @@ been removed.
   terminal input and output, and cleanup after execution or daemon cancellation.
 - `internal/state`: SQLite connections, migrations, transactions, and record
   queries/updates for sessions, workspaces, storage, executions, and bindings.
-  It does not inspect paths or manage directories.
+  `state.Open` creates missing catalogue parent directories; it does not inspect
+  or manage workspace directories.
 - `internal/harness`: Pact-owned launch intent, binding and activity/control payloads.
   Native protocol shapes stay inside the backend adapter.
 - `internal/agy`: host setup validation and auth container configuration,
