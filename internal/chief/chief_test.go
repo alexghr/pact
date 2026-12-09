@@ -326,9 +326,9 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 				t.Error("dismiss should not be called after complete")
 				return nil
 			},
-			ListInbox: func(_ context.Context, _ InboxListQuery) ([]InboxItemSummary, error) {
+			ListInbox: func(_ context.Context, _ state.InboxFilter) ([]state.InboxItem, error) {
 				readCalls++
-				return []InboxItemSummary{{ID: 1, Target: state.InboxTargetChief, Source: state.InboxSourceManual, Status: state.InboxStatusCompleted, Detail: completed.Summary}}, nil
+				return []state.InboxItem{{ID: 1, Target: state.InboxTargetChief, Source: state.InboxSourceManual, Status: state.InboxStatusCompleted, Detail: completed.Summary}}, nil
 			},
 		})
 		oversizedSummary, _ := json.Marshal(map[string]string{"summary": strings.Repeat("a", maxSummaryBytes+1)})
@@ -396,7 +396,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 
 	t.Run("read-only tools allowed before and after write commit and reject after close", func(t *testing.T) {
 		var listStaffCalls, listInboxCalls, getItemCalls int
-		var gotQuery InboxListQuery
+		var gotFilter state.InboxFilter
 		h := NewHandler(Actions{
 			Staff: []string{"bob", "lexy"},
 			ListStaff: func(_ context.Context) ([]StaffMember, error) {
@@ -406,17 +406,15 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 					{Name: "lexy", Harness: "agy", Busy: true, Unconfirmed: true, ActiveSessionID: 5, ActiveBrief: "unconfirmed previous stop"},
 				}, nil
 			},
-			ListInbox: func(_ context.Context, query InboxListQuery) ([]InboxItemSummary, error) {
+			ListInbox: func(_ context.Context, filter state.InboxFilter) ([]state.InboxItem, error) {
 				listInboxCalls++
-				gotQuery = query
-				return []InboxItemSummary{{ID: 8, ParentID: 7, Target: "bob", Source: "chief", Status: "queued", Text: "Task A"}}, nil
+				gotFilter = filter
+				return []state.InboxItem{{ID: 8, ParentID: 7, Target: "bob", Source: "chief", Status: "queued", Text: "Task A"}}, nil
 			},
-			GetInboxItem: func(_ context.Context, id int64) (InboxItemDetail, error) {
+			GetInboxItem: func(_ context.Context, id int64) (state.InboxItem, []state.InboxItem, error) {
 				getItemCalls++
-				return InboxItemDetail{
-					Item:     InboxItemSummary{ID: id, Target: "chief", Source: "manual", Status: "completed", Text: "Parent", Detail: "Split"},
-					Children: []InboxItemSummary{{ID: 11, ParentID: id, Target: "bob", Source: "chief", Status: "queued", Text: "Child"}},
-				}, nil
+				return state.InboxItem{ID: id, Target: "chief", Source: "manual", Status: "completed", Text: "Parent", Detail: "Split"},
+					[]state.InboxItem{{ID: 11, ParentID: id, Target: "bob", Source: "chief", Status: "queued", Text: "Child"}}, nil
 			},
 			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
 				return []CreatedItem{{ID: 11, Target: "bob"}}, nil
@@ -449,8 +447,9 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 
 		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_inbox","arguments":{"target":"bob","status":"queued","parentId":7,"limit":10}}}`))
-		if resp.Result.IsError || h.Decided() || gotQuery != (InboxListQuery{Target: "bob", Status: "queued", ParentID: 7, Limit: 10}) {
-			t.Fatalf("list_inbox = %+v query=%+v decided=%v", resp, gotQuery, h.Decided())
+		wantFilter := state.InboxFilter{Target: "bob", Statuses: []state.InboxStatus{state.InboxStatusQueued}, ParentID: 7, Limit: 10}
+		if resp.Result.IsError || h.Decided() || !reflect.DeepEqual(gotFilter, wantFilter) {
+			t.Fatalf("list_inbox = %+v filter=%+v decided=%v", resp, gotFilter, h.Decided())
 		}
 		assertStructuredContentParity(t, resp)
 
@@ -585,9 +584,9 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 				t.Error("dismiss should not be called")
 				return nil
 			},
-			ListInbox: func(_ context.Context, _ InboxListQuery) ([]InboxItemSummary, error) {
+			ListInbox: func(_ context.Context, _ state.InboxFilter) ([]state.InboxItem, error) {
 				listInboxCalls.Add(1)
-				return []InboxItemSummary{{ID: 1, Target: "chief", Source: "manual", Status: "running", Text: "Active"}}, nil
+				return []state.InboxItem{{ID: 1, Target: "chief", Source: "manual", Status: "running", Text: "Active"}}, nil
 			},
 			ListStaff: func(_ context.Context) ([]StaffMember, error) {
 				close(readEntered)
@@ -716,7 +715,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			t.Fatalf("tools/list missing dispatch: %+v", listed)
 		}
 		tasksSchema := listed.Result.Tools[dispatchIdx].InputSchema.Properties["tasks"]
-		if tasksSchema.MaxItems != DefaultMaxDispatchesPerTurn ||
+		if tasksSchema.MaxItems != 3 ||
 			strings.Join(tasksSchema.Items.Required, ",") != "staff,brief" ||
 			strings.Join(tasksSchema.Items.Properties["staff"].Enum, ",") != "bob,lexy" ||
 			strings.Join(tasksSchema.Items.Properties["harness"].Enum, ",") != "pi,agy" {
@@ -811,7 +810,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 					Harness:     harness.Agy,
 				},
 			},
-			[]RecentItem{
+			[]state.InboxItem{
 				{ID: 8, Target: "bob", Status: state.InboxStatusQueued, Text: "Refactor Foo config"},
 			},
 		)

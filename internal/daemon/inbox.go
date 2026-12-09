@@ -340,46 +340,17 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			if err != nil {
 				return nil, fmt.Errorf("reload host config: %w", err)
 			}
-			if freshCfg.Chief == nil {
-				return nil, errors.New("chief is no longer configured")
-			}
-			freshMaxDispatches := freshCfg.Chief.EffectiveMaxDispatchesPerTurn()
-			freshMaxHuman := freshCfg.Chief.EffectiveMaxHumanMessagesPerTurn()
-			if len(req.Tasks) == 0 {
-				return nil, errors.New("dispatch requires at least one task")
-			}
-			if len(req.Tasks) > freshMaxDispatches {
-				return nil, fmt.Errorf("too many tasks in one turn: requested %d, limit is %d (chief.maxDispatchesPerTurn); consolidate tasks or ask the human operator", len(req.Tasks), freshMaxDispatches)
-			}
-			if len(req.HumanMessages) > freshMaxHuman {
-				return nil, fmt.Errorf("too many humanMessages in one turn: requested %d, limit is %d (chief.maxHumanMessagesPerTurn); combine into fewer messages", len(req.HumanMessages), freshMaxHuman)
+			if err := req.ValidatePolicy(freshCfg); err != nil {
+				return nil, err
 			}
 
-			freshStaffNames := slices.Sorted(maps.Keys(freshCfg.Staff))
 			children := make([]state.EnqueueInboxItem, 0, len(req.Tasks)+len(req.HumanMessages))
 			created := make([]chief.CreatedItem, 0, len(req.Tasks)+len(req.HumanMessages))
-			var wakeStaff, wakeWorker bool
 
 			for i, task := range req.Tasks {
-				var target string
-				if len(freshStaffNames) == 0 {
-					if task.Staff != "" {
-						return nil, fmt.Errorf("task %d: staff is not configured; omit the staff parameter", i+1)
-					}
+				target := task.Staff
+				if target == "" {
 					target = state.InboxTargetWorker
-					wakeWorker = true
-				} else {
-					if task.Staff == "" {
-						return nil, fmt.Errorf("task %d: dispatch requires staff (available: %s)", i+1, strings.Join(freshStaffNames, ", "))
-					}
-					if strings.EqualFold(task.Staff, state.InboxTargetChief) {
-						return nil, fmt.Errorf("task %d: target %q is forbidden (no recursive fan-out)", i+1, task.Staff)
-					}
-					if _, ok := freshCfg.Staff[task.Staff]; !ok {
-						return nil, fmt.Errorf("task %d: unknown staff %q (available: %s)", i+1, task.Staff, strings.Join(freshStaffNames, ", "))
-					}
-					target = task.Staff
-					wakeStaff = true
 				}
 
 				backend, model, effort, err := freshCfg.ResolveTargetSettings(target, task.Harness, task.Model, task.Effort)
@@ -429,10 +400,9 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			for i, id := range res.ChildIDs {
 				created[i].ID = id
 			}
-			if wakeStaff {
+			if len(freshCfg.Staff) > 0 {
 				signalWake(s.wakeStaff)
-			}
-			if wakeWorker {
+			} else {
 				signalWake(s.wakeWorker)
 			}
 			s.log().Info("chief decision recorded",
@@ -557,60 +527,34 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			freshNames := slices.Sorted(maps.Keys(freshCfg.Staff))
 			return s.buildStaffRoster(callCtx, freshCfg, freshNames, defaultBackend)
 		},
-		ListInbox: func(callCtx context.Context, query chief.InboxListQuery) ([]chief.InboxItemSummary, error) {
+		ListInbox: func(callCtx context.Context, filter state.InboxFilter) ([]state.InboxItem, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			if err := callCtx.Err(); err != nil {
 				return nil, err
 			}
-			if query.Target != "" && !state.IsValidInboxTarget(query.Target) {
-				return nil, fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", query.Target)
+			if filter.Target != "" && !state.IsValidInboxTarget(filter.Target) {
+				return nil, fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", filter.Target)
 			}
-			filter := state.InboxFilter{
-				Target:   query.Target,
-				ParentID: query.ParentID,
-				Limit:    query.Limit,
-			}
-			if query.Status != "" {
-				filter.Statuses = []state.InboxStatus{query.Status}
-			}
-			items, err := s.store.InboxItems(callCtx, filter)
-			if err != nil {
-				return nil, err
-			}
-			out := make([]chief.InboxItemSummary, 0, len(items))
-			for _, entry := range items {
-				out = append(out, toChiefInboxSummary(entry))
-			}
-			return out, nil
+			return s.store.InboxItems(callCtx, filter)
 		},
-		GetInboxItem: func(callCtx context.Context, id int64) (chief.InboxItemDetail, error) {
+		GetInboxItem: func(callCtx context.Context, id int64) (state.InboxItem, []state.InboxItem, error) {
 			if err := ctx.Err(); err != nil {
-				return chief.InboxItemDetail{}, err
+				return state.InboxItem{}, nil, err
 			}
 			if err := callCtx.Err(); err != nil {
-				return chief.InboxItemDetail{}, err
+				return state.InboxItem{}, nil, err
 			}
 			got, err := s.store.InboxItem(callCtx, id)
 			if errors.Is(err, sql.ErrNoRows) {
-				return chief.InboxItemDetail{}, fmt.Errorf("inbox item #%d not found", id)
+				return state.InboxItem{}, nil, fmt.Errorf("inbox item #%d not found", id)
 			}
 			if err != nil {
-				return chief.InboxItemDetail{}, err
+				return state.InboxItem{}, nil, err
 			}
 			children, err := s.store.InboxChildren(callCtx, id)
-			if err != nil {
-				return chief.InboxItemDetail{}, err
-			}
-			childSummaries := make([]chief.InboxItemSummary, 0, len(children))
-			for _, child := range children {
-				childSummaries = append(childSummaries, toChiefInboxSummary(child))
-			}
-			return chief.InboxItemDetail{
-				Item:     toChiefInboxSummary(got),
-				Children: childSummaries,
-			}, nil
+			return got, children, err
 		},
 		ListWakeups: func(callCtx context.Context, status state.WakeupStatus, limit int) ([]state.ChiefWakeup, error) {
 			if err := ctx.Err(); err != nil {
@@ -974,24 +918,7 @@ func summarizeDispatch(tasks []chief.DispatchTask, humanMessages []chief.HumanMe
 	return summary
 }
 
-func toChiefInboxSummary(item state.InboxItem) chief.InboxItemSummary {
-	return chief.InboxItemSummary{
-		ID:        item.ID,
-		ParentID:  item.ParentID,
-		Target:    item.Target,
-		Source:    item.Source,
-		Status:    item.Status,
-		SessionID: item.SessionID,
-		Harness:   item.Harness,
-		Model:     item.Model,
-		Effort:    item.Effort,
-		CreatedAt: item.CreatedAt,
-		Detail:    item.Detail,
-		Text:      item.Text,
-	}
-}
-
-func recentInboxContext(ctx context.Context, store *state.Store, log *slog.Logger, excludeID int64, limit int) []chief.RecentItem {
+func recentInboxContext(ctx context.Context, store *state.Store, log *slog.Logger, excludeID int64, limit int) []state.InboxItem {
 	items, err := store.InboxItems(ctx, state.InboxFilter{Limit: limit + 1})
 	if err != nil {
 		if ctx.Err() == nil {
@@ -999,26 +926,10 @@ func recentInboxContext(ctx context.Context, store *state.Store, log *slog.Logge
 		}
 		return nil
 	}
-	recent := make([]chief.RecentItem, 0, min(len(items), limit))
-	for _, item := range items {
-		if len(recent) >= limit {
-			break
-		}
-		if item.ID == excludeID {
-			continue
-		}
-		recent = append(recent, chief.RecentItem{
-			ID:        item.ID,
-			ParentID:  item.ParentID,
-			Target:    item.Target,
-			Source:    item.Source,
-			Status:    item.Status,
-			SessionID: item.SessionID,
-			Detail:    item.Detail,
-			Text:      item.Text,
-		})
-	}
-	return recent
+	items = slices.DeleteFunc(items, func(item state.InboxItem) bool {
+		return item.ID == excludeID
+	})
+	return items[:min(len(items), limit)]
 }
 
 func signalWake(ch chan struct{}) {

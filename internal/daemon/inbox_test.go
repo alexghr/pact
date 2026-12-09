@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1576,7 +1577,7 @@ func TestRecentInboxContextNewestFirst(t *testing.T) {
 	}
 }
 
-func TestChiefMultiDispatchAndFreshConfigCapsOverHostBridge(t *testing.T) {
+func TestChiefMultiDispatchAndFreshConfigOverHostBridge(t *testing.T) {
 	ctx := t.Context()
 	base := t.TempDir()
 	chiefWorkspace := filepath.Join(base, "chief")
@@ -1639,7 +1640,7 @@ func TestChiefMultiDispatchAndFreshConfigCapsOverHostBridge(t *testing.T) {
 		t.Fatalf("list_staff before commit = %q, err=%v decided=%v", staffBody, err, handler.Decided())
 	}
 
-	// Host config lowered mid-triage (maxDispatchesPerTurn: 2) rejects a 3-task commit with zero children.
+	// Requests that still match the advertised schema must satisfy the reloaded policy.
 	updatedCfg := cfg
 	updatedCfg.Chief.MaxDispatchesPerTurn = new(2)
 	writeHostConfig(t, configPath, updatedCfg)
@@ -1657,6 +1658,24 @@ func TestChiefMultiDispatchAndFreshConfigCapsOverHostBridge(t *testing.T) {
 	}
 	if children, err := store.InboxChildren(ctx, parent.ID); err != nil || len(children) != 0 {
 		t.Fatalf("children created on rejected over-cap dispatch: %+v, %v", children, err)
+	}
+
+	updatedCfg.Staff = maps.Clone(cfg.Staff)
+	delete(updatedCfg.Staff, "sam")
+	writeHostConfig(t, configPath, updatedCfg)
+
+	removedStaffBody, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"tasks": []map[string]any{
+			{"staff": "bob", "brief": "Task 1"},
+			{"staff": "sam", "brief": "Task 2"},
+		},
+	})
+	if err != nil || !strings.Contains(removedStaffBody, `"isError":true`) ||
+		!strings.Contains(removedStaffBody, "unknown staff") || handler.Decided() {
+		t.Fatalf("dispatch to removed staff = %q, err=%v decided=%v", removedStaffBody, err, handler.Decided())
+	}
+	if children, err := store.InboxChildren(ctx, parent.ID); err != nil || len(children) != 0 {
+		t.Fatalf("children created on dispatch to removed staff: %+v, %v", children, err)
 	}
 
 	// Valid multi-dispatch + human note commits atomically, returns child IDs, wakes staff only.

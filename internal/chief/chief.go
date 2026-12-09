@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/state"
 	"github.com/alexghr/pact/internal/view"
@@ -31,10 +33,8 @@ type StaffActiveKind string
 const (
 	MCPServerName = "pact_chief"
 
-	DefaultMaxDispatchesPerTurn    = 3
-	DefaultMaxHumanMessagesPerTurn = 1
-	MaxWakeupsPerTurn              = 1
-	MaxWakeupCancelsPerTurn        = 5
+	MaxWakeupsPerTurn       = 1
+	MaxWakeupCancelsPerTurn = 5
 
 	DefaultListInboxLimit   = 20
 	MaxListInboxLimit       = 50
@@ -215,44 +215,6 @@ type Signal struct {
 	Wakeup    *state.ChiefWakeup
 }
 
-type RecentItem struct {
-	ID        int64
-	ParentID  int64
-	Target    string
-	Source    state.InboxSource
-	Status    state.InboxStatus
-	SessionID int64
-	Detail    string
-	Text      string
-}
-
-type InboxListQuery struct {
-	Target   string
-	Status   state.InboxStatus
-	ParentID int64
-	Limit    int
-}
-
-type InboxItemSummary struct {
-	ID        int64
-	ParentID  int64
-	Target    string
-	Source    state.InboxSource
-	Status    state.InboxStatus
-	SessionID int64
-	Harness   harness.Name
-	Model     string
-	Effort    string
-	CreatedAt int64
-	Detail    string
-	Text      string
-}
-
-type InboxItemDetail struct {
-	Item     InboxItemSummary
-	Children []InboxItemSummary
-}
-
 type Actions struct {
 	Staff                   []string
 	MaxDispatchesPerTurn    int
@@ -263,8 +225,8 @@ type Actions struct {
 	Dismiss                 func(ctx context.Context, req DismissRequest) error
 	NeedsHumanInput         func(ctx context.Context, req NeedsHumanInputRequest) (int64, error)
 	ListStaff               func(ctx context.Context) ([]StaffMember, error)
-	ListInbox               func(ctx context.Context, query InboxListQuery) ([]InboxItemSummary, error)
-	GetInboxItem            func(ctx context.Context, id int64) (InboxItemDetail, error)
+	ListInbox               func(ctx context.Context, filter state.InboxFilter) ([]state.InboxItem, error)
+	GetInboxItem            func(ctx context.Context, id int64) (state.InboxItem, []state.InboxItem, error)
 	ListWakeups             func(ctx context.Context, status state.WakeupStatus, limit int) ([]state.ChiefWakeup, error)
 }
 
@@ -302,11 +264,11 @@ func NewHandler(actions Actions) *Handler {
 	}
 	maxDispatches := actions.MaxDispatchesPerTurn
 	if maxDispatches <= 0 {
-		maxDispatches = DefaultMaxDispatchesPerTurn
+		maxDispatches = config.DefaultChiefMaxDispatchesPerTurn
 	}
 	maxHumanMessages := actions.MaxHumanMessagesPerTurn
 	if maxHumanMessages <= 0 {
-		maxHumanMessages = DefaultMaxHumanMessagesPerTurn
+		maxHumanMessages = config.DefaultChiefMaxHumanMessagesPerTurn
 	}
 
 	h := &Handler{
@@ -509,11 +471,11 @@ func (h *Handler) registerTools(server *mcp.Server) {
 }
 
 type dispatchTaskInput struct {
-	Staff   *string `json:"staff,omitempty"`
-	Harness string  `json:"harness,omitempty"`
-	Model   string  `json:"model,omitempty"`
-	Effort  string  `json:"effort,omitempty"`
-	Brief   string  `json:"brief"`
+	Staff   string `json:"staff,omitempty"`
+	Harness string `json:"harness,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Effort  string `json:"effort,omitempty"`
+	Brief   string `json:"brief"`
 }
 
 type dispatchHumanMessageInput struct {
@@ -528,7 +490,7 @@ type dispatchInput struct {
 }
 
 func (h *Handler) handleDispatch(ctx context.Context, _ *mcp.CallToolRequest, raw dispatchInput) (*mcp.CallToolResult, any, error) {
-	input, err := h.validateDispatchInput(raw)
+	input, err := parseDispatchInput(raw)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -545,17 +507,8 @@ func (h *Handler) handleDispatch(ctx context.Context, _ *mcp.CallToolRequest, ra
 	})
 }
 
-func (h *Handler) validateDispatchInput(raw dispatchInput) (DispatchRequest, error) {
-	if len(raw.Tasks) == 0 {
-		return DispatchRequest{}, errors.New("dispatch requires at least one task in tasks")
-	}
-	if len(raw.Tasks) > h.maxDispatches {
-		return DispatchRequest{}, fmt.Errorf("too many tasks in one turn: requested %d, limit is %d; consolidate tasks or ask the human operator", len(raw.Tasks), h.maxDispatches)
-	}
-	if len(raw.HumanMessages) > h.maxHumanMessages {
-		return DispatchRequest{}, fmt.Errorf("too many humanMessages in one turn: requested %d, limit is %d; combine into fewer messages", len(raw.HumanMessages), h.maxHumanMessages)
-	}
-
+// The MCP schema already checks caps and staff against the advertised policy.
+func parseDispatchInput(raw dispatchInput) (DispatchRequest, error) {
 	summary := strings.TrimSpace(raw.Summary)
 	if !utf8.ValidString(summary) {
 		return DispatchRequest{}, errors.New("dispatch summary must be valid UTF-8")
@@ -575,26 +528,11 @@ func (h *Handler) validateDispatchInput(raw dispatchInput) (DispatchRequest, err
 			}
 		}
 		task := DispatchTask{
+			Staff:   strings.TrimSpace(item.Staff),
 			Harness: harnessName,
 			Model:   strings.TrimSpace(item.Model),
 			Effort:  strings.TrimSpace(item.Effort),
 			Brief:   strings.TrimSpace(item.Brief),
-		}
-		if len(h.actions.Staff) == 0 {
-			if item.Staff != nil {
-				return DispatchRequest{}, fmt.Errorf("task %d: staff is not configured; omit the staff parameter", i+1)
-			}
-		} else {
-			if item.Staff == nil || strings.TrimSpace(*item.Staff) == "" {
-				return DispatchRequest{}, fmt.Errorf("task %d: dispatch requires staff (available: %s)", i+1, strings.Join(h.actions.Staff, ", "))
-			}
-			task.Staff = strings.TrimSpace(*item.Staff)
-			if strings.EqualFold(task.Staff, state.InboxTargetChief) {
-				return DispatchRequest{}, fmt.Errorf("task %d: target %q is forbidden (no recursive fan-out)", i+1, task.Staff)
-			}
-			if !slices.Contains(h.actions.Staff, task.Staff) {
-				return DispatchRequest{}, fmt.Errorf("task %d: unknown staff %q (available: %s)", i+1, task.Staff, strings.Join(h.actions.Staff, ", "))
-			}
 		}
 		if task.Brief == "" || !utf8.ValidString(task.Brief) {
 			return DispatchRequest{}, fmt.Errorf("task %d: dispatch requires a nonempty UTF-8 brief", i+1)
@@ -633,6 +571,42 @@ func (h *Handler) validateDispatchInput(raw dispatchInput) (DispatchRequest, err
 		HumanMessages: messages,
 		Summary:       summary,
 	}, nil
+}
+
+// ValidatePolicy checks the dispatch against the config reloaded for this commit.
+func (req DispatchRequest) ValidatePolicy(cfg config.HostConfig) error {
+	if cfg.Chief == nil {
+		return errors.New("chief is no longer configured")
+	}
+	if len(req.Tasks) == 0 {
+		return errors.New("dispatch requires at least one task")
+	}
+	if limit := cfg.Chief.EffectiveMaxDispatchesPerTurn(); len(req.Tasks) > limit {
+		return fmt.Errorf("too many tasks in one turn: requested %d, limit is %d (chief.maxDispatchesPerTurn); consolidate tasks or ask the human operator", len(req.Tasks), limit)
+	}
+	if limit := cfg.Chief.EffectiveMaxHumanMessagesPerTurn(); len(req.HumanMessages) > limit {
+		return fmt.Errorf("too many humanMessages in one turn: requested %d, limit is %d (chief.maxHumanMessagesPerTurn); combine into fewer messages", len(req.HumanMessages), limit)
+	}
+
+	for i, task := range req.Tasks {
+		staff := task.Staff
+		if len(cfg.Staff) == 0 {
+			if staff != "" {
+				return fmt.Errorf("task %d: staff is not configured; omit the staff parameter", i+1)
+			}
+			continue
+		}
+		if staff == "" {
+			return fmt.Errorf("task %d: dispatch requires staff (available: %s)", i+1, strings.Join(slices.Sorted(maps.Keys(cfg.Staff)), ", "))
+		}
+		if strings.EqualFold(staff, state.InboxTargetChief) {
+			return fmt.Errorf("task %d: target %q is forbidden (no recursive fan-out)", i+1, staff)
+		}
+		if _, ok := cfg.Staff[staff]; !ok {
+			return fmt.Errorf("task %d: unknown staff %q (available: %s)", i+1, staff, strings.Join(slices.Sorted(maps.Keys(cfg.Staff)), ", "))
+		}
+	}
+	return nil
 }
 
 type completeInput struct {
@@ -816,14 +790,16 @@ func (h *Handler) handleListInbox(ctx context.Context, _ *mcp.CallToolRequest, r
 		return nil, listInboxOutput{}, errors.New("list_inbox action is unavailable")
 	}
 
-	query := InboxListQuery{
+	filter := state.InboxFilter{
 		Target:   strings.TrimSpace(raw.Target),
-		Status:   status,
 		ParentID: parentID,
 		Limit:    limit,
 	}
+	if status != "" {
+		filter.Statuses = []state.InboxStatus{status}
+	}
 	out, err := runReadTool(h, ctx, func(ctx context.Context) (listInboxOutput, error) {
-		items, err := h.actions.ListInbox(ctx, query)
+		items, err := h.actions.ListInbox(ctx, filter)
 		if err != nil {
 			return listInboxOutput{}, err
 		}
@@ -865,28 +841,28 @@ func (h *Handler) handleGetInboxItem(ctx context.Context, _ *mcp.CallToolRequest
 	}
 
 	out, err := runReadTool(h, ctx, func(ctx context.Context) (inboxItemDetailView, error) {
-		detail, err := h.actions.GetInboxItem(ctx, raw.ID)
+		item, children, err := h.actions.GetInboxItem(ctx, raw.ID)
 		if err != nil {
 			return inboxItemDetailView{}, err
 		}
-		children := make([]inboxSummaryView, 0, len(detail.Children))
-		for _, child := range detail.Children {
-			children = append(children, toInboxSummaryView(child))
+		views := make([]inboxSummaryView, 0, len(children))
+		for _, child := range children {
+			views = append(views, toInboxSummaryView(child))
 		}
 		return inboxItemDetailView{
-			ID:        detail.Item.ID,
-			ParentID:  detail.Item.ParentID,
-			Target:    detail.Item.Target,
-			Source:    detail.Item.Source,
-			Status:    detail.Item.Status,
-			SessionID: detail.Item.SessionID,
-			Harness:   detail.Item.Harness,
-			Model:     detail.Item.Model,
-			Effort:    detail.Item.Effort,
-			CreatedAt: formatTimestamp(detail.Item.CreatedAt),
-			Text:      detail.Item.Text,
-			Detail:    detail.Item.Detail,
-			Children:  children,
+			ID:        item.ID,
+			ParentID:  item.ParentID,
+			Target:    item.Target,
+			Source:    item.Source,
+			Status:    item.Status,
+			SessionID: item.SessionID,
+			Harness:   item.Harness,
+			Model:     item.Model,
+			Effort:    item.Effort,
+			CreatedAt: formatTimestamp(item.CreatedAt),
+			Text:      item.Text,
+			Detail:    item.Detail,
+			Children:  views,
 		}, nil
 	})
 	return nil, out, err
@@ -1106,7 +1082,7 @@ type inboxSummaryView struct {
 	TextPreview string            `json:"textPreview"`
 }
 
-func toInboxSummaryView(item InboxItemSummary) inboxSummaryView {
+func toInboxSummaryView(item state.InboxItem) inboxSummaryView {
 	return inboxSummaryView{
 		ID:          item.ID,
 		ParentID:    item.ParentID,
@@ -1228,10 +1204,10 @@ func SystemPrompt(customPrompt string, defaultHarness harness.Name, hasStaff boo
 		defaultHarness = harness.Pi
 	}
 	if maxDispatches <= 0 {
-		maxDispatches = DefaultMaxDispatchesPerTurn
+		maxDispatches = config.DefaultChiefMaxDispatchesPerTurn
 	}
 	if maxHumanMessages <= 0 {
-		maxHumanMessages = DefaultMaxHumanMessagesPerTurn
+		maxHumanMessages = config.DefaultChiefMaxHumanMessagesPerTurn
 	}
 
 	var b strings.Builder
@@ -1270,7 +1246,7 @@ func SystemPrompt(customPrompt string, defaultHarness harness.Name, hasStaff boo
 	return b.String()
 }
 
-func UserPrompt(signal Signal, staff []StaffMember, recent []RecentItem) string {
+func UserPrompt(signal Signal, staff []StaffMember, recent []state.InboxItem) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Triage inbox item #%d.\n", signal.ID)
 	if signal.ParentID != 0 {
