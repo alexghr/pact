@@ -23,10 +23,6 @@ func TestSessionInboxesBatchAndLineage(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	store := openStore(t)
 
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
-
 	// Empty / non-positive lookup.
 	empty, err := store.SessionInboxes(ctx, []int64{0, -5})
 	if err != nil || len(empty) != 0 {
@@ -47,7 +43,7 @@ func TestSessionInboxesBatchAndLineage(t *testing.T) {
 	}
 	chiefSess := createLinkedInboxSession(t, store, t.TempDir(), "Chief triage item", rootID)
 
-	// 3. Chief dispatches staff child -> Cleo session; child fails and is retried -> multi-hop retry session.
+	// 3. Chief dispatches staff child -> Cleo session; operator follows up on child -> multi-hop session.
 	childIDs, err := store.CompleteInboxAndEnqueueMany(ctx, rootID, "dispatched to cleo", []EnqueueInboxItem{
 		{Target: "cleo", Source: InboxSourceChief, Text: "Investigate webhook retry loop in billing service"},
 	})
@@ -69,15 +65,20 @@ func TestSessionInboxesBatchAndLineage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	retried, err := store.RetryInbox(ctx, childID)
+	followUpID, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
+		ParentID: childID,
+		Target:   "cleo",
+		Source:   InboxSourceManual,
+		Text:     "Follow up on webhook retry loop",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	claimedRetry, ok, err := store.ClaimInbox(ctx, "cleo")
-	if err != nil || !ok || claimedRetry.ID != retried.ID {
-		t.Fatalf("claim retry = (%+v, %v, %v)", claimedRetry, ok, err)
+	claimedFollowUp, ok, err := store.ClaimInbox(ctx, "cleo")
+	if err != nil || !ok || claimedFollowUp.ID != followUpID {
+		t.Fatalf("claim follow-up = (%+v, %v, %v)", claimedFollowUp, ok, err)
 	}
-	retrySess := createLinkedInboxSession(t, store, t.TempDir(), "Staff cleo retry", retried.ID)
+	retrySess := createLinkedInboxSession(t, store, t.TempDir(), "Staff cleo follow-up", followUpID)
 
 	// 4. Multiple inbox items referencing different executions of one session -> highest item ID wins.
 	tieItem1, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "worker", Source: InboxSourceManual, Text: "First task"})
@@ -131,10 +132,10 @@ func TestSessionInboxesBatchAndLineage(t *testing.T) {
 		t.Fatalf("child session root = %+v, want root #%d", childInfo.Root, rootID)
 	}
 
-	// Multi-hop retry session walks retry -> child -> original root.
+	// Multi-hop follow-up session walks follow-up -> child -> original root.
 	retryInfo, ok := got[retrySess.ID]
-	if !ok || retryInfo.ID != retried.ID || retryInfo.ParentID != childID || retryInfo.Source != InboxSourceRetry {
-		t.Fatalf("retry session inbox = (%+v, %v)", retryInfo, ok)
+	if !ok || retryInfo.ID != followUpID || retryInfo.ParentID != childID || retryInfo.Source != InboxSourceManual {
+		t.Fatalf("follow-up session inbox = (%+v, %v)", retryInfo, ok)
 	}
 	if retryInfo.Root == nil || retryInfo.Root.ID != rootID || retryInfo.Root.Text != "Customers report duplicate billing webhooks" {
 		t.Fatalf("retry session root = %+v, want root #%d", retryInfo.Root, rootID)

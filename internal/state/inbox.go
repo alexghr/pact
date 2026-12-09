@@ -97,16 +97,6 @@ func (s InboxStatus) IsTerminal() bool {
 	}
 }
 
-// IsRetryable reports whether an inbox item in status s can be retried.
-func (s InboxStatus) IsRetryable() bool {
-	switch s {
-	case InboxStatusFailed, InboxStatusInterrupted, InboxStatusDismissed:
-		return true
-	default:
-		return false
-	}
-}
-
 // ParseInboxStatus trims whitespace and matches a raw inbox status case-insensitively.
 func ParseInboxStatus(raw string) (InboxStatus, error) {
 	switch InboxStatus(strings.ToLower(strings.TrimSpace(raw))) {
@@ -154,12 +144,6 @@ type InboxFilter struct {
 	Limit    int
 }
 
-type InboxSchedulerStatus struct {
-	Enabled bool `json:"enabled"`
-	Running int  `json:"running"`
-	Queued  int  `json:"queued"`
-}
-
 type EnqueueInboxItem struct {
 	ParentID   int64
 	Target     string
@@ -180,9 +164,8 @@ const inboxQuery = `
 	LEFT JOIN executions x ON x.id = i.execution_id`
 
 const nextInboxForTarget = `
-	SELECT i.id FROM inbox_scheduler s CROSS JOIN inbox_items i
-	WHERE s.singleton = 1 AND s.enabled
-	  AND i.target = ?
+	SELECT i.id FROM inbox_items i
+	WHERE i.target = ?
 	  AND i.status = 'queued'
 	  AND NOT EXISTS (
 	    SELECT 1 FROM inbox_items r
@@ -256,6 +239,9 @@ func isClaimableTarget(target string) bool {
 }
 
 func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
+	if item.ParentID < 0 {
+		return EnqueueInboxItem{}, errors.New("parent ID must not be negative")
+	}
 	if strings.TrimSpace(item.Text) == "" || !utf8.ValidString(item.Text) {
 		return EnqueueInboxItem{}, errors.New("inbox item text must be nonempty and valid UTF-8")
 	}
@@ -361,25 +347,8 @@ func (s *Store) InboxChildren(ctx context.Context, parentID int64) ([]InboxItem,
 	return items, rows.Err()
 }
 
-func (s *Store) InboxStatus(ctx context.Context) (InboxSchedulerStatus, error) {
-	var status InboxSchedulerStatus
-	err := s.db.QueryRowContext(ctx, `
-		SELECT enabled,
-		       (SELECT COUNT(*) FROM inbox_items WHERE status = 'running'),
-		       (SELECT COUNT(*) FROM inbox_items WHERE status = 'queued')
-		FROM inbox_scheduler
-	`).Scan(&status.Enabled, &status.Running, &status.Queued)
-	return status, err
-}
-
-// SetInboxEnabled enables or pauses target schedulers without altering running items.
-func (s *Store) SetInboxEnabled(ctx context.Context, enabled bool) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE inbox_scheduler SET enabled = ?", enabled)
-	return err
-}
-
-// HasQueuedInbox reports whether target has a claimable queued item (the
-// scheduler is enabled and no item for target is currently running).
+// HasQueuedInbox reports whether target has a claimable queued item (no item
+// for target is currently running).
 func (s *Store) HasQueuedInbox(ctx context.Context, target string) (bool, error) {
 	if !isClaimableTarget(target) {
 		return false, fmt.Errorf("target %q cannot be claimed by a scheduler", target)
@@ -405,15 +374,13 @@ func (s *Store) HasRunningInbox(ctx context.Context, target string) (bool, error
 }
 
 // QueuedStaffTargets returns distinct named staff targets that currently have
-// a claimable queued item (scheduler enabled and no running item for that
-// target), ordered by their oldest queued item ID.
+// a claimable queued item (no running item for that target), ordered by their
+// oldest queued item ID.
 func (s *Store) QueuedStaffTargets(ctx context.Context) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT i.target
-		FROM inbox_scheduler s
-		CROSS JOIN inbox_items i
-		WHERE s.singleton = 1 AND s.enabled
-		  AND i.target NOT IN (?, ?, ?)
+		FROM inbox_items i
+		WHERE i.target NOT IN (?, ?, ?)
 		  AND i.status = 'queued'
 		  AND NOT EXISTS (
 		    SELECT 1 FROM inbox_items r
@@ -462,8 +429,8 @@ func (s *Store) ActiveStaffInboxItems(ctx context.Context) ([]InboxItem, error) 
 	return items, rows.Err()
 }
 
-// ClaimInbox transitions the oldest queued item for target to running when the
-// scheduler is enabled and no other item for target is currently running.
+// ClaimInbox transitions the oldest queued item for target to running when no
+// other item for target is currently running.
 func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool, error) {
 	// Avoid taking SQLite's writer lock on idle scheduler ticks. Eligibility is
 	// rechecked inside the atomic UPDATE below.
@@ -587,47 +554,31 @@ func (s *Store) RecoverInbox(ctx context.Context) error {
 	return err
 }
 
-// RetryInbox inserts a new queued child row linked via parent_id for a failed,
-// interrupted, or dismissed item.
-func (s *Store) RetryInbox(ctx context.Context, itemID int64) (InboxItem, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+// DismissInboxItem transitions a queued inbox item to dismissed.
+func (s *Store) DismissInboxItem(ctx context.Context, id int64) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE inbox_items SET status = 'dismissed'
+		WHERE id = ? AND status = 'queued'
+	`, id)
 	if err != nil {
-		return InboxItem{}, err
+		return fmt.Errorf("dismiss inbox item %d: %w", id, err)
 	}
-	defer tx.Rollback()
-
-	var target, text, harnessName, model, effort string
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("dismiss inbox item %d: %w", id, err)
+	}
+	if rows > 0 {
+		return nil
+	}
 	var status InboxStatus
-	err = tx.QueryRowContext(ctx, `
-		SELECT target, text, harness, model, effort, status
-		FROM inbox_items WHERE id = ?
-	`, itemID).Scan(&target, &text, &harnessName, &model, &effort, &status)
+	err = s.db.QueryRowContext(ctx, "SELECT status FROM inbox_items WHERE id = ?", id).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
-		return InboxItem{}, fmt.Errorf("inbox item %d not found: %w", itemID, sql.ErrNoRows)
+		return fmt.Errorf("unknown inbox item %d", id)
 	}
 	if err != nil {
-		return InboxItem{}, fmt.Errorf("read inbox item %d: %w", itemID, err)
+		return fmt.Errorf("read inbox item %d: %w", id, err)
 	}
-	if !status.IsRetryable() {
-		return InboxItem{}, fmt.Errorf("inbox item %d with status %q is not retryable", itemID, status)
-	}
-
-	item, err := scanInboxItem(tx.QueryRowContext(ctx, `
-		INSERT INTO inbox_items(
-			parent_id, target, source, text, request_key,
-			harness, model, effort, status, created_at
-		) VALUES (?, ?, 'retry', ?, NULL, ?, ?, ?, 'queued', ?)
-		RETURNING id, COALESCE(parent_id, 0), target, source, text,
-		          harness, model, effort, status, detail,
-		          0, COALESCE(execution_id, 0), created_at, 0, 0, COALESCE(delivered_at, 0)
-	`, itemID, target, text, harnessName, model, effort, time.Now().UnixMilli()))
-	if err != nil {
-		return InboxItem{}, fmt.Errorf("retry inbox item %d: %w", itemID, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return InboxItem{}, fmt.Errorf("commit inbox retry: %w", err)
-	}
-	return item, nil
+	return fmt.Errorf("inbox item %d has status %q (only queued items can be dismissed)", id, status)
 }
 
 func scanInboxItem(row interface{ Scan(...any) error }) (InboxItem, error) {

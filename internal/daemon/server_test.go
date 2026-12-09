@@ -231,9 +231,6 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 	if _, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief); err != nil || !ok {
 		t.Fatalf("claim chief: %v, %v", ok, err)
 	}
@@ -260,10 +257,6 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetInboxEnabled(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-
 	socket, stop := serveTestDaemon(t, cfg)
 
 	for id, want := range map[int64]state.ExecutionStatus{
@@ -314,15 +307,8 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 			t.Fatalf("after startup want %s: %+v, %v", want, item, err)
 		}
 	}
-	if _, err := store.RetryInbox(ctx, workerID); err == nil {
-		t.Fatal("unconfirmed running worker item must not be retryable")
-	}
-
-	// Re-enable inbox and claim a fresh item while the daemon owns the catalogue.
+	// Claim a fresh item while the daemon owns the catalogue.
 	// A second daemon in another runtime directory must fail to lock and leave it untouched.
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 	claimed, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
 	if err != nil || !ok || claimed.ID != queuedID {
 		t.Fatalf("claim queued chief item: %+v, %v, %v", claimed, ok, err)
@@ -350,9 +336,6 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	// A killed daemon leaves its socket on disk without a listener; restarting
 	// cleans up the stale socket and recovers running items.
 	stop()
-	if err := store.SetInboxEnabled(ctx, false); err != nil {
-		t.Fatal(err)
-	}
 	old, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
@@ -367,10 +350,6 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	recovered, err := store.InboxItem(ctx, queuedID)
 	if err != nil || recovered.Status != state.InboxStatusInterrupted {
 		t.Fatalf("after restart want interrupted: %+v, %v", recovered, err)
-	}
-	retried, err := store.RetryInbox(ctx, chiefID)
-	if err != nil || retried.ParentID != chiefID || retried.Source != state.InboxSourceRetry || retried.Status != state.InboxStatusQueued {
-		t.Fatalf("retry after recovery: %+v, %v", retried, err)
 	}
 }
 

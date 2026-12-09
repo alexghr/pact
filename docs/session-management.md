@@ -97,7 +97,7 @@ Ordinary CLI commands can still read and write the catalogue. On restart, the
 daemon reconciles unfinished executions before recovering inbox items. Leftover
 `running` inbox items without a linked execution, or whose execution never
 started or is confirmed stopped, become `interrupted` so target schedulers can
-advance and the operator can retry them explicitly. Leftover `running` items
+advance. Leftover `running` items
 whose execution becomes `stopUnconfirmed` remain `running` to keep their target
 queue blocked until the container stop is confirmed. See the README for inbox
 commands.
@@ -105,15 +105,15 @@ commands.
 ### Target-queued inbox and Chief of Staff triage
 
 `inbox_items` stores a self-referencing DAG of work items (`parent_id` linking
-delegations and retries to their parent item). Each row has a `target`
+delegations and replies to their parent item). Each row has a `target`
 (`chief`, `worker`, `human`, or a valid staff name), a `source` (`manual`,
-`chief`, `retry`, etc.), optional `harness`/`model`/`effort` overrides, a
+`chief`, etc.), optional `harness`/`model`/`effort` overrides, a
 `status` (`queued`, `running`, `completed`, `dismissed`, `failed`, or
 `interrupted`), at most one linked `execution_id`, and `delivered_at`. Ad-hoc
 `pact` / `pact start` sessions do not touch `inbox_items`.
 
-When `inbox_scheduler.enabled` is set (`pact inbox enable`), the daemon runs
-independent per-target schedulers (at most one `running` item per target). All
+The daemon runs independent per-target schedulers (at most one `running` item
+per target). All
 automated inbox sessions launched by these schedulers (`chief`, `worker`, and
 named `staff`) use a 3-second detached idle shutdown window once their turn
 settles so containers are removed and per-target queues advance promptly:
@@ -211,9 +211,9 @@ settles so containers are removed and per-target queues advance promptly:
    inbox dispatch (and surfaces as busy in Chief's staff roster) until stopped
    and confirmed.
 
-`pact inbox retry ID` creates a new `queued` child item (`parent_id = ID`,
-`source = "retry"`, same `target`, `text`, and overrides) for any `failed`,
-`interrupted`, or `dismissed` item. `pact inbox show --json ID` exposes `id`,
+`pact inbox dismiss ID` transitions a `queued` item to `dismissed`.
+`pact inbox add --parent ID` (or `--reply ID`) links a new item to an existing
+parent item via `parent_id`. `pact inbox show --json ID` exposes `id`,
 `parentId`, `target`, `source`, `harness`, `model`, `effort`, `status`,
 `detail`, `sessionId`, `createdAt`, `acceptedAt`, `launchedAt`, `deliveredAt`,
 and additive `children` when child items exist.

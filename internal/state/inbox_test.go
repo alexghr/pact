@@ -123,15 +123,8 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 	}
 	store := stores[0]
 
-	// Scheduler starts paused.
-	if item, ok, err := store.ClaimInbox(ctx, InboxTargetChief); err != nil || ok {
-		t.Fatalf("expected no claim while paused, got (%+v, %v, %v)", item, ok, err)
-	}
 	if _, _, err := store.ClaimInbox(ctx, InboxTargetHuman); err == nil {
 		t.Fatal("human target should not be claimable")
-	}
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
 	}
 
 	// Competing claims on the same target admit at most one running item (the oldest).
@@ -242,7 +235,7 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 		t.Fatalf("human item = %+v, %v", humanItem, err)
 	}
 
-	// Chief item 3 dismissed; retry creates a new queued child row with parent_id and source='retry'.
+	// Chief item 3 dismissed; late status updates cannot overwrite terminal items.
 	chiefClaim3, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
 	if err != nil || !ok || chiefClaim3.ID != ids[2] {
 		t.Fatalf("third chief claim = (%+v, %v, %v)", chiefClaim3, ok, err)
@@ -252,27 +245,6 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 	}
 	if err := store.FinishInboxItem(ctx, ids[2], InboxStatusFailed, "late"); err == nil {
 		t.Fatal("late status update overwrote terminal item")
-	}
-	if _, err := store.RetryInbox(ctx, ids[0]); err == nil {
-		t.Fatal("completed item should not be retryable")
-	}
-	retried, err := store.RetryInbox(ctx, ids[2])
-	if err != nil || retried.ID == ids[2] || retried.ParentID != ids[2] ||
-		retried.Target != InboxTargetChief || retried.Source != InboxSourceRetry ||
-		retried.Text != "signal 3" || retried.Status != InboxStatusQueued {
-		t.Fatalf("retried item = %+v, %v", retried, err)
-	}
-
-	// Pausing stops new claims while preserving status counts.
-	if err := store.SetInboxEnabled(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	if item, ok, err := store.ClaimInbox(ctx, InboxTargetChief); err != nil || ok {
-		t.Fatalf("paused scheduler claimed item: %+v, %v, %v", item, ok, err)
-	}
-	status, err := store.InboxStatus(ctx)
-	if err != nil || status.Enabled || status.Running != 0 || status.Queued != 2 {
-		t.Fatalf("InboxStatus = (%+v, %v), want enabled=false running=0 queued=2", status, err)
 	}
 }
 
@@ -335,10 +307,6 @@ func TestUpgradeMigratesInboxToTargetModel(t *testing.T) {
 	if err != nil || queuedItem.Target != InboxTargetChief || queuedItem.Status != InboxStatusQueued || queuedItem.Text != "Queued signal" {
 		t.Fatalf("migrated queued item = %+v, %v", queuedItem, err)
 	}
-	status, err := store.InboxStatus(ctx)
-	if err != nil || !status.Enabled || status.Running != 1 || status.Queued != 1 {
-		t.Fatalf("migrated scheduler status = %+v, %v", status, err)
-	}
 	// Verify self-referencing parent_id FK works cleanly after table rename.
 	childID, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
 		ParentID: 4,
@@ -397,14 +365,7 @@ func TestInboxNamedStaffTargets(t *testing.T) {
 	}
 
 	// Scheduler paused: QueuedStaffTargets returns empty.
-	if targets, err := store.QueuedStaffTargets(ctx); err != nil || len(targets) != 0 {
-		t.Fatalf("paused QueuedStaffTargets = (%v, %v), want empty", targets, err)
-	}
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
-
-	// Enabled: returns distinct staff targets ordered by oldest queued item ID.
+	// Returns distinct staff targets ordered by oldest queued item ID.
 	if targets, err := store.QueuedStaffTargets(ctx); err != nil || !reflect.DeepEqual(targets, []string{"bob", "lexy_qa-1"}) {
 		t.Fatalf("QueuedStaffTargets = (%v, %v), want [bob lexy_qa-1]", targets, err)
 	}
@@ -468,10 +429,6 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 
 	// 1. Unlinked running chief item, launched unverifiable worker item,
 	//    unstarted staff item, and already-finished chief execution item.
@@ -544,9 +501,6 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 	if _, ok, err := store.ClaimInbox(ctx, InboxTargetWorker); err != nil || ok {
 		t.Fatalf("unconfirmed worker1 did not block worker2: ok=%v err=%v", ok, err)
 	}
-	if _, err := store.RetryInbox(ctx, worker1); err == nil {
-		t.Fatal("running unconfirmed worker1 must not be retryable")
-	}
 	if unconfirmedID, err := store.UnconfirmedWorkspaceSession(ctx, workerWorkspace); err != nil || unconfirmedID != workerSess.ID {
 		t.Fatalf("UnconfirmedWorkspaceSession = (%d, %v), want %d", unconfirmedID, err, workerSess.ID)
 	}
@@ -617,9 +571,6 @@ func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
 	}
 	defer store.Close()
 
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 	parentID, err := store.AddManualSignal(ctx, "Ship multi-part change", "")
 	if err != nil {
 		t.Fatal(err)
@@ -677,9 +628,6 @@ func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
 	if err != nil || parent.Status != InboxStatusCompleted || parent.Detail != "split across bob and lexy" {
 		t.Fatalf("completed parent = (%+v, %v)", parent, err)
 	}
-	if _, err := store.RetryInbox(ctx, parentID); err == nil {
-		t.Fatal("completed parent must not be retryable after atomic commit")
-	}
 
 	children, err := store.InboxChildren(ctx, parentID)
 	if err != nil || len(children) != 3 {
@@ -690,18 +638,6 @@ func TestCompleteInboxAndEnqueueManyAtomicityAndChildren(t *testing.T) {
 		if child.ID != childIDs[i] || child.ParentID != parentID || child.Target != wantTargets[i] || child.Status != InboxStatusQueued {
 			t.Fatalf("child[%d] = %+v, want id=%d parent=%d target=%s queued", i, child, childIDs[i], parentID, wantTargets[i])
 		}
-	}
-
-	// Failing and retrying one child independently does not affect siblings.
-	if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
-		t.Fatalf("ClaimInbox(bob) = (%v, %v)", ok, err)
-	}
-	if err := store.FinishInboxItem(ctx, childIDs[0], InboxStatusFailed, "boom"); err != nil {
-		t.Fatal(err)
-	}
-	retried, err := store.RetryInbox(ctx, childIDs[0])
-	if err != nil || retried.ParentID != childIDs[0] || retried.Target != "bob" || retried.Source != InboxSourceRetry {
-		t.Fatalf("RetryInbox(child) = (%+v, %v)", retried, err)
 	}
 }
 
@@ -755,5 +691,75 @@ func TestEnumParsingAndStoreBoundaries(t *testing.T) {
 	}
 	if err := store.FinishExecution(ctx, sess.ExecutionID, Succeeded, 0, "", "bogusReason"); err == nil {
 		t.Error("FinishExecution accepted invalid stop reason")
+	}
+}
+
+func TestDismissInboxItemAndReplyParent(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "store.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	questionID, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
+		Target: InboxTargetHuman,
+		Source: InboxSourceChief,
+		Text:   "[question] Proceed with deploy?",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replying links parent_id; invalid or missing parents are rejected.
+	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
+		ParentID: -1,
+		Target:   InboxTargetChief,
+		Source:   InboxSourceManual,
+		Text:     "negative parent",
+	}); err == nil {
+		t.Fatal("EnqueueInbox accepted negative parent ID")
+	}
+	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
+		ParentID: 99999,
+		Target:   InboxTargetChief,
+		Source:   InboxSourceManual,
+		Text:     "missing parent",
+	}); err == nil {
+		t.Fatal("EnqueueInbox accepted unknown parent ID")
+	}
+	replyID, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
+		ParentID: questionID,
+		Target:   InboxTargetChief,
+		Source:   InboxSourceManual,
+		Text:     "Yes, go ahead.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := store.InboxItem(ctx, replyID)
+	if err != nil || reply.ParentID != questionID {
+		t.Fatalf("reply item = (%+v, %v), want parent %d", reply, err, questionID)
+	}
+
+	// Dismissing a queued item transitions it to dismissed; repeat, running, and unknown IDs fail.
+	if err := store.DismissInboxItem(ctx, questionID); err != nil {
+		t.Fatalf("DismissInboxItem(queued) = %v", err)
+	}
+	dismissed, err := store.InboxItem(ctx, questionID)
+	if err != nil || dismissed.Status != InboxStatusDismissed {
+		t.Fatalf("dismissed item = (%+v, %v)", dismissed, err)
+	}
+	if err := store.DismissInboxItem(ctx, questionID); err == nil {
+		t.Fatal("DismissInboxItem succeeded on already dismissed item")
+	}
+	if _, ok, err := store.ClaimInbox(ctx, InboxTargetChief); err != nil || !ok {
+		t.Fatalf("ClaimInbox = (%v, %v)", ok, err)
+	}
+	if err := store.DismissInboxItem(ctx, replyID); err == nil {
+		t.Fatal("DismissInboxItem succeeded on running item")
+	}
+	if err := store.DismissInboxItem(ctx, 99999); err == nil {
+		t.Fatal("DismissInboxItem succeeded on unknown item")
 	}
 }

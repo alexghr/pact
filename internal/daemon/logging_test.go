@@ -111,9 +111,6 @@ func TestDaemonStructuredLoggingLifecycleRecoveryAndInbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 	const secretPrompt = "top-secret-prompt-body-must-not-log"
 	staffItemID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
 		Target: "ghost",

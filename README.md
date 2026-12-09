@@ -91,6 +91,7 @@ operator. Submit items from any directory, even without a running daemon.
 pact inbox add "The build took 40 minutes."
 pact inbox add --target worker "Investigate the slow build."
 pact inbox add --target bob "Fix the backend API timeout."
+pact inbox add --reply 1 "Yes, go ahead."
 pact inbox list
 pact inbox list --target human
 pact inbox list --parent 1
@@ -98,26 +99,25 @@ pact inbox list --since today
 pact inbox list --status interrupted
 pact inbox list -a
 pact inbox show 1
+pact inbox dismiss 1
 ```
 
 `add` prints the saved item ID. Submissions default to `--target chief` and
-`source = "manual"` (optional `--target chief|worker|human|<staff>`, `--harness`,
-`--model`, and `--effort` override the target and execution settings). To retry
-a submission idempotently, pass `--request-key KEY` before the text: the same
-key and text return the original ID; changing the text for that key is an error.
-`list` shows active (`queued`, `running`) items by default; pass `-a`/`--all`
-for all statuses, `--parent ID` to list all direct children of an inbox item,
-`--status STATUS` (repeatable or comma-separated) to filter by status, or
-`-s`/`--since TIME` (`today`, `yesterday`, durations like `2h` or `7d`,
-`YYYY-MM-DD`, or RFC3339) to show items created since that time across all
-statuses. All inbox commands accept `--config PATH`; `list`, `show`, and
-`status` also accept `--json`.
+`source = "manual"` (optional `--target chief|worker|human|<staff>`, `--parent ID`
+or `--reply ID` to link to a parent item, `--harness`, `--model`, and `--effort`
+override the target and execution settings). To retry a submission idempotently,
+pass `--request-key KEY` before the text: the same key and text return the
+original ID; changing the text for that key is an error. `list` shows active
+(`queued`, `running`) items by default; pass `-a`/`--all` for all statuses,
+`--parent ID` to list all direct children of an inbox item, `--status STATUS`
+(repeatable or comma-separated) to filter by status, or `-s`/`--since TIME`
+(`today`, `yesterday`, durations like `2h` or `7d`, `YYYY-MM-DD`, or RFC3339) to
+show items created since that time across all statuses. `dismiss ID` marks a
+`queued` inbox item `dismissed`. All inbox commands accept `--config PATH`;
+`list` and `show` also accept `--json`.
 
-The inbox scheduler starts paused. Run `pact inbox enable` to let the daemon run
-its independent per-target schedulers (`chief`, `worker`, and configured `staff`
-targets, at most one running execution per target). `pact inbox pause` stops new
-claims without interrupting running sessions. `pact inbox status` reports whether
-the scheduler is enabled and how many items are running or queued. Manual
+The daemon runs independent per-target schedulers (`chief`, `worker`, and
+configured `staff` targets, at most one running execution per target). Manual
 `pact` and `pact start` sessions bypass the inbox unless targeting a configured
 staff workspace.
 
@@ -216,10 +216,7 @@ Omitting `staff` (or leaving it empty) preserves anonymous `worker` target
 behavior. Manual `pact`, `pact start`, and `pact resume` workflows remain
 unchanged when `staff` is omitted or when using non-staff workspaces.
 
-Items interrupted by a daemon stop or crash become `interrupted` on restart. Use
-`pact inbox retry ID` on any `failed`, `interrupted`, or `dismissed` item to
-enqueue a new child item (`parent_id = ID`, `source = "retry"`) for the same
-target; `retry` prints the new item ID.
+Items interrupted by a daemon stop or crash become `interrupted` on restart.
 
 ## Sessions
 

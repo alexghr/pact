@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -19,19 +18,15 @@ import (
 )
 
 const (
-	addInboxUsage    = "inbox add [--config PATH] [--target TARGET] [--harness agy|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
-	listInboxUsage   = "inbox list [--config PATH] [--target TARGET] [--parent ID] [--status STATUS] [--since TIME] [--all] [--json]"
-	showInboxUsage   = "inbox show [--config PATH] [--json] ID"
-	statusInboxUsage = "inbox status [--config PATH] [--json]"
-	enableInboxUsage = "inbox enable [--config PATH]"
-	pauseInboxUsage  = "inbox pause [--config PATH]"
-	retryInboxUsage  = "inbox retry [--config PATH] ID"
+	addInboxUsage     = "inbox add [--config PATH] [--target TARGET] [--parent ID] [--reply ID] [--harness agy|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
+	listInboxUsage    = "inbox list [--config PATH] [--target TARGET] [--parent ID] [--status STATUS] [--since TIME] [--all] [--json]"
+	showInboxUsage    = "inbox show [--config PATH] [--json] ID"
+	dismissInboxUsage = "inbox dismiss [--config PATH] ID"
 )
 
 func manageInbox(ctx context.Context, args []string) (runErr error) {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		printUsage(os.Stderr, addInboxUsage, listInboxUsage, showInboxUsage,
-			statusInboxUsage, enableInboxUsage, pauseInboxUsage, retryInboxUsage)
+		printUsage(os.Stderr, addInboxUsage, listInboxUsage, showInboxUsage, dismissInboxUsage)
 		return flag.ErrHelp
 	}
 
@@ -42,11 +37,21 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	var parentID int64
 	var statuses []string
 	var all, asJSON bool
+	setParent := func(v string) error {
+		parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || parsed <= 0 {
+			return errors.New("parent must be a positive inbox item ID")
+		}
+		parentID = parsed
+		return nil
+	}
 	addConfigPathFlag(flags, &configPath)
 	switch command {
 	case "add":
 		usage = addInboxUsage
 		flags.StringVar(&target, "target", state.InboxTargetChief, "Target queue (chief, worker, human, or staff name)")
+		flags.Func("parent", "Link to parent inbox item `ID`", setParent)
+		flags.Func("reply", "Alias for --parent", setParent)
 		flags.StringVar(&rawHarness, "harness", "", "Override target harness (agy or pi)")
 		flags.StringVar(&model, "model", "", "Override target model")
 		flags.StringVar(&effort, "effort", "", "Override target reasoning effort")
@@ -60,14 +65,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	case "list":
 		usage = listInboxUsage
 		flags.StringVar(&target, "target", "", "Filter items by target (chief, worker, human, or staff name)")
-		flags.Func("parent", "Filter items by parent inbox item `ID`", func(v string) error {
-			parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			if err != nil || parsed <= 0 {
-				return errors.New("parent must be a positive inbox item ID")
-			}
-			parentID = parsed
-			return nil
-		})
+		flags.Func("parent", "Filter items by parent inbox item `ID`", setParent)
 		flags.BoolVar(&all, "all", false, "Show all items, including completed, dismissed, failed, and interrupted")
 		flags.BoolVar(&all, "a", false, "Alias for --all")
 		flags.Func("status", "Filter by `status` (repeatable or comma-separated: queued, running, completed, dismissed, failed, interrupted)", func(v string) error {
@@ -87,15 +85,8 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	case "show":
 		usage = showInboxUsage
 		flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
-	case "status":
-		usage = statusInboxUsage
-		flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
-	case "enable":
-		usage = enableInboxUsage
-	case "pause":
-		usage = pauseInboxUsage
-	case "retry":
-		usage = retryInboxUsage
+	case "dismiss":
+		usage = dismissInboxUsage
 	default:
 		return fmt.Errorf("unknown inbox command %q", command)
 	}
@@ -133,11 +124,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if err != nil {
 			return err
 		}
-	case "status", "enable", "pause":
-		if flags.NArg() != 0 {
-			return fmt.Errorf("unexpected argument: %q", flags.Arg(0))
-		}
-	case "show", "retry":
+	case "show", "dismiss":
 		parsed, err := strconv.ParseInt(flags.Arg(0), 10, 64)
 		if flags.NArg() != 1 || err != nil || parsed <= 0 {
 			return errors.New("one positive inbox item ID is required")
@@ -158,6 +145,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	switch command {
 	case "add":
 		id, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+			ParentID:   parentID,
 			Target:     target,
 			Source:     state.InboxSourceManual,
 			Text:       flags.Arg(0),
@@ -190,31 +178,8 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			return err
 		}
 		return inbox.WriteShow(os.Stdout, item, children, asJSON)
-	case "status":
-		status, err := store.InboxStatus(ctx)
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return json.NewEncoder(os.Stdout).Encode(status)
-		}
-		stateLabel := "paused"
-		if status.Enabled {
-			stateLabel = "enabled"
-		}
-		_, err = fmt.Fprintf(os.Stdout, "Scheduler: %s\nRunning: %d\nQueued: %d\n", stateLabel, status.Running, status.Queued)
-		return err
-	case "enable":
-		return store.SetInboxEnabled(ctx, true)
-	case "pause":
-		return store.SetInboxEnabled(ctx, false)
-	case "retry":
-		retried, err := store.RetryInbox(ctx, id)
-		if err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(os.Stdout, retried.ID)
-		return err
+	case "dismiss":
+		return store.DismissInboxItem(ctx, id)
 	}
 	panic("unreachable inbox command")
 }

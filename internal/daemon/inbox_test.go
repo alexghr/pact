@@ -222,9 +222,6 @@ func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Path = fifoPath
-	if err := store.SetInboxEnabled(t.Context(), true); err != nil {
-		t.Fatal(err)
-	}
 
 	scheduler := newTestInboxScheduler(cfg, store)
 	scheduler.wakeChief = make(chan struct{})
@@ -248,28 +245,7 @@ func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 		}
 	}
 
-	// Enabled with empty queues: each unbuffered send proves a full idle iteration.
-	sendWake("chief", scheduler.wakeChief)
-	sendWake("worker", scheduler.wakeWorker)
-	sendWake("staff", scheduler.wakeStaff)
-
-	// Disabled with queued items: still must not reload config.yaml.
-	if err := store.SetInboxEnabled(t.Context(), false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.AddManualSignal(t.Context(), "Queued while disabled", ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.EnqueueInbox(t.Context(), state.EnqueueInboxItem{
-		Target: state.InboxTargetWorker, Source: state.InboxSourceManual, Text: "Worker queued while disabled",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.EnqueueInbox(t.Context(), state.EnqueueInboxItem{
-		Target: "bob", Source: state.InboxSourceManual, Text: "Staff queued while disabled",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// Empty queues: each unbuffered send proves a full idle iteration without reading config.yaml.
 	sendWake("chief", scheduler.wakeChief)
 	sendWake("worker", scheduler.wakeWorker)
 	sendWake("staff", scheduler.wakeStaff)
@@ -313,9 +289,6 @@ func TestDaemonInboxLiveConfigReloadAndSessionLinking(t *testing.T) {
 
 	// Enable schedulers without chief config: worker runs, chief items wait.
 	writeHostConfig(t, configPath, cfg)
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 
 	gotWorker := awaitInboxStatus(t, ctx, store, workerID, state.InboxStatusFailed)
 	workerSess, err := store.Session(ctx, gotWorker.SessionID)
@@ -365,16 +338,6 @@ func TestDaemonInboxLiveConfigReloadAndSessionLinking(t *testing.T) {
 	if humanItem, err := store.InboxItem(ctx, humanID); err != nil || humanItem.Status != state.InboxStatusQueued {
 		t.Fatalf("human item changed unexpectedly: %+v, %v", humanItem, err)
 	}
-
-	if retried, err := store.RetryInbox(ctx, chiefIDs[0]); err != nil || retried.ParentID != chiefIDs[0] ||
-		retried.Target != state.InboxTargetChief || retried.Source != state.InboxSourceRetry {
-		t.Fatalf("RetryInbox(chief) = (%+v, %v)", retried, err)
-	}
-	if retried, err := store.RetryInbox(ctx, workerID); err != nil || retried.ParentID != workerID ||
-		retried.Target != state.InboxTargetWorker || retried.Source != state.InboxSourceRetry ||
-		retried.Harness != "agy" || retried.Model != "gemini-pro" || retried.Effort != "medium" {
-		t.Fatalf("RetryInbox(worker) = (%+v, %v)", retried, err)
-	}
 }
 
 func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
@@ -390,9 +353,6 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	loadedCfg, err := loadInboxConfig(startupCfg)
 	if err != nil || loadedCfg.Chief == nil {
 		t.Fatalf("loadInboxConfig = (%+v, %v)", loadedCfg, err)
-	}
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
 	}
 	scheduler := newTestInboxScheduler(startupCfg, store)
 
@@ -441,9 +401,6 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	if item, err := store.InboxItem(ctx, itemComplete.ID); err != nil || item.Status != state.InboxStatusCompleted ||
 		item.Detail != "Created issue #42" || drainWorkerWake() {
 		t.Fatalf("completed item = %+v, %v", item, err)
-	}
-	if _, err := store.RetryInbox(ctx, itemComplete.ID); err == nil {
-		t.Fatal("directly completed chief item should not be retryable")
 	}
 	if children, err := store.InboxChildren(ctx, itemComplete.ID); err != nil || len(children) != 0 {
 		t.Fatalf("complete unexpectedly created child items = %+v, %v", children, err)
@@ -587,9 +544,6 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: chiefWorkspace})
-			if err := store.SetInboxEnabled(t.Context(), true); err != nil {
-				t.Fatal(err)
-			}
 			if _, err := store.AddManualSignal(t.Context(), "Race dispatch with teardown", ""); err != nil {
 				t.Fatal(err)
 			}
@@ -734,9 +688,6 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 func TestInboxClaimErrorAndWorkerOutcomes(t *testing.T) {
 	ctx := t.Context()
 	_, cfg, store := newInboxTestEnv(t, nil)
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 	id, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
 		Target: state.InboxTargetWorker, Source: state.InboxSourceManual, Text: "Trigger claim error",
 	})
@@ -835,9 +786,6 @@ func TestChiefTriageStaffRoutingOverHostBridge(t *testing.T) {
 	writeHostConfig(t, configPath, cfg)
 	loadedCfg, err := config.Load(configPath)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	scheduler := newTestInboxScheduler(loadedCfg, store)
@@ -956,9 +904,6 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.SetInboxEnabled(ctx, true); err != nil {
-			t.Fatal(err)
-		}
 
 		// Verify SystemPrompt and workspace option propagation directly.
 		optsCheck, err := staffSessionOptions(loadedCfg, state.InboxItem{ID: 7, Target: "bob", Text: "Ship fix"}, loadedCfg.Staff["bob"])
@@ -1074,9 +1019,6 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		writeHostConfig(t, configPath, cfg)
 		loadedCfg, err := config.Load(configPath)
 		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.SetInboxEnabled(ctx, true); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1218,9 +1160,6 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		close(live.done)
 
 		// 2. Running inbox item for bob blocks -w and cold resume under provision.
-		if err := store.SetInboxEnabled(ctx, true); err != nil {
-			t.Fatal(err)
-		}
 		bobItemID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Text: "In progress"})
 		if err != nil {
 			t.Fatal(err)
@@ -1273,9 +1212,6 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		writeHostConfig(t, configPath, cfg)
 		loadedCfg, err := config.Load(configPath)
 		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.SetInboxEnabled(ctx, true); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1394,9 +1330,6 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 	writeHostConfig(t, configPath, cfg)
 	loadedCfg, err := config.Load(configPath)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1668,9 +1601,6 @@ func TestChiefMultiDispatchAndFreshConfigCapsOverHostBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 	scheduler := newTestInboxScheduler(loadedCfg, store)
 
 	// Mark sam's workspace as having an unconfirmed stop so list_staff reports "unconfirmed".
@@ -1756,9 +1686,6 @@ func TestChiefMultiDispatchAndFreshConfigCapsOverHostBridge(t *testing.T) {
 	gotParent, err := store.InboxItem(ctx, parent.ID)
 	if err != nil || gotParent.Status != state.InboxStatusCompleted || gotParent.Detail != "split auth fix across bob and lexy" {
 		t.Fatalf("completed parent = (%+v, %v)", gotParent, err)
-	}
-	if _, err := store.RetryInbox(ctx, parent.ID); err == nil {
-		t.Fatal("completed parent must not be retryable")
 	}
 	children, err := store.InboxChildren(ctx, parent.ID)
 	if err != nil || len(children) != 3 {

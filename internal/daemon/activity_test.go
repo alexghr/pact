@@ -89,9 +89,6 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetInboxEnabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 	claim, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker)
 	if err != nil || !ok || claim.ID != signal {
 		t.Fatalf("claim: %+v, %v, %v", claim, ok, err)
