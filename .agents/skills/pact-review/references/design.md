@@ -70,10 +70,11 @@ Keep distinct lifetimes and error behavior visible. Similar syntax alone is not
 enough to justify an abstraction.
 
 Pattern from PR 104: compare Unix HTTP setup in `internal/approval/client.go`
-with `internal/codex/appserver.go`. Current code shares `internal/unixhttp.Dialer`;
-the approval caller supplies its additional path check. A proposed shared helper
-must preserve that difference. Return the two call sites and the repeated or
-distinct operation, rather than just calling the code "duplicated."
+with `internal/codex/appserver.go`. That change extracted `internal/unixhttp.Dialer`
+(since retired) while keeping the approval caller's additional path check. A
+proposed shared helper must preserve that difference. Return the two call sites
+and the repeated or distinct operation, rather than just calling the code
+"duplicated."
 
 ## PACT-DESIGN-005: Approve the same MCP action that is forwarded
 
