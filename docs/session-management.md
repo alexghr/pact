@@ -26,11 +26,11 @@ execution input and is not persisted with launch settings. `Capabilities`
 currently contains `DIND` and `HostNetwork`. Restoring a session retains its saved
 settings; it uses current host credentials and service endpoints.
 
-The daemon selects `databasePath` and `workspaceRoot` at startup. Start, resume,
-and setup requests load their selected config and reject storage paths that differ
-from the daemon's. Another config with matching storage paths can supply Git,
-MCP, harness state, and permissions settings for a new execution. Reattaching a live execution
-keeps the config it started with.
+The daemon pins `databasePath`, `workspaceRoot`, and the canonical
+`<harnessStateRoot>/claude` directory at startup. Start, resume, setup, and
+inbox config reloads reject different storage locations. Another config with
+matching locations can supply Git, MCP, and permissions settings for a new
+execution. Reattaching a live execution keeps the config it started with.
 
 A new session allocates a managed directory when no workspace is supplied,
 records its private agent-state volume and root key, and prepares persistent
@@ -264,11 +264,11 @@ detached and semantically idle (3 seconds for automated inbox executions:
 `resources/read`, `prompts/get`, `completion/complete`, and mutating/blocking
 `tasks/*` calls; excluding passive listeners such as `GET` event streams and
 `POST` `subscriptions/listen`, notifications, keepalives, and discovery/list
-requests), and unknown activity reset eligibility. A completed
+requests), a busy Claude Code session, and unknown activity reset eligibility. A completed
 answer waiting for ordinary input is idle, whether or not the operator has read
 it. Terminal output and catalogue update times are not activity signals.
 
-Each Pi and Antigravity execution has its own private `/harness/activity` handler.
+Each execution has its own private `/harness/activity` handler.
 Ordered native reports carry a work revision, so a missed busy report still resets the interval
 on the next idle report. A reporting gap longer than five seconds also resets it.
 The next idle report after the deadline reserves shutdown under the same lock
@@ -312,6 +312,10 @@ when `fullyIdle` is true).
 Cold resume validates `conversations/<backendRef>.db` and passes the saved ID to
 `agy --conversation`, never `--continue`. See [Antigravity integration](agy.md).
 
+Claude Code binds the first native session UUID after it writes a transcript in
+the private Claude state volume. Cold resume passes that UUID to `claude --resume`,
+without replaying the initial prompt. See [Claude Code integration](claude.md).
+
 `pact resume [ID]` resumes the stored reference. Omitting the ID selects the Pact
 session with the most recently started execution across all workspaces, ordered
 by execution ID rather than finish time. Reattachment does not change that
@@ -350,6 +354,8 @@ been removed.
 - `internal/pi`: native state/configuration mounts, login projection, CLI
   invocation, MCP registration, and binding publication through a Pi extension.
   It does not import the catalogue.
+- `internal/claude`: native launch and hook supervision, private state, and a
+  host-side subscription refresh broker.
 - `internal/hostbridge`: private HTTP transport, routing, access control, and
   listener lifetime. It does not interpret backend payloads.
 - `internal/gitbroker` and `internal/httpproxy`: host credential services.
@@ -385,13 +391,16 @@ private native state volume. API keys and OAuth access tokens are projected;
 OAuth refresh tokens stay on the host. Native expiry checks remain active, so
 renew expiring credentials on the host and start another execution to load them.
 Session cleanup removes the owner-only temporary snapshots.
+Claude Code signs in through the native CLI in an isolated setup container. Workers get
+the setup preferences, access token and a dummy refresh token. Under a shared lock, Pact reuses
+a newer grant or runs native Claude Code in an isolated container to renew it. See [Claude Code integration](claude.md).
 Git private keys and upstream MCP credentials remain on the host behind the
 bridge. The Nix daemon has no workspace, private agent state, or credential mounts.
 DinD shares only the workspace and its private socket volume.
 
 The configured managed root cannot contain the catalogue, harness state root, or Pact config.
-Explicit workspaces are chosen by the operator without host-path exclusion
-checks. Back up catalogue, workspace files, and private native volumes together. Missing established private
+Explicit workspaces are chosen by the operator, but cannot overlap the Claude
+host credential directory or contain `oauthDir` with OAuth MCP configured. Back up catalogue, workspace files, and private native volumes together. Missing established private
 state requires restoration; a missing shared package cache can be rebuilt.
 See [workspaces](workspaces.md) and [Nix storage](nix-storage.md).
 

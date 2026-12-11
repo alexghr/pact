@@ -722,7 +722,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		if tasksSchema.MaxItems != 3 ||
 			strings.Join(tasksSchema.Items.Required, ",") != "staff,brief" ||
 			strings.Join(tasksSchema.Items.Properties["staff"].Enum, ",") != "bob,lexy" ||
-			strings.Join(tasksSchema.Items.Properties["harness"].Enum, ",") != "pi,agy" {
+			strings.Join(tasksSchema.Items.Properties["harness"].Enum, ",") != "pi,agy,claude" {
 			t.Fatalf("dispatch tasks schema = %+v", tasksSchema)
 		}
 		humanSchema := listed.Result.Tools[dispatchIdx].InputSchema.Properties["humanMessages"]

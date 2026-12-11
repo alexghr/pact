@@ -18,7 +18,7 @@ type setupOptions struct {
 	harness    harness.Name
 }
 
-var setupUsage = "setup [--config PATH] agy"
+var setupUsage = "setup [--config PATH] agy|claude"
 
 func setupHarness(ctx context.Context, args []string) error {
 	opts, err := parseSetupOptions(args, os.Stderr)
@@ -43,7 +43,7 @@ func parseSetupOptions(args []string, out io.Writer) (setupOptions, error) {
 
 	if len(args) == 0 {
 		flags.Usage()
-		return opts, errors.New("harness name is required (expected agy)")
+		return opts, errors.New("harness name is required (expected agy or claude)")
 	}
 
 	var rawHarness string
@@ -60,7 +60,7 @@ func parseSetupOptions(args []string, out io.Writer) (setupOptions, error) {
 	if rawHarness == "" {
 		if flags.NArg() != 1 {
 			flags.Usage()
-			return opts, errors.New("harness name is required (expected agy)")
+			return opts, errors.New("harness name is required (expected agy or claude)")
 		}
 		rawHarness = flags.Arg(0)
 	} else if flags.NArg() != 0 {

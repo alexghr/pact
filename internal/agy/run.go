@@ -8,11 +8,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/alexghr/pact/internal/harness"
@@ -120,8 +118,8 @@ func runWithPaths(ctx context.Context, options harness.Options, bindingURL strin
 				sup.close()
 				return err
 			}
-			defer proxy.close()
-			childEnv = proxyChildEnv(baseEnv, proxy.addr, proxy.caBundlePath)
+			defer proxy.Close()
+			childEnv = proxy.Env(baseEnv, false)
 		}
 	}
 
@@ -131,30 +129,13 @@ func runWithPaths(ctx context.Context, options harness.Options, bindingURL strin
 	if len(args) == 0 {
 		args = buildAgyArgs(options, paths.settingsPath)
 	}
-	runErr := harness.RunTerminalWithStop(ctx, idleStop, paths.command, args, childEnv)
+	runErr := harness.RunTerminalWithStop(ctx, idleStop, paths.command, args, childEnv, nil)
 	sup.close()
 
-	if ctx.Err() == nil && sup.stoppedForIdle() && isIdleStopExit(runErr) {
+	if ctx.Err() == nil && sup.stoppedForIdle() && harness.IsIdleStopExit(runErr) {
 		return nil
 	}
 	return runErr
-}
-
-func isIdleStopExit(err error) bool {
-	if err == nil {
-		return true
-	}
-	exitErr, ok := errors.AsType[*exec.ExitError](err)
-	if !ok {
-		return false
-	}
-	if exitErr.ExitCode() == 128+int(syscall.SIGTERM) {
-		return true
-	}
-	if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
-		return status.Signaled() && status.Signal() == syscall.SIGTERM
-	}
-	return false
 }
 
 func buildAgyArgs(options harness.Options, settingsPath string) []string {

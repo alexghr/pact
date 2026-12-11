@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/alexghr/pact/internal/agy"
+	"github.com/alexghr/pact/internal/claude"
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/pi"
@@ -34,8 +35,11 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("expected command")
 	}
 
-	if args[0] == "agy-hook" {
+	switch args[0] {
+	case "agy-hook":
 		return agy.RunHook(ctx, args[1:], os.Stdin, os.Stdout)
+	case "claude-hook":
+		return claude.RunHook(ctx, args[1:], os.Stdin, os.Stdout)
 	}
 
 	backend, err := harness.ParseName(args[0])
@@ -62,6 +66,8 @@ func run(ctx context.Context, args []string) error {
 		return pi.Run(ctx, options, string(instructions), cfg.BindingURL, cfg.AuthURL)
 	case harness.Agy:
 		return agy.Run(ctx, options, cfg.BindingURL, cfg.AuthURL)
+	case harness.Claude:
+		return claude.Run(ctx, options, cfg.BindingURL, cfg.AuthURL, cfg.ClaudeConfigDir)
 	default:
 		return fmt.Errorf("unsupported harness %q", args[0])
 	}

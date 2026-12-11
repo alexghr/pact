@@ -26,6 +26,7 @@ type HostConfig struct {
 	DatabasePath     string               `yaml:"databasePath,omitempty"`
 	WorkspaceRoot    string               `yaml:"workspaceRoot,omitempty"`
 	HarnessStateRoot string               `yaml:"harnessStateRoot,omitempty"`
+	ClaudeDir        string               `yaml:"-"`
 	OAuthDir         string               `yaml:"oauthDir,omitempty"`
 	DefaultHarness   harness.Name         `yaml:"defaultHarness,omitempty"`
 	Path             string               `yaml:"-"`
@@ -277,6 +278,12 @@ func Load(path string) (HostConfig, error) {
 	}
 	if err := cfg.validatePaths(path); err != nil {
 		return HostConfig{}, err
+	}
+	// Pin the resolved directory even before setup creates the profile. A
+	// later config load may follow a different harness root or symlink.
+	cfg.ClaudeDir, err = CanonicalPath(filepath.Join(cfg.HarnessStateRoot, "claude"))
+	if err != nil {
+		return HostConfig{}, fmt.Errorf("resolve Claude Code profile root: %w", err)
 	}
 	var chiefWorkspace string
 	if cfg.Chief != nil {

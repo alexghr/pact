@@ -23,7 +23,7 @@ type startOptions struct {
 	chief                 bool
 }
 
-var startUsage = "start [--config PATH] [--harness agy|pi] [--detach] [--prompt TEXT] [--workspace PATH | --staff NAME | --chief] [--model MODEL] [--effort EFFORT]"
+var startUsage = "start [--config PATH] [--harness agy|claude|pi] [--detach] [--prompt TEXT] [--workspace PATH | --staff NAME | --chief] [--model MODEL] [--effort EFFORT]"
 
 func startSession(ctx context.Context, args []string) error {
 	opts, err := parseStartOptions(args, os.Stderr)
@@ -72,7 +72,7 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 	flags.BoolVar(&opts.hostNet, "hostnet", false, "Run the container on the host's network")
 
 	var rawHarness string
-	flags.StringVar(&rawHarness, "harness", "", "Agent harness (agy or pi; default: config defaultHarness or pi)")
+	flags.StringVar(&rawHarness, "harness", "", "Agent harness (agy, claude, or pi; default: config defaultHarness or pi)")
 	flags.StringVar(&opts.model, "model", "", "Model ID (omit to use the harness default)")
 	flags.StringVar(&opts.model, "m", opts.model, "Alias for --model")
 

@@ -297,7 +297,7 @@ func (s *inboxScheduler) triageItem(ctx context.Context, cfg config.HostConfig, 
 	triageCtx, cancelTriage := context.WithTimeoutCause(ctx, chiefTriageTimeout, fmt.Errorf("chief triage timed out after %s: %w", chiefTriageTimeout, context.DeadlineExceeded))
 	defer cancelTriage()
 
-	current, err := launchInboxSession(triageCtx, s.store, s.startupCfg.WorkspaceRoot, s.mu, s.sessions, s.workers, opts, s.sessionLog, state.InboxTargetChief)
+	current, err := s.launchInboxSession(triageCtx, opts, state.InboxTargetChief)
 	if err != nil {
 		s.finishTriage(ctx, triageCtx, handler, item.ID, err)
 		return
@@ -876,7 +876,7 @@ func (s *inboxScheduler) executeStaffItem(ctx context.Context, cfg config.HostCo
 }
 
 func (s *inboxScheduler) runWorkerSession(ctx context.Context, target string, itemID int64, opts session.Options) {
-	current, err := launchInboxSession(ctx, s.store, s.startupCfg.WorkspaceRoot, s.mu, s.sessions, s.workers, opts, s.sessionLog, target)
+	current, err := s.launchInboxSession(ctx, opts, target)
 	if err != nil {
 		finishWorkerItem(ctx, s.store, s.log(), target, itemID, err)
 		return

@@ -11,6 +11,23 @@ import (
 	"github.com/alexghr/pact/internal/state"
 )
 
+func TestWorkspaceCannotExposeClaudeProfile(t *testing.T) {
+	home := t.TempDir()
+	harnessRoot := filepath.Join(home, "harness")
+	alias := filepath.Join(t.TempDir(), "home-alias")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, workspace := range []string{home, alias, filepath.Join(harnessRoot, "claude", "profile")} {
+		if _, err := protectClaudeProfile(harnessRoot, workspace); err == nil {
+			t.Errorf("workspace %s would expose Claude credentials", workspace)
+		}
+	}
+	if _, err := protectClaudeProfile(harnessRoot, filepath.Join(home, "checkout")); err != nil {
+		t.Fatalf("ordinary checkout rejected: %v", err)
+	}
+}
+
 func openSessionStore(t *testing.T) *state.Store {
 	t.Helper()
 	store, err := state.Open(t.Context(), filepath.Join(os.Getenv("XDG_STATE_HOME"), "pact", "sessions.db"))

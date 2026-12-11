@@ -26,7 +26,12 @@
         let
           pkgs = import nixpkgs {
             inherit system;
-            config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "antigravity-cli";
+            config.allowUnfreePredicate =
+              pkg:
+              builtins.elem (nixpkgs.lib.getName pkg) [
+                "antigravity-cli"
+                "claude-code"
+              ];
           };
           agentPackages = import agents { inherit pkgs; };
           graphenePackage = pkgs.callPackage "${graphene}/package.nix" { };
@@ -73,6 +78,7 @@
               devenv
               agentPackages.pi
               agentPackages.antigravity
+              agentPackages.claude
               graphenePackage
               skills
               bashInteractive

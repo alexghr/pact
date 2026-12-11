@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/agy"
+	"github.com/alexghr/pact/internal/claude"
+	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/docker"
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/images"
@@ -14,25 +16,32 @@ import (
 
 // Setup represents one interactive daemon-owned harness setup execution.
 type Setup struct {
-	Backend          harness.Name
-	harnessStateRoot string
-	nix              Nix
-	started          bool
+	Backend    harness.Name
+	harnessDir string
+	nix        Nix
+	started    bool
 }
 
 // NewSetup validates the harness and prepares shared Nix before terminal attachment.
-func NewSetup(ctx context.Context, harnessStateRoot string, backend harness.Name) (*Setup, error) {
+func NewSetup(ctx context.Context, cfg config.HostConfig, backend harness.Name) (*Setup, error) {
 	if err := backend.ValidateSetup(); err != nil {
 		return nil, err
+	}
+	var dir string
+	switch backend {
+	case harness.Agy:
+		dir = filepath.Join(cfg.HarnessStateRoot, "agy")
+	case harness.Claude:
+		dir = cfg.ClaudeDir
 	}
 	nix, err := PrepareNix(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return &Setup{
-		Backend:          backend,
-		harnessStateRoot: harnessStateRoot,
-		nix:              nix,
+		Backend:    backend,
+		harnessDir: dir,
+		nix:        nix,
 	}, nil
 }
 
@@ -74,7 +83,9 @@ func (s *Setup) StartTerminal(ctx context.Context, terminal Terminal) error {
 
 	switch s.Backend {
 	case harness.Agy:
-		return agy.Setup(ctx, filepath.Join(s.harnessStateRoot, "agy"), run)
+		return agy.Setup(ctx, s.harnessDir, run)
+	case harness.Claude:
+		return claude.Setup(ctx, s.harnessDir, run)
 	default:
 		return s.Backend.ValidateSetup()
 	}

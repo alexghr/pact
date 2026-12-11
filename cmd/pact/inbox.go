@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	addInboxUsage     = "inbox add [--config PATH] [--target TARGET] [--parent ID] [--reply ID] [--harness agy|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
+	addInboxUsage     = "inbox add [--config PATH] [--target TARGET] [--parent ID] [--reply ID] [--harness agy|claude|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
 	listInboxUsage    = "inbox list [--config PATH] [--target TARGET] [--parent ID] [--status STATUS] [--since TIME] [--all] [--json]"
 	showInboxUsage    = "inbox show [--config PATH] [--json] ID"
 	dismissInboxUsage = "inbox dismiss [--config PATH] ID"
@@ -51,7 +51,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		flags.StringVar(&target, "target", state.InboxTargetChief, "Target queue (chief, worker, human, or staff name)")
 		flags.Func("parent", "Link to parent inbox item `ID`", setParent)
 		flags.Func("reply", "Alias for --parent", setParent)
-		flags.StringVar(&rawHarness, "harness", "", "Override target harness (agy or pi)")
+		flags.StringVar(&rawHarness, "harness", "", "Override target harness (agy, claude, or pi)")
 		flags.StringVar(&model, "model", "", "Override target model")
 		flags.StringVar(&effort, "effort", "", "Override target reasoning effort")
 		flags.Func("request-key", "Retry a submission without adding another item", func(key string) error {

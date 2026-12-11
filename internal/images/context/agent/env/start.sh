@@ -20,5 +20,11 @@ if [[ -n "${PACT_GIT_NAME:-}${PACT_GIT_EMAIL:-}${PACT_GIT_URL:-}" ]]; then
   source "$gitIdentity"
 fi
 
+# Claude Code disables terminal colours whenever CI exists, even with CI=0.
+if [[ -n "${CLAUDE_CONFIG_DIR:-}" && -t 1 ]]; then
+  unset CI
+  export TERM=xterm-256color COLORTERM=truecolor
+fi
+
 cd /home/pact/workspace
 exec "$@"

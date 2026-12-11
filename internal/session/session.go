@@ -3,6 +3,7 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/agy"
+	"github.com/alexghr/pact/internal/claude"
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/docker"
 	"github.com/alexghr/pact/internal/gitbroker"
@@ -55,6 +57,7 @@ type Terminal struct {
 // temporary run resources; restoring creates another run using the same state.
 type Session struct {
 	Record                       state.Session
+	DaemonClaudeDir              string
 	store                        *state.Store
 	nix                          Nix
 	configPath                   string
@@ -131,6 +134,13 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	if err := prepareOAuthStorage(&settings, s.Record.Workspace); err != nil {
 		return err
 	}
+	claudeDir, err := protectClaudeProfile(settings.HarnessStateRoot, s.Record.Workspace)
+	if err != nil {
+		return err
+	}
+	if claudeDir != s.DaemonClaudeDir {
+		return errors.New("the Claude Code profile directory changed since daemon startup")
+	}
 	servers, mcpCleanup, err := mcpServers(settings)
 	if err != nil {
 		return err
@@ -159,6 +169,9 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		http.Handler
 		Close()
 	}
+	runRefresh := func(ctx context.Context, configure func(*docker.ContainerConfig)) error {
+		return runAgentCommand(ctx, image, s.nix, configure)
+	}
 	var authPath string
 	switch s.Record.Backend {
 	case harness.Pi:
@@ -167,9 +180,10 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	case harness.Agy:
 		authPath = agy.AuthPath
 		auth, s.backendCleanup, err = agy.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume,
-			filepath.Join(settings.HarnessStateRoot, "agy"), settings.Permissions, func(refreshCtx context.Context, configure func(*docker.ContainerConfig)) error {
-				return runAgentCommand(refreshCtx, image, s.nix, configure)
-			})
+			filepath.Join(settings.HarnessStateRoot, "agy"), settings.Permissions, runRefresh)
+	case harness.Claude:
+		authPath = claude.AuthPath
+		auth, s.backendCleanup, err = claude.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume, claudeDir, rand.Text(), runRefresh)
 	default:
 		return fmt.Errorf("unsupported harness %q", s.Record.Backend)
 	}

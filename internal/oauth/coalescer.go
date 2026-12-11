@@ -38,7 +38,8 @@ func NewCoalescer[T any](timeout time.Duration, refresh func(context.Context) (T
 	return &Coalescer[T]{refresh: refresh, timeout: timeout}
 }
 
-func (r *Coalescer[T]) get(ctx context.Context) (T, error) {
+// Value waits for the shared refresh job without cancelling it if the caller leaves.
+func (r *Coalescer[T]) Value(ctx context.Context) (T, error) {
 	var zero T
 	r.mu.Lock()
 	if r.closed {
@@ -49,7 +50,7 @@ func (r *Coalescer[T]) get(ctx context.Context) (T, error) {
 	if job == nil {
 		job = &refreshJob[T]{done: make(chan struct{})}
 		r.active = job
-		go r.runJob(job)
+		go r.runJob(context.WithoutCancel(ctx), job)
 	}
 	job.waiters++
 	r.mu.Unlock()
@@ -68,9 +69,10 @@ func (r *Coalescer[T]) get(ctx context.Context) (T, error) {
 	}
 }
 
-func (r *Coalescer[T]) runJob(job *refreshJob[T]) {
-	// Detach from caller cancellation so a rotated refresh token finishes persisting.
-	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+func (r *Coalescer[T]) runJob(ctx context.Context, job *refreshJob[T]) {
+	// Keep the initiating request's values, but finish persisting a rotated
+	// refresh token even if that caller disconnects.
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
 	job.result, job.err = r.refresh(ctx)
@@ -91,7 +93,7 @@ func (r *Coalescer[T]) Handler(writeResult func(http.ResponseWriter, T), writeEr
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		result, err := r.get(req.Context())
+		result, err := r.Value(req.Context())
 		if err != nil {
 			if ctxErr := req.Context().Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return

@@ -244,6 +244,7 @@ func (s *inboxScheduler) provision(ctx context.Context, requested config.HostCon
 	if err != nil {
 		return 0, nil, err
 	}
+	run.DaemonClaudeDir = s.startupCfg.ClaudeDir
 	current := newLiveSession()
 	current.id = run.Record.ID
 	current.workspace = run.Record.Workspace
@@ -341,7 +342,7 @@ func (s *inboxScheduler) profileConfig(requested config.HostConfig) (config.Host
 	return loadInboxConfig(s.startupCfg)
 }
 
-func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoot string, mu *sync.Mutex, sessions map[int64]*liveSession, workers *sync.WaitGroup, opts session.Options, logger *slog.Logger, target string) (*liveSession, error) {
+func (s *inboxScheduler) launchInboxSession(runCtx context.Context, opts session.Options, target string) (*liveSession, error) {
 	if err := runCtx.Err(); err != nil {
 		return nil, err
 	}
@@ -350,25 +351,26 @@ func launchInboxSession(runCtx context.Context, store *state.Store, workspaceRoo
 			return nil, fmt.Errorf("create inbox workspace: %w", err)
 		}
 	}
-	mu.Lock()
+	s.mu.Lock()
 	if err := runCtx.Err(); err != nil {
-		mu.Unlock()
+		s.mu.Unlock()
 		return nil, err
 	}
-	run, err := newSessionRun(runCtx, store, workspaceRoot, opts)
+	run, err := newSessionRun(runCtx, s.store, s.startupCfg.WorkspaceRoot, opts)
 	if err != nil {
-		mu.Unlock()
+		s.mu.Unlock()
 		return nil, err
 	}
+	run.DaemonClaudeDir = s.startupCfg.ClaudeDir
 	current := newLiveSession()
 	current.id = run.Record.ID
 	current.workspace = run.Record.Workspace
 	current.idleTimeout = automatedIdleTimeout
-	current.logger = sessionLogger(logger, run.Record, opts.InboxItemID, target)
-	sessions[current.id] = current
-	mu.Unlock()
+	current.logger = sessionLogger(s.sessionLog, run.Record, opts.InboxItemID, target)
+	s.sessions[current.id] = current
+	s.mu.Unlock()
 
-	workers.Go(func() { startLiveSession(current, runCtx, run, docker.TerminalSize{Rows: 24, Cols: 80}) })
+	s.workers.Go(func() { startLiveSession(current, runCtx, run, docker.TerminalSize{Rows: 24, Cols: 80}) })
 	return current, nil
 }
 
@@ -489,7 +491,7 @@ func serveSetup(ctx context.Context, cfg config.HostConfig, logger *slog.Logger,
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	setupRun, err := session.NewSetup(runCtx, requested.HarnessStateRoot, req.Setup)
+	setupRun, err := session.NewSetup(runCtx, requested, req.Setup)
 	if err != nil {
 		_ = encoder.Encode(response{Error: err.Error()})
 		return
@@ -514,6 +516,9 @@ func validateSessionConfig(daemon config.HostConfig, path string) (config.HostCo
 	}
 	if requested.DatabasePath != daemon.DatabasePath || requested.WorkspaceRoot != daemon.WorkspaceRoot {
 		return config.HostConfig{}, fmt.Errorf("daemon storage differs from %s; restart it with pact --config %q daemon", path, path)
+	}
+	if requested.ClaudeDir != daemon.ClaudeDir {
+		return config.HostConfig{}, fmt.Errorf("harnessStateRoot/claude in %s resolves to a different directory than the daemon uses. Restart the daemon with pact --config %q daemon", path, path)
 	}
 	return requested, nil
 }

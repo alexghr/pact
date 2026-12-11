@@ -333,7 +333,6 @@ type supervisor struct {
 	heartbeatInterval time.Duration
 	shutdownGrace     time.Duration
 	stopChild         func()
-	client            *http.Client
 
 	socketDir    string
 	socketPath   string
@@ -407,20 +406,15 @@ func newSupervisor(options harness.Options, bindingURL, stateDir string, interva
 		heartbeatInterval: interval,
 		shutdownGrace:     serverShutdownGrace,
 		stopChild:         stopChild,
-		client: &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return errors.New("redirects are not allowed")
-			},
-		},
-		socketDir:       socketDir,
-		socketPath:      socketPath,
-		listener:        listener,
-		cancelServer:    cancelServer,
-		boundRef:        options.BackendRef,
-		promptConfirmed: initialPrompt == "",
-		state:           harness.ActivityUnknown,
-		pendingAsks:     make(map[string]string),
-		revision:        1,
+		socketDir:         socketDir,
+		socketPath:        socketPath,
+		listener:          listener,
+		cancelServer:      cancelServer,
+		boundRef:          options.BackendRef,
+		promptConfirmed:   initialPrompt == "",
+		state:             harness.ActivityUnknown,
+		pendingAsks:       make(map[string]string),
+		revision:          1,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /hook", s.handleHook)
@@ -780,7 +774,7 @@ func (s *supervisor) confirmPreInvocation(ctx context.Context, conversationID st
 }
 
 func (s *supervisor) postBinding(ctx context.Context, binding harness.Binding) error {
-	return s.postJSON(ctx, s.bindingURL, 10*time.Second, binding, nil)
+	return harness.PostBridge(ctx, s.bindingURL, 10*time.Second, binding, nil)
 }
 
 func (s *supervisor) heartbeatLoop(ctx context.Context) {
@@ -884,34 +878,6 @@ func (s *supervisor) reportActivityLocked(ctx context.Context) {
 
 func (s *supervisor) postActivity(ctx context.Context, activity harness.Activity) (harness.Control, error) {
 	var control harness.Control
-	err := s.postJSON(ctx, s.activityURL, 4*time.Second, activity, &control)
+	err := harness.PostBridge(ctx, s.activityURL, 4*time.Second, activity, &control)
 	return control, err
-}
-
-func (s *supervisor) postJSON(ctx context.Context, url string, timeout time.Duration, payload, reply any) error {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return fmt.Errorf("request rejected with HTTP %d", resp.StatusCode)
-	}
-	if reply == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil
-	}
-	return json.NewDecoder(resp.Body).Decode(reply)
 }

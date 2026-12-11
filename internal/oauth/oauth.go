@@ -27,6 +27,7 @@ type TokenResponse struct {
 	TokenType   string    `json:"token_type"`
 	ExpiresIn   int64     `json:"expires_in"`
 	Expiry      time.Time `json:"expiry,omitzero"`
+	Scope       string    `json:"scope,omitempty"`
 }
 
 // ErrorResponse is an RFC 6749 §5.2 OAuth2 error payload.
@@ -178,7 +179,7 @@ func NewRefresher(cfg RefresherConfig) *Refresher {
 // Token returns a fresh token, coalescing concurrent callers onto one job.
 // Canceling ctx releases the caller without aborting an in-flight refresh.
 func (r *Refresher) Token(ctx context.Context) (*oauth2.Token, error) {
-	return r.get(ctx)
+	return r.Value(ctx)
 }
 
 func (r *Refresher) refresh(ctx context.Context) (*oauth2.Token, error) {

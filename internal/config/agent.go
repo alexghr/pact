@@ -7,9 +7,10 @@ import (
 )
 
 type AgentConfig struct {
-	GitURL     *url.URL
-	BindingURL string
-	AuthURL    string
+	GitURL          *url.URL
+	BindingURL      string
+	AuthURL         string
+	ClaudeConfigDir string
 }
 
 func LoadAgent() (AgentConfig, error) {
@@ -19,8 +20,9 @@ func LoadAgent() (AgentConfig, error) {
 	}
 
 	return AgentConfig{
-		GitURL:     gitURL,
-		BindingURL: os.Getenv("PACT_BINDING_URL"),
-		AuthURL:    os.Getenv("PACT_AUTH_URL"),
+		GitURL:          gitURL,
+		BindingURL:      os.Getenv("PACT_BINDING_URL"),
+		AuthURL:         os.Getenv("PACT_AUTH_URL"),
+		ClaudeConfigDir: os.Getenv("CLAUDE_CONFIG_DIR"),
 	}, nil
 }

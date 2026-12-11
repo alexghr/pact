@@ -1,6 +1,6 @@
 # Pact
 
-Pact runs [Pi](https://pi.dev) (the default) or [Antigravity CLI](https://antigravity.google/product/antigravity-cli) in isolated containers.
+Pact runs [Pi](https://pi.dev) (the default), [Antigravity CLI](https://antigravity.google/product/antigravity-cli), or [Claude Code](https://code.claude.com/) in isolated containers.
 
 ## Running sessions
 
@@ -18,7 +18,7 @@ Build with `./shell p-build`, then run `./pact daemon` in a separate terminal
 ./pact start --chief        # Work with the Chief at its persistent desk
 ```
 
-`pact start` is an alias for starting a new session. Both accept `--harness agy|pi`, workspace, model,
+`pact start` is an alias for starting a new session. Both accept `--harness agy|claude|pi`, workspace, model,
 effort, config, DinD and host-network flags. `--model` and `--effort` use the
 selected harness’s native values; omit them to use its defaults. Add `--prompt TEXT` (or `-p TEXT`)
 to submit an initial task in the native TUI, with or without `--detach`.
@@ -44,7 +44,7 @@ there is no parent inbox item or required triage decision. Cold resume keeps
 the workspace and conversation but does not re-inject the role prompt or the
 private `pact_chief` tools.
 
-Detached manual and resumed sessions (both Pi and Antigravity) shut down
+Detached manual and resumed sessions shut down
 gracefully after 30 continuous minutes of genuine idleness; automated inbox runs
 (Chief of Staff triage, anonymous `worker`, and named `staff` sessions) shut
 down after 3 seconds of idleness once their turn settles. Attached sessions,
@@ -68,6 +68,12 @@ session. If renewal fails, run `./pact setup agy` on the host and retry in the
 same conversation. Antigravity sessions receive configured MCP servers, bundled
 skills, container instructions, and detached idle shutdown. See
 [Antigravity integration](docs/agy.md).
+
+For Claude Code, run `./pact setup claude`, sign in with your subscription,
+configure your preferences, and exit Claude. Then run
+`./pact start --harness claude --model sonnet --effort medium`.
+Pact keeps the real refresh token out of worker containers. See
+[Claude Code integration](docs/claude.md).
 
 For Pi, configure providers on the host in `~/.pi/agent/auth.json` and
 `~/.pi/agent/models.json`. Pact snapshots these files for every new execution;
@@ -207,7 +213,7 @@ staff:
     workspace: ~/workspaces/lexy
 ```
 
-Each staff entry supports `description`, optional `harness` (`"pi"` or `"agy"`,
+Each staff entry supports `description`, optional `harness` (`"pi"`, `"agy"`, or `"claude"`,
 falling back to `defaultHarness` then `"pi"`), `model`, `effort`, `prompt`
 (appended to that worker's system prompt), and `workspace` (defaulting to
 `<workspaceRoot>/staff/<name>`). Staff names must start with an ASCII letter or
@@ -254,7 +260,7 @@ The catalogue defaults to `~/.local/state/pact/store.sqlite`; managed workspaces
 default to `~/.local/state/pact/workspaces/`. `XDG_STATE_HOME` overrides
 `~/.local/state`.
 Set `databasePath`, `workspaceRoot`, `harnessStateRoot`, `oauthDir`, and optional
-`defaultHarness` (`"pi"` or `"agy"`) in `~/.config/pact/config.yaml`
+`defaultHarness` (`"pi"`, `"agy"`, or `"claude"`) in `~/.config/pact/config.yaml`
 (or the file selected by `pact --config PATH daemon`) to choose other locations
 and defaults:
 
@@ -269,12 +275,12 @@ defaultHarness: pi
 Relative paths resolve against the config directory. The managed workspace root
 must not contain the database, harness state root, OAuth grant directory, or
 Pact config. For `-w PATH`, you choose everything exposed to the agent, except
-that workspaces are rejected if they contain `oauthDir` when OAuth MCP servers
-are configured.
+that workspaces must not overlap the Claude host credential directory, and
+may not contain `oauthDir` when OAuth MCP servers are configured.
 
-The daemon selects storage locations at startup. Start clients with the same
-config, or another config with matching `databasePath` and `workspaceRoot`.
-If those paths differ, restart the daemon with the intended config.
+The daemon selects storage locations at startup. Other client configs must use
+the same `databasePath` and `workspaceRoot`, and `<harnessStateRoot>/claude` must
+resolve to the same directory. Restart the daemon to change these locations.
 
 Existing catalogues are not moved automatically. To keep an older installation,
 set `databasePath` to its existing `sessions.db` and `workspaceRoot` to its existing
@@ -374,7 +380,7 @@ upstream tool names; other tool calls are denied on the host.
 
 Optionally configure top-level `permissions.ask` in `config.yaml` with Go
 regular expressions to pause for confirmation before matching agent shell
-commands or MCP tool calls (`<server>/<tool>`) in Pi and Antigravity sessions:
+commands or MCP tool calls (`<server>/<tool>`):
 
 ```yaml
 permissions:
@@ -385,12 +391,12 @@ permissions:
       - '^linear/create_'
 ```
 
-Matching calls report `blocked` while waiting for approval, so detached idle
-shutdown does not interrupt them. Run `pact attach <id>` to allow once, allow
-for the session, or deny. Unmatched calls run unattended. When permissions
-are omitted or empty, Pi adds no approval prompts and `agy` runs with
-`--dangerously-skip-permissions`. See [Pi integration](docs/pi.md#tool-approvals)
-for Pi's grant scope.
+Detached idle shutdown does not interrupt pending approvals. Run
+`pact attach <id>` to answer the native approval prompt. Pact allows unmatched
+calls across all three harnesses. Claude can still request user input or
+enforce native restrictions. With no rules, Pi adds no approval
+prompts and Antigravity and Claude Code start in bypass mode. See
+[Pi integration](docs/pi.md#tool-approvals) and [Claude Code integration](docs/claude.md).
 
 These prompts are a best-effort guardrail, not a security boundary. Keep hard
 limits on the host with `mcp.<name>.allowedTools`, `git.allowedRemotes`, and

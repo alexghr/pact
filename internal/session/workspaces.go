@@ -47,6 +47,31 @@ func checkWorkspace(w state.Workspace) error {
 	return nil
 }
 
+// protectClaudeProfile refuses overlaps even before setup creates the grant,
+// so an already-running worker cannot see credentials saved by later setup.
+func protectClaudeProfile(harnessRoot, workspace string) (string, error) {
+	root, err := config.CanonicalPath(workspace)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace: %w", err)
+	}
+	dir, err := config.CanonicalPath(filepath.Join(harnessRoot, "claude"))
+	if err != nil {
+		return "", fmt.Errorf("resolve Claude Code profile root: %w", err)
+	}
+	fromWorkspace, err := filepath.Rel(root, dir)
+	if err != nil {
+		return "", err
+	}
+	fromProfile, err := filepath.Rel(dir, root)
+	if err != nil {
+		return "", err
+	}
+	if filepath.IsLocal(fromWorkspace) || filepath.IsLocal(fromProfile) {
+		return "", errors.New("mounted workspace must not overlap the host Claude credential directory")
+	}
+	return dir, nil
+}
+
 func resolveWorkspace(workspace string) (string, error) {
 	workspace, err := filepath.Abs(workspace)
 	if err != nil {
