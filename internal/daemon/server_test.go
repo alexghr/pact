@@ -19,6 +19,7 @@ import (
 
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/docker"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/session"
 	"github.com/alexghr/pact/internal/state"
 	"go.yaml.in/yaml/v4"
@@ -89,6 +90,91 @@ func TestStartStaffProfile(t *testing.T) {
 		if _, err := scheduler.prepareStart(ctx, fresh, tc.req); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("prepareStart(%+v) error = %v, want %q", tc.req, err, tc.want)
 		}
+	}
+}
+
+func TestRolePermissionsInheritance(t *testing.T) {
+	ctx := t.Context()
+	path, startup, store := newInboxTestEnv(t, nil)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString(`
+permissions:
+  mcp:
+    allow: &default_mcp
+      forgejo: ['^get_issue$']
+    ask:
+      forgejo: ['^create_']
+  commands:
+    ask: ['\bgit\b.*\bpush\b']
+staff:
+  amy: {}
+  bob:
+    permissions:
+      mcp:
+        allow: {}
+      commands:
+        ask: []
+  lexy:
+    permissions:
+      mcp:
+        allow:
+          <<: *default_mcp
+          alerts: ['.*']
+          forgejo: []
+`)
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := newTestInboxScheduler(startup, store)
+	for _, tc := range []struct {
+		name                    string
+		forgejo, alerts, askCmd bool
+	}{
+		{"amy", true, false, true},
+		{"bob", false, false, false},
+		{"lexy", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(perms *harness.Permissions) {
+				t.Helper()
+				if perms == nil {
+					t.Fatalf("missing resolved permissions for %s", tc.name)
+				}
+				matcher, err := harness.CompilePermissions(*perms)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if matcher.AllowsMCPServer("forgejo") != tc.forgejo ||
+					matcher.AllowsMCPServer("alerts") != tc.alerts ||
+					(tc.forgejo && (!matcher.AllowsMCP("forgejo", "get_issue") || matcher.AllowsMCP("forgejo", "delete_repo"))) ||
+					(matcher.EvaluateCommand("git push") == harness.PermissionAsk) != tc.askCmd ||
+					matcher.EvaluateMCP("forgejo", "create_issue") != harness.PermissionAsk {
+					t.Fatalf("unexpected permissions for %s: %+v", tc.name, *perms)
+				}
+			}
+			named, err := scheduler.prepareStart(ctx, profiles, request{Staff: tc.name, Options: &session.Options{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(named.Permissions)
+			manual, err := scheduler.prepareStart(ctx, profiles, request{Options: &session.Options{Workspace: named.Workspace}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(manual.Permissions)
+			inbox, err := staffSessionOptions(profiles, state.InboxItem{Target: tc.name}, profiles.Staff[tc.name])
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(inbox.Permissions)
+		})
 	}
 }
 

@@ -75,9 +75,9 @@ func TestPiMCPApprovals(t *testing.T) {
 	t.Cleanup(binding.Close)
 	options := harness.Options{
 		MCP: map[string]string{"test-server": endpoint.URL},
-		Permissions: harness.Permissions{Ask: harness.PermissionRules{
+		Permissions: harness.Permissions{MCP: harness.MCPPermissions{
 			// Go's POSIX character class and the original, non-sanitized MCP names.
-			MCP: []string{`^test-[[:lower:]]+/read-value$`},
+			Ask: map[string][]string{"test-server": {`^read-[[:lower:]]+$`}},
 		}},
 	}
 	extension, stopPermissions, err := PrepareExtension(t.TempDir(), options, binding.URL, "")

@@ -13,14 +13,9 @@ mcp:
   forgejo:
     url: http://127.0.0.1:3000/mcp
     tokenFile: forgejo-token
-    allowedTools:
-      - '^get_.*$'
-      - '^list_.*$'
   linear:
     url: https://mcp.linear.app/mcp
     oauth: {}
-    allowedTools:
-      - '^list_.*$'
 ```
 
 `url` is the complete MCP endpoint, rather than a web or REST API URL.
@@ -54,8 +49,6 @@ mcp:
       clientInfo:                     # optional; sent during discovery initialize probe
         name: pact
         version: 1.0.0
-    allowedTools:
-      - '^list_.*$'
 ```
 
 Sign in, inspect status, or remove a local grant on the host:
@@ -99,36 +92,93 @@ additionally verifies that explicit `-w PATH` workspaces do not contain
 the same fields; names may contain letters, digits, underscores, or hyphens.
 Pact registers each server under its map key. Omit an entry to disable it.
 
-### Tool permissions
+### Tool permissions and role scoping
 
-`allowedTools` is an allow-list of Go regular expressions for that server's
-upstream tool names, without a server or client-added prefix. A `tools/call`
-request is forwarded only if its `params.name` matches at least one pattern.
-Matching is case-sensitive by default and uses normal regex substring matching;
-use `^` and `$` to match a whole name. For example, `^get_issue$` allows exactly
-`get_issue`, and `^(get|list)_.*$` allows names beginning with `get_` or `list_`.
+MCP servers defined under `mcp` carry connection and authentication settings
+only; access is controlled centrally under `permissions` in `config.yaml`:
 
-Calls not matching `allowedTools` are denied. Omitting `allowedTools` denies
-every tool call, including for existing server entries. To explicitly allow
-every tool on the host, set `allowedTools: ['.*']`. For interactive confirmation
-prompts on allowed MCP tools in Pi or Antigravity, configure top-level
-[`permissions.ask.mcp`](../README.md#permissions) in `config.yaml`.
-Invalid regexes prevent session startup and identify the server and pattern index.
-Permissions are read when a session starts or resumes; restart the run to apply
-config edits. Token files continue to be read on every forwarded request.
+```yaml
+permissions:
+  mcp:
+    allow: &default_mcp
+      forgejo: ['^(get|list)_.*$']
+      linear:  ['^(list|create)_.*$']
+    ask:
+      linear:  ['^create_']
+  commands:
+    ask:
+      - '\bgit\b.*\bpush\b'
 
-Denied calls receive HTTP 403 with a JSON-RPC error identifying Pact's policy
-rejection and preserving the request ID. They never reach the upstream server.
-`tools/list` remains unchanged, so clients can
-still discover tools they cannot call. These rules restrict tool names only:
-tool arguments and other MCP methods (including resources and prompts) are not
-restricted by this allow-list.
+chief:
+  permissions:
+    mcp:
+      allow:
+        alerts: ['^send_message$']
+
+staff:
+  bob:
+    permissions:
+      mcp:
+        allow:
+          <<: *default_mcp        # inherits linear, overrides only forgejo
+          forgejo: ['.*']
+  amy: {}                         # inherits top-level permissions
+  lexy:
+    permissions:
+      mcp:
+        allow: {}                 # no configured MCP servers
+```
+
+- **`permissions.mcp.allow`** is a deny-by-default map from configured server
+  name to Go regular expressions matched against that server's upstream tool
+  names (without a server or client prefix). Matching is case-sensitive and
+  uses normal regex substring matching; anchor with `^` and `$` (for example,
+  `^get_issue$` or `^(get|list)_.*$`) to match whole tool names. Omitting
+  `allow` (or setting `{}`) exposes no configured servers; mapping a server to
+  `[]` disables it (useful with YAML `<<` merges). To explicitly allow every
+  tool on a server, map it to `['.*']`.
+- Servers absent from `permissions.mcp.allow` (or mapped to `[]`) are neither
+  registered in the harness nor reachable through the session's host bridge.
+  On mounted servers, `mcpproxy` filters `tools/list` (both JSON and SSE
+  responses, including event-stream replay) to hide disallowed tools and
+  rejects disallowed `tools/call` requests on the host with HTTP 403 and a
+  JSON-RPC error preserving the request ID.
+- **`permissions.mcp.ask`** (keyed by server name) and
+  **`permissions.commands.ask`** configure best-effort interactive confirmation
+  prompts enforced inside the harness (see
+  [`README.md#permissions`](../README.md#permissions)). Host `allow` rules are
+  never sent to the container and do not disable harness bypass mode when `ask`
+  is empty.
+- **Role overrides**: Top-level `permissions` applies to ephemeral sessions and
+  as the default for `chief` and `staff`. `chief.permissions` and
+  `staff.<name>.permissions` override `mcp.allow`, `mcp.ask`, and `commands.ask`
+  independently: an omitted field inherits the top-level default, while `{}` or
+  `[]` explicitly clears it for that role. Use YAML anchors and `<<` merge keys
+  when a role should inherit the default server map and add, override, or
+  disable (`[]`) individual servers. All harnesses (Pi, Antigravity, and Claude
+  Code) use the same policy. It applies to inbox runs and interactive starts on
+  Chief and staff workspaces, and is reapplied from the daemon's profile config
+  on cold resume based on the saved workspace. A live execution keeps its
+  existing policy; restart the run to apply config edits. Token files continue
+  to be read on every forwarded request.
+- The Chief's private `pact_chief` tools are unaffected by `permissions.mcp.allow`
+  wherever Pact supplies them. Because a restricted Chief can still dispatch
+  work to configured staff, it can reach any server exposed to those staff
+  members; restrict staff permissions as well when limiting what Chief triage
+  can reach indirectly.
+
+Invalid regexes fail config loading and identify the field and index.
+Host filtering covers Pact-bridged servers and their tools, not resources or
+prompts on a mounted server, tool arguments, or connections the harness or
+agent makes independently. Scope upstream credentials when arguments or
+non-tool MCP methods must be restricted.
 
 POST bodies must be single, uncompressed JSON message objects, limited to 1 MiB.
 The proxy matches JSON field names case-sensitively when inspecting the method,
 tool name, and arguments. Invalid JSON, duplicate object names, invalid UTF-8,
-and JSON-RPC batches are rejected before forwarding. Other HTTP methods pass
-through unchanged, including GET for streaming and DELETE for session cleanup.
+JSON-RPC batches, and HTTP upgrade requests are rejected before forwarding.
+Other HTTP methods pass through unchanged, including GET for streaming and
+DELETE for session cleanup.
 
 ## HTTP infrastructure
 

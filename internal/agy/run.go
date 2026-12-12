@@ -140,9 +140,9 @@ func runWithPaths(ctx context.Context, options harness.Options, bindingURL strin
 
 func buildAgyArgs(options harness.Options, settingsPath string) []string {
 	var args []string
-	// Keep --dangerously-skip-permissions when no permissions rules are
+	// Keep --dangerously-skip-permissions when no ask rules are
 	// configured so unattended setups have zero behavior change.
-	if options.Permissions.Empty() {
+	if !options.Permissions.HasAsk() {
 		args = append(args, "--dangerously-skip-permissions")
 	}
 	if options.Model != "" {

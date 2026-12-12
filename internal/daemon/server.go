@@ -227,7 +227,7 @@ func (s *inboxScheduler) provision(ctx context.Context, requested config.HostCon
 		if busyErr := checkProfileWorkspaceFree(ctx, s.store, profiles, s.sessions, saved.Workspace); busyErr != nil {
 			return 0, nil, busyErr
 		}
-		run, err = restoreSessionRun(ctx, s.store, saved.ID, req.ConfigPath)
+		run, err = restoreSessionRun(ctx, s.store, saved.ID, req.ConfigPath, workspacePermissions(profiles, saved.Workspace))
 	default:
 		current := s.sessions[req.SessionID]
 		if current != nil {
@@ -288,6 +288,7 @@ func (s *inboxScheduler) prepareStart(ctx context.Context, requested config.Host
 	if err := checkProfileWorkspaceFree(ctx, s.store, profiles, s.sessions, workspace); err != nil {
 		return session.Options{}, err
 	}
+	options.Permissions = workspacePermissions(profiles, workspace)
 	if useProfile {
 		if err := os.MkdirAll(options.Workspace, 0o700); err != nil {
 			return session.Options{}, fmt.Errorf("create profile workspace: %w", err)
@@ -437,19 +438,38 @@ func staffForWorkspace(cfg config.HostConfig, canonicalWorkspace string) (string
 	return "", false
 }
 
-// Requires the daemon registry lock. Prevents starting or restoring another
-// session on a profile workspace while it is reserved or active.
-func checkProfileWorkspaceFree(ctx context.Context, store *state.Store, cfg config.HostConfig, sessions map[int64]*liveSession, canonicalWorkspace string) error {
-	target, ok := staffForWorkspace(cfg, canonicalWorkspace)
-	profile := fmt.Sprintf("staff %q", target)
+func profileForWorkspace(cfg config.HostConfig, canonicalWorkspace string) string {
 	if cfg.Chief != nil {
 		workspace, err := config.CanonicalPath(chiefWorkspacePath(cfg))
 		if err == nil && workspace == canonicalWorkspace {
-			target, profile, ok = state.InboxTargetChief, "chief", true
+			return state.InboxTargetChief
 		}
 	}
-	if !ok {
+	name, _ := staffForWorkspace(cfg, canonicalWorkspace)
+	return name
+}
+
+func workspacePermissions(cfg config.HostConfig, canonicalWorkspace string) *harness.Permissions {
+	switch target := profileForWorkspace(cfg, canonicalWorkspace); target {
+	case "":
 		return nil
+	case state.InboxTargetChief:
+		return new(cfg.ChiefPermissions())
+	default:
+		return new(cfg.StaffPermissions(cfg.Staff[target]))
+	}
+}
+
+// Requires the daemon registry lock. Prevents starting or restoring another
+// session on a profile workspace while it is reserved or active.
+func checkProfileWorkspaceFree(ctx context.Context, store *state.Store, cfg config.HostConfig, sessions map[int64]*liveSession, canonicalWorkspace string) error {
+	target := profileForWorkspace(cfg, canonicalWorkspace)
+	if target == "" {
+		return nil
+	}
+	profile := "chief"
+	if target != state.InboxTargetChief {
+		profile = fmt.Sprintf("staff %q", target)
 	}
 	if activeID := activeWorkspaceSession(sessions, canonicalWorkspace); activeID != 0 {
 		return fmt.Errorf("%s workspace is busy with active session %d; attach with pact attach %d or wait for it to stop", profile, activeID, activeID)

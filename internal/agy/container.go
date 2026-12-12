@@ -386,7 +386,7 @@ func readMirroredSettings(harnessDir string, permissions harness.Permissions) ([
 	}
 	settings["trustedWorkspaces"] = trustedBytes
 
-	if !permissions.Empty() {
+	if permissions.HasAsk() {
 		configureInteractivePermissionsSettings(settings)
 	}
 

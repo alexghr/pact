@@ -14,7 +14,7 @@ import (
 // servePermissions exposes read-only decisions for this Pi invocation. Even
 // with host networking, it listens only on loopback with an unguessable path.
 func servePermissions(permissions harness.Permissions) (string, func(), error) {
-	if permissions.Empty() {
+	if !permissions.HasAsk() {
 		return "", func() {}, nil
 	}
 	matcher, err := harness.CompilePermissions(permissions)

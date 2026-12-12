@@ -198,9 +198,11 @@ func TestRetryOutcomeSurvivesClearBeforeHeartbeat(t *testing.T) {
 
 func TestHooksApplyPactPermissions(t *testing.T) {
 	permissions, err := harness.CompilePermissions(harness.Permissions{
-		Ask: harness.PermissionRules{
-			Commands: []string{`^git push\b`},
-			MCP:      []string{`^team__tools/write$`},
+		MCP: harness.MCPPermissions{
+			Ask: map[string][]string{"team__tools": {`^write$`}},
+		},
+		Commands: harness.CommandPermissions{
+			Ask: []string{`^git push\b`},
 		},
 	})
 	if err != nil {

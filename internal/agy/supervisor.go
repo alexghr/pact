@@ -369,7 +369,7 @@ func newSupervisor(options harness.Options, bindingURL, stateDir string, interva
 		interval = heartbeatInterval
 	}
 	var perms *harness.PermissionMatcher
-	if !options.Permissions.Empty() {
+	if options.Permissions.HasAsk() {
 		var err error
 		perms, err = harness.CompilePermissions(options.Permissions)
 		if err != nil {
@@ -576,7 +576,7 @@ func (s *supervisor) evaluatePreToolUse(ev hookPayload) hookDecision {
 	}
 	switch outcome {
 	case harness.PermissionAsk:
-		return hookDecision{Decision: "ask", Reason: "Requires approval under Pact permissions.ask policy"}
+		return hookDecision{Decision: "ask", Reason: "Requires approval under Pact permissions policy"}
 	default:
 		return hookDecision{Decision: "auto_approve"}
 	}

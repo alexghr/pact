@@ -75,8 +75,9 @@ Pact excludes project and local settings files from the workspace. It
 loads its configured MCP servers, bundled skills, and container instructions.
 Host Git and MCP credentials remain behind their respective brokers.
 
-With no `permissions.ask` rules, Claude Code starts in native bypass mode inside
-the worker without a confirmation dialog. This applies to new and resumed sessions.
+With no `permissions.commands.ask` or `permissions.mcp.ask` rules, Claude Code
+starts in native bypass mode inside the worker without a confirmation dialog.
+This applies to new and resumed sessions.
 With rules configured, the adapter asks for confirmation on
 matching Bash and MCP calls. It also asks if it cannot identify the command
 or MCP target. Pact explicitly allows other ordinary tool calls. Claude still

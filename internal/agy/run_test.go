@@ -145,7 +145,7 @@ func TestValidateSavedConversationAndResumeArgs(t *testing.T) {
 	}
 
 	gatedArgs := buildAgyArgs(harness.Options{
-		Permissions: harness.Permissions{Ask: harness.PermissionRules{Commands: []string{"git push"}}},
+		Permissions: harness.Permissions{Commands: harness.CommandPermissions{Ask: []string{"git push"}}},
 	}, "")
 	if slices.Contains(gatedArgs, "--dangerously-skip-permissions") {
 		t.Fatalf("non-empty permissions must omit --dangerously-skip-permissions: %v", gatedArgs)
@@ -897,9 +897,11 @@ func TestSupervisorPreToolUsePermissionsAndBlockedTransitions(t *testing.T) {
 	activities := newActivityRecorder(t)
 
 	perms := harness.Permissions{
-		Ask: harness.PermissionRules{
-			Commands: []string{`\bgit\b.*\bpush\b`},
-			MCP:      []string{`^linear/create_`},
+		MCP: harness.MCPPermissions{
+			Ask: map[string][]string{"linear": {`^create_`}},
+		},
+		Commands: harness.CommandPermissions{
+			Ask: []string{`\bgit\b.*\bpush\b`},
 		},
 	}
 	child := startSupervisedChild(t, ctx, cancel, harness.Options{Permissions: perms}, bindings.server.URL, activities, nil, nil, nil)

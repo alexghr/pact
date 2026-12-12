@@ -24,7 +24,7 @@ type Authenticator func(*http.Request) error
 // Other end-to-end headers and bodies pass through, including streaming replies.
 // The upstream is trusted not to reflect credentials in its responses; response
 // payloads are not inspected or redacted.
-func NewHTTP(endpoint string, authenticate Authenticator) (http.Handler, error) {
+func NewHTTP(endpoint string, authenticate Authenticator) (*httputil.ReverseProxy, error) {
 	target, err := url.Parse(endpoint)
 	if err != nil || target.Hostname() == "" ||
 		(target.Scheme != "http" && target.Scheme != "https") ||

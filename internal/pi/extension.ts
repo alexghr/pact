@@ -147,9 +147,7 @@ function trackActivity(pi: ExtensionAPI, url: string, hasPrompt: boolean) {
   });
 }
 
-function gateTools(pi: ExtensionAPI, url: string, ask: { commands?: string[]; mcp?: string[] }) {
-  const checkCommands = Boolean(ask.commands?.length);
-  const checkMCP = Boolean(ask.mcp?.length);
+function gateTools(pi: ExtensionAPI, url: string, checkCommands: boolean, checkMCP: boolean) {
   const labels = new Map<string, string>();
   if (checkMCP) {
     // Pi sanitizes, truncates and disambiguates MCP tool IDs. The original
@@ -177,7 +175,7 @@ function gateTools(pi: ExtensionAPI, url: string, ask: { commands?: string[]; mc
   pi.on("session_start", () => { grants.clear(); });
   let pending = Promise.resolve();
   const unavailable = { block: true, reason: "Pact could not evaluate permissions for this tool call" };
-  const denied = { block: true, reason: "Tool call not approved under Pact permissions.ask" };
+  const denied = { block: true, reason: "Tool call not approved under Pact permissions policy" };
   pi.on("tool_call", async (event, ctx) => {
     let target: { command: string } | { server: string; tool: string };
     let action: string;
@@ -214,7 +212,7 @@ function gateTools(pi: ExtensionAPI, url: string, ask: { commands?: string[]; mc
     } catch {
       return unavailable;
     }
-    if (!ctx.hasUI) return { block: true, reason: "Pact permissions.ask requires an interactive UI" };
+    if (!ctx.hasUI) return { block: true, reason: "Pact permission approval requires an interactive UI" };
 
     // Nested calls (e.g. from Promise.all in codemode) can reach this hook in
     // parallel. Keep one approval visible and recheck grants when it is our turn.
@@ -236,8 +234,10 @@ export default function (pi: ExtensionAPI) {
   const dir = dirname(fileURLToPath(import.meta.url));
   const options = JSON.parse(readFileSync(join(dir, "options.json"), "utf8"));
   trackActivity(pi, options.activityURL, Boolean(options.prompt));
-  if (options.permissions?.ask) {
-    gateTools(pi, options.permissionsURL, options.permissions.ask);
+  const checkCommands = Boolean(options.permissions?.commands?.ask?.length);
+  const checkMCP = Object.values(options.permissions?.mcp?.ask ?? {}).some((rules) => Array.isArray(rules) && rules.length > 0);
+  if (checkCommands || checkMCP) {
+    gateTools(pi, options.permissionsURL, checkCommands, checkMCP);
   }
   // Keep this invocation's binding across native /new, /resume and /reload.
   const bound = join(dir, "bound");

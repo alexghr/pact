@@ -1298,7 +1298,7 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 		}
 		return &session.Session{Record: saved}, nil
 	}
-	restoreSessionRun = func(runCtx context.Context, st *state.Store, id int64, _ string) (*session.Session, error) {
+	restoreSessionRun = func(runCtx context.Context, st *state.Store, id int64, _ string, _ *harness.Permissions) (*session.Session, error) {
 		saved, err := st.Session(runCtx, id)
 		if err != nil {
 			return nil, err
@@ -1656,8 +1656,10 @@ func TestInteractiveChiefTools(t *testing.T) {
 	ctx := t.Context()
 	path, cfg, store := newInboxTestEnv(t, &config.Chief{
 		Harness: "agy", Model: "chief-model", Effort: "low", Prompt: "Keep a release log.",
+		Permissions:          harness.Permissions{MCP: harness.MCPPermissions{Allow: map[string][]string{"alerts": {`.*`}}}},
 		MaxDispatchesPerTurn: new(1), MaxHumanMessagesPerTurn: new(1),
 	})
+	cfg.Permissions = harness.Permissions{MCP: harness.MCPPermissions{Allow: map[string][]string{"forgejo": {`.*`}}}}
 	cfg.Staff = map[string]config.Staff{"Bob": {Harness: "pi", Model: "staff-model"}}
 	writeHostConfig(t, path, cfg)
 	cfg, err := config.Load(path)
@@ -1677,6 +1679,16 @@ func TestInteractiveChiefTools(t *testing.T) {
 		!strings.Contains(opts.SystemPrompt, "## Operator instructions\n\nKeep a release log.") ||
 		!strings.Contains(opts.SystemPrompt, "/home/pact/workspace") || strings.Contains(opts.SystemPrompt, "## Decision contract") {
 		t.Fatalf("interactive Chief profile = %+v", opts)
+	}
+	if opts.Permissions == nil {
+		t.Fatal("interactive Chief missing resolved permissions")
+	}
+	matcher, err := harness.CompilePermissions(*opts.Permissions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matcher.AllowsMCPServer("alerts") || matcher.AllowsMCPServer("forgejo") {
+		t.Fatal("interactive Chief must have alerts but not forgejo")
 	}
 	handler := opts.ExtraMCP[chief.MCPServerName]
 	if handler == nil {

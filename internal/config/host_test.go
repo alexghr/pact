@@ -634,8 +634,6 @@ mcp:
   forgejo:
     url: http://127.0.0.1:3000/mcp
     tokenFile: forgejo-token
-    allowedTools:
-      - '^(get|list)_.*$'
   linear:
     url: https://mcp.linear.app/mcp
     oauth:
@@ -647,6 +645,12 @@ mcp:
       clientInfo:
         name: custom-pact
         version: 2.0.0
+
+permissions:
+  mcp:
+    allow:
+      forgejo:
+        - '^(get|list)_.*$'
 `
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
@@ -664,8 +668,8 @@ mcp:
 		if got := loaded.Staff["bob"].Prompt; got != wantBobPrompt {
 			t.Fatalf("Staff[bob].Prompt = %q, want %q", got, wantBobPrompt)
 		}
-		if got := loaded.MCP["forgejo"].AllowedTools; len(got) != 1 || got[0] != "^(get|list)_.*$" {
-			t.Fatalf("MCP[forgejo].AllowedTools = %q", got)
+		if got := loaded.Permissions.MCP.Allow["forgejo"]; len(got) != 1 || got[0] != "^(get|list)_.*$" {
+			t.Fatalf("Permissions.MCP.Allow[forgejo] = %q", got)
 		}
 		if got := loaded.MCP["forgejo"].TokenFile; got != filepath.Join(configDir, "forgejo-token") {
 			t.Fatalf("MCP[forgejo].TokenFile = %q", got)
@@ -802,14 +806,29 @@ mcp:
 			wantError: "not found",
 		},
 		{
-			name:      "invalid permissions regex",
-			content:   "permissions:\n  ask:\n    commands:\n      - \"[\"\n",
-			wantError: "permissions.ask.commands[0]",
+			name:      "removed mcp allowedTools rejected",
+			content:   "mcp:\n  forgejo:\n    url: http://127.0.0.1:3000/mcp\n    allowedTools:\n      - '.*'\n",
+			wantError: "not found",
 		},
 		{
-			name:      "empty permissions mcp rule",
-			content:   "permissions:\n  ask:\n    mcp:\n      - \"\"\n",
-			wantError: "permissions.ask.mcp[0]",
+			name:      "invalid permissions command regex",
+			content:   "permissions:\n  commands:\n    ask:\n      - \"[\"\n",
+			wantError: "permissions.commands.ask[0]",
+		},
+		{
+			name:      "empty permissions mcp allow rule",
+			content:   "permissions:\n  mcp:\n    allow:\n      forgejo:\n        - \"\"\n",
+			wantError: "permissions.mcp.allow.forgejo[0]",
+		},
+		{
+			name:      "invalid chief permissions regex",
+			content:   "chief:\n  permissions:\n    mcp:\n      allow:\n        alerts:\n          - \"[\"\n",
+			wantError: "chief.permissions.mcp.allow.alerts[0]",
+		},
+		{
+			name:      "invalid staff permissions regex",
+			content:   "staff:\n  bob:\n    permissions:\n      mcp:\n        ask:\n          forgejo:\n            - \"[\"\n",
+			wantError: "staff.bob.permissions.mcp.ask.forgejo[0]",
 		},
 		{
 			name:      "unsupported permissions deny rejected",
@@ -830,10 +849,34 @@ mcp:
 		})
 	}
 
-	t.Run("valid permissions load", func(t *testing.T) {
+	t.Run("valid permissions load with YAML merge anchors", func(t *testing.T) {
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		path := filepath.Join(t.TempDir(), "config.yaml")
-		content := "permissions:\n  ask:\n    commands:\n      - '\\bgit\\b.*\\bpush\\b'\n    mcp:\n      - '^linear/create_'\n"
+		content := `
+permissions:
+  mcp:
+    allow: &default_mcp
+      forgejo: ['^(get|list)_.*$']
+      linear: ['^list_.*$']
+    ask:
+      linear: ['^create_']
+  commands:
+    ask:
+      - '\bgit\b.*\bpush\b'
+chief:
+  permissions:
+    mcp:
+      allow:
+        <<: *default_mcp
+        alerts: ['^send_message$']
+staff:
+  bob:
+    permissions:
+      mcp:
+        allow:
+          <<: *default_mcp
+          forgejo: ['.*']
+`
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -841,8 +884,15 @@ mcp:
 		if err != nil {
 			t.Fatalf("Load() error = %v", err)
 		}
-		if loaded.Permissions.Empty() || len(loaded.Permissions.Ask.Commands) != 1 || len(loaded.Permissions.Ask.MCP) != 1 {
+		if !loaded.Permissions.HasAsk() || len(loaded.Permissions.MCP.Allow) != 2 || len(loaded.Permissions.MCP.Ask["linear"]) != 1 || len(loaded.Permissions.Commands.Ask) != 1 {
 			t.Fatalf("unexpected permissions loaded: %+v", loaded.Permissions)
+		}
+		if len(loaded.ChiefPermissions().MCP.Allow) != 3 || len(loaded.ChiefPermissions().MCP.Allow["alerts"]) != 1 {
+			t.Fatalf("chief merged permissions = %+v", loaded.ChiefPermissions().MCP.Allow)
+		}
+		bobAllow := loaded.StaffPermissions(loaded.Staff["bob"]).MCP.Allow
+		if len(bobAllow) != 2 || bobAllow["forgejo"][0] != ".*" || bobAllow["linear"][0] != "^list_.*$" {
+			t.Fatalf("bob merged permissions = %+v", bobAllow)
 		}
 	})
 }

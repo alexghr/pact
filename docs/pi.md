@@ -119,12 +119,12 @@ Pact does not disable or pre-approve it.
 
 ## Tool approvals
 
-Set [`permissions.ask`](../README.md#permissions) in Pact's `config.yaml`
-to prompt before matching agent-issued `bash` calls and calls to Pi's
-registered MCP tools, including calls from `codemode`. Rules use Go
-regular expressions on the full command string or the original
-`<server>/<tool>`, not Pi's rewritten MCP tool identifier. Shell commands
-you enter with Pi's `!` or `!!` are not subject to these prompts.
+Set [`permissions.commands.ask` or `permissions.mcp.ask`](../README.md#permissions)
+in Pact's `config.yaml` to prompt before matching agent-issued `bash` calls and
+calls to Pi's registered MCP tools, including calls from `codemode`. Rules use Go
+regular expressions on the full command string or, keyed by server name, the
+original upstream tool name (not Pi's rewritten MCP tool identifier). Shell
+commands you enter with Pi's `!` or `!!` are not subject to these prompts.
 
 Choose **Allow once**, **Allow for this session**, or **Deny**. Dismissing
 the prompt also denies the call. A session grant covers the exact command

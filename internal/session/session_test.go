@@ -33,7 +33,7 @@ func TestManagedLaunchFailureCanResume(t *testing.T) {
 	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Restore(t.Context(), store, session.ID, ""); err == nil {
+	if _, err := Restore(t.Context(), store, session.ID, "", nil); err == nil {
 		t.Fatal("resume succeeded without Docker")
 	}
 	after, err := store.Session(t.Context(), session.ID)

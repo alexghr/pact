@@ -8,11 +8,12 @@ import (
 	"slices"
 
 	"github.com/alexghr/pact/internal/config"
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/hostbridge"
 	"github.com/alexghr/pact/internal/mcpproxy"
 )
 
-func mcpServers(cfg config.HostConfig) ([]hostbridge.Server, func(), error) {
+func mcpServers(cfg config.HostConfig, matcher *harness.PermissionMatcher) ([]hostbridge.Server, func(), error) {
 	names := slices.Sorted(maps.Keys(cfg.MCP))
 	servers := make([]hostbridge.Server, 0, len(names))
 	closers := make([]func(), 0, len(names))
@@ -22,6 +23,9 @@ func mcpServers(cfg config.HostConfig) ([]hostbridge.Server, func(), error) {
 		}
 	}
 	for _, name := range names {
+		if !matcher.AllowsMCPServer(name) {
+			continue
+		}
 		server := cfg.MCP[name]
 		authenticate, closeAuth, err := mcpproxy.NewAuthenticator(cfg, name)
 		if err != nil {
@@ -30,8 +34,10 @@ func mcpServers(cfg config.HostConfig) ([]hostbridge.Server, func(), error) {
 		}
 		closers = append(closers, closeAuth)
 
-		policy := mcpproxy.Policy{AllowedTools: server.AllowedTools}
-		proxy, err := mcpproxy.New(server.URL, authenticate, policy)
+		serverName := name
+		proxy, err := mcpproxy.New(server.URL, authenticate, func(tool string) bool {
+			return matcher.AllowsMCP(serverName, tool)
+		})
 		if err != nil {
 			closeAll()
 			return nil, nil, fmt.Errorf("mcp.%s: %w", name, err)

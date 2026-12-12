@@ -127,7 +127,7 @@ func initializeState(stateDir, workspace string, seed workerSeed) error {
 }
 
 func buildArgs(options harness.Options, instructions, bin, socket string) ([]string, error) {
-	bypass := options.Permissions.Empty()
+	bypass := !options.Permissions.HasAsk()
 	overrides := map[string]any{"hooks": hookSettings(bin, socket, !bypass)}
 	if bypass {
 		// Apply on every launch, including resumes with an existing Claude profile.

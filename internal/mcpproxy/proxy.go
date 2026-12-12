@@ -10,28 +10,31 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"regexp"
 
 	"github.com/alexghr/pact/internal/httpproxy"
 )
 
-type Policy struct {
-	AllowedTools []string
-}
-
-// New forwards Streamable HTTP MCP with a deny-by-default tool allow-list.
-// Patterns use Go regexp syntax and match against the upstream tool name.
-// Non-tool messages and streaming responses pass through without filtering.
-func New(endpoint string, authenticate httpproxy.Authenticator, policy Policy) (http.Handler, error) {
-	allowed, err := compilePatterns("allowedTools", policy.AllowedTools)
-	if err != nil {
-		return nil, err
+// New forwards Streamable HTTP MCP with a host-enforced tool predicate.
+// It filters tool discovery on JSON and SSE responses and rejects disallowed
+// tools/call requests with HTTP 403. A nil predicate denies all tools.
+func New(endpoint string, authenticate httpproxy.Authenticator, allowTool func(string) bool) (http.Handler, error) {
+	if allowTool == nil {
+		allowTool = func(string) bool { return false }
 	}
 	proxy, err := httpproxy.NewHTTP(endpoint, authenticate)
 	if err != nil {
 		return nil, fmt.Errorf("url: %w", err)
 	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		return filterDiscovery(resp, allowTool)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "" {
+			http.Error(w, "MCP does not support HTTP upgrades", http.StatusBadRequest)
+			return
+		}
+		r = r.Clone(r.Context())
+		r.Header.Set("Accept-Encoding", "identity")
 		// MCP sends messages via POST; other methods manage streams and sessions.
 		if r.Method != http.MethodPost {
 			proxy.ServeHTTP(w, r)
@@ -71,33 +74,14 @@ func New(endpoint string, authenticate httpproxy.Authenticator, policy Policy) (
 				http.Error(w, "tools/call requires a tool name", http.StatusBadRequest)
 				return
 			}
-			permitted := false
-			for _, pattern := range allowed {
-				if pattern.MatchString(name) {
-					permitted = true
-					break
-				}
-			}
-			if !permitted {
-				rpcError(w, message.ID, http.StatusForbidden, fmt.Sprintf("Pact denied tool %q: not in allowedTools", name))
+			if !allowTool(name) {
+				rpcError(w, message.ID, http.StatusForbidden, fmt.Sprintf("Pact denied tool %q: not allowed by permissions.mcp.allow", name))
 				return
 			}
 		}
 		r.Body = io.NopCloser(bytes.NewReader(data))
 		proxy.ServeHTTP(w, r)
 	}), nil
-}
-
-func compilePatterns(field string, patterns []string) ([]*regexp.Regexp, error) {
-	compiled := make([]*regexp.Regexp, 0, len(patterns))
-	for i, pattern := range patterns {
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return nil, fmt.Errorf("%s[%d]: %w", field, i, err)
-		}
-		compiled = append(compiled, re)
-	}
-	return compiled, nil
 }
 
 func rpcError(w http.ResponseWriter, id jsontext.Value, status int, message string) {

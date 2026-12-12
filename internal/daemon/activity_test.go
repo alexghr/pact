@@ -260,8 +260,8 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 	current.id, current.idleTimeout = saved.ID, 250*time.Millisecond
 	observed, done := start(current, harness.Options{
 		Prompt: original,
-		Permissions: harness.Permissions{Ask: harness.PermissionRules{
-			Commands: []string{`^touch\s+needs-approval$`},
+		Permissions: harness.Permissions{Commands: harness.CommandPermissions{
+			Ask: []string{`^touch\s+needs-approval$`},
 		}},
 	}, continuations)
 	first := nextRequest()
@@ -297,7 +297,7 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	rejected := nextRequest()
-	if !bytes.Contains(rejected.body, []byte("not approved under Pact permissions.ask")) {
+	if !bytes.Contains(rejected.body, []byte("not approved under Pact permissions")) {
 		t.Fatalf("model did not receive the denial: %s", rejected.body)
 	}
 	await(observed, "working", 0)

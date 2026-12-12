@@ -35,6 +35,7 @@ type Options struct {
 	InboxItemID  int64                   `json:"-"`
 	SystemPrompt string                  `json:"-"`
 	ExtraMCP     map[string]http.Handler `json:"-"`
+	Permissions  *harness.Permissions    `json:"-"`
 	Workspace    string                  `json:"workspace,omitempty"`
 	Title        string                  `json:"title"`
 	Backend      harness.Name            `json:"backend,omitempty"`
@@ -64,6 +65,7 @@ type Session struct {
 	prompt                       string
 	systemPrompt                 string
 	extraMCP                     map[string]http.Handler
+	permissions                  *harness.Permissions
 	bridge                       hostbridge.Bridge
 	broker                       *gitbroker.Broker
 	authClose                    func()
@@ -81,7 +83,7 @@ func New(ctx context.Context, store *state.Store, workspaceRoot string, options 
 	if err != nil {
 		return nil, err
 	}
-	s, err := prepare(ctx, store, record, options.ConfigPath)
+	s, err := prepare(ctx, store, record, options.ConfigPath, options.Permissions)
 	if err != nil {
 		return nil, err
 	}
@@ -93,16 +95,16 @@ func New(ctx context.Context, store *state.Store, workspaceRoot string, options 
 	return s, nil
 }
 
-func Restore(ctx context.Context, store *state.Store, id int64, configPath string) (*Session, error) {
+func Restore(ctx context.Context, store *state.Store, id int64, configPath string, permissions *harness.Permissions) (*Session, error) {
 	record, err := restoreRecord(ctx, store, id)
 	if err != nil {
 		return nil, err
 	}
-	return prepare(ctx, store, record, configPath)
+	return prepare(ctx, store, record, configPath, permissions)
 }
 
-func prepare(ctx context.Context, store *state.Store, record state.Session, configPath string) (*Session, error) {
-	s := &Session{store: store, Record: record, configPath: configPath}
+func prepare(ctx context.Context, store *state.Store, record state.Session, configPath string, permissions *harness.Permissions) (*Session, error) {
+	s := &Session{store: store, Record: record, configPath: configPath, permissions: permissions}
 	var err error
 	s.nix, err = PrepareNix(ctx)
 	if err == nil {
@@ -141,7 +143,15 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	if claudeDir != s.DaemonClaudeDir {
 		return errors.New("the Claude Code profile directory changed since daemon startup")
 	}
-	servers, mcpCleanup, err := mcpServers(settings)
+	permissions := settings.Permissions
+	if s.permissions != nil {
+		permissions = *s.permissions
+	}
+	matcher, err := harness.CompilePermissions(permissions)
+	if err != nil {
+		return err
+	}
+	servers, mcpCleanup, err := mcpServers(settings, matcher)
 	if err != nil {
 		return err
 	}
@@ -180,7 +190,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	case harness.Agy:
 		authPath = agy.AuthPath
 		auth, s.backendCleanup, err = agy.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume,
-			filepath.Join(settings.HarnessStateRoot, "agy"), settings.Permissions, runRefresh)
+			filepath.Join(settings.HarnessStateRoot, "agy"), permissions, runRefresh)
 	case harness.Claude:
 		authPath = claude.AuthPath
 		auth, s.backendCleanup, err = claude.PrepareContainer(ctx, &agent, s.Record.Storage.StateVolume, claudeDir, rand.Text(), runRefresh)
@@ -235,12 +245,14 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	options := harness.Options{
 		Model: s.Record.Settings.Model, Effort: s.Record.Settings.Effort, Prompt: s.prompt,
-		SystemPrompt: s.systemPrompt, BackendRef: s.Record.BackendRef, Permissions: settings.Permissions,
+		SystemPrompt: s.systemPrompt, BackendRef: s.Record.BackendRef, Permissions: permissions,
 	}
 	if len(settings.MCP) > 0 || len(s.extraMCP) > 0 {
 		options.MCP = make(map[string]string, len(settings.MCP)+len(s.extraMCP))
 		for name := range settings.MCP {
-			options.MCP[name] = s.bridge.AgentURL() + "/mcp/" + name
+			if matcher.AllowsMCPServer(name) {
+				options.MCP[name] = s.bridge.AgentURL() + "/mcp/" + name
+			}
 		}
 		for _, name := range extraNames {
 			options.MCP[name] = s.bridge.AgentURL() + "/harness/" + name

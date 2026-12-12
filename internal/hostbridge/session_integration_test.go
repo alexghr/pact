@@ -29,13 +29,13 @@ func TestRelayStreamingAndSessionLifetime(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "data: ready\n\n")
+		_, _ = io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/ready\"}\n\n")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 		ended <- struct{}{}
 	}))
 	defer upstream.Close()
-	proxy, err := mcpproxy.New(upstream.URL+"/mcp", nil, mcpproxy.Policy{AllowedTools: []string{"^stream$"}})
+	proxy, err := mcpproxy.New(upstream.URL+"/mcp", nil, func(name string) bool { return name == "stream" })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestRelayStreamingAndSessionLifetime(t *testing.T) {
 	readEvent := func(res *http.Response) {
 		t.Helper()
 		line, err := bufio.NewReader(res.Body).ReadString('\n')
-		if err != nil || line != "data: ready\n" {
+		if err != nil || line != "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/ready\"}\n" {
 			t.Fatalf("event was buffered or changed: %q, %v", line, err)
 		}
 	}

@@ -1,18 +1,33 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/alexghr/pact/internal/config"
+	"github.com/alexghr/pact/internal/harness"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func mustCompileMCPAllow(t *testing.T, allow map[string][]string) *harness.PermissionMatcher {
+	t.Helper()
+	matcher, err := harness.CompilePermissions(harness.Permissions{
+		MCP: harness.MCPPermissions{Allow: allow},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matcher
+}
 
 func TestMCPTokenRotationAndFailure(t *testing.T) {
 	var authorizations []string
@@ -33,8 +48,8 @@ func TestMCPTokenRotationAndFailure(t *testing.T) {
 	}
 	writeToken("first\n")
 	servers, cleanup, err := mcpServers(config.HostConfig{MCP: map[string]config.MCPServer{"example": {
-		URL: upstream.URL, TokenFile: tokenFile, AllowedTools: []string{"^get_issue$"},
-	}}})
+		URL: upstream.URL, TokenFile: tokenFile,
+	}}}, mustCompileMCPAllow(t, map[string][]string{"example": {`^get_issue$`}}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +120,7 @@ func TestMCPTokenRotationAndFailure(t *testing.T) {
 			servers, closeServers, err := mcpServers(config.HostConfig{
 				OAuthDir: oauthDir,
 				MCP:      map[string]config.MCPServer{"example": tt.server},
-			})
+			}, mustCompileMCPAllow(t, map[string][]string{"example": {`.*`}}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,6 +136,7 @@ func TestMCPTokenRotationAndFailure(t *testing.T) {
 
 func TestMCPToolPermissions(t *testing.T) {
 	var calls atomic.Int32
+	var lastBody atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		if r.Header.Get("Authorization") != "Bearer host-token" {
@@ -129,10 +145,16 @@ func TestMCPToolPermissions(t *testing.T) {
 		if r.Header.Get("Mcp-Session-Id") != "session-1" {
 			t.Error("session header was not preserved")
 		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		lastBody.Store(string(body))
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Mcp-Session-Id", "session-1")
-		// Echo the body over SSE to check that inspection preserves its bytes.
-		_, _ = io.Copy(w, r.Body)
+		if len(body) > 0 {
+			_, _ = io.WriteString(w, "data: "+string(body)+"\n\n")
+		}
 	}))
 	defer upstream.Close()
 
@@ -146,31 +168,29 @@ func TestMCPToolPermissions(t *testing.T) {
 		method string
 		status int
 	}{
-		{name: "omitted policy", body: call("get_issue"), status: http.StatusForbidden},
-		{name: "empty policy", policy: []string{}, body: call("get_issue"), status: http.StatusForbidden},
-		{name: "first pattern", policy: []string{"^get_.*$", "^list_.*$"}, body: call("get_issue"), status: http.StatusOK},
-		{name: "second pattern", policy: []string{"^get_.*$", "^list_.*$"}, body: call("list_issues"), status: http.StatusOK},
-		{name: "write denied", policy: []string{"^get_.*$", "^list_.*$"}, body: call("delete_issue"), status: http.StatusForbidden},
-		{name: "case sensitive", policy: []string{"^get_.*$"}, body: call("GET_issue"), status: http.StatusForbidden},
-		{name: "anchored name", policy: []string{"^get_issue$"}, body: call("get_issue_and_delete"), status: http.StatusForbidden},
+		{name: "first pattern", policy: []string{`^get_.*$`, `^list_.*$`}, body: call("get_issue"), status: http.StatusOK},
+		{name: "second pattern", policy: []string{`^get_.*$`, `^list_.*$`}, body: call("list_issues"), status: http.StatusOK},
+		{name: "write denied", policy: []string{`^get_.*$`, `^list_.*$`}, body: call("delete_issue"), status: http.StatusForbidden},
+		{name: "case sensitive", policy: []string{`^get_.*$`}, body: call("GET_issue"), status: http.StatusForbidden},
+		{name: "anchored name", policy: []string{`^get_issue$`}, body: call("get_issue_and_delete"), status: http.StatusForbidden},
 		{name: "explicit allow all", policy: []string{".*"}, body: call("delete_issue"), status: http.StatusOK},
-		{name: "initialize", body: `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, status: http.StatusOK},
-		{name: "discovery", body: `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, status: http.StatusOK},
-		{name: "notification", body: `{"jsonrpc":"2.0","method":"notifications/initialized"}`, status: http.StatusOK},
-		{name: "client response", body: `{"jsonrpc":"2.0","id":"server-request","result":{"roots":[]}}`, status: http.StatusOK},
-		{name: "event stream", method: http.MethodGet, status: http.StatusOK},
-		{name: "session deletion", method: http.MethodDelete, status: http.StatusOK},
+		{name: "initialize", policy: []string{`^get_.*$`}, body: `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, status: http.StatusOK},
+		{name: "discovery", policy: []string{`^get_.*$`}, body: `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, status: http.StatusOK},
+		{name: "notification", policy: []string{`^get_.*$`}, body: `{"jsonrpc":"2.0","method":"notifications/initialized"}`, status: http.StatusOK},
+		{name: "client response", policy: []string{`^get_.*$`}, body: `{"jsonrpc":"2.0","id":"server-request","result":{"roots":[]}}`, status: http.StatusOK},
+		{name: "event stream", policy: []string{`^get_.*$`}, method: http.MethodGet, status: http.StatusOK},
+		{name: "session deletion", policy: []string{`^get_.*$`}, method: http.MethodDelete, status: http.StatusOK},
 		{name: "oversized call", policy: []string{".*"}, body: `{"method":"tools/call","params":{"name":"get_issue","arguments":{"text":"` + strings.Repeat("x", 2<<20) + `"}}}`, status: http.StatusRequestEntityTooLarge},
-		{name: "batch", policy: []string{"^get_.*$"}, body: `[` + call("get_issue") + `,` + call("delete_issue") + `]`, status: http.StatusBadRequest},
-		{name: "trailing message", body: call("delete_issue") + call("get_issue"), status: http.StatusBadRequest},
-		{name: "truncated message", body: `{"method":"tools/call"`, status: http.StatusBadRequest},
+		{name: "batch", policy: []string{`^get_.*$`}, body: `[` + call("get_issue") + `,` + call("delete_issue") + `]`, status: http.StatusBadRequest},
+		{name: "trailing message", policy: []string{`^get_.*$`}, body: call("delete_issue") + call("get_issue"), status: http.StatusBadRequest},
+		{name: "truncated message", policy: []string{`^get_.*$`}, body: `{"method":"tools/call"`, status: http.StatusBadRequest},
 		{name: "missing name", policy: []string{".*"}, body: `{"method":"tools/call","params":{}}`, status: http.StatusBadRequest},
 		{name: "non-string name", policy: []string{".*"}, body: `{"method":"tools/call","params":{"name":123}}`, status: http.StatusBadRequest},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			servers, cleanup, err := mcpServers(config.HostConfig{MCP: map[string]config.MCPServer{"example": {
-				URL: upstream.URL, Token: "host-token", AllowedTools: tt.policy,
-			}}})
+				URL: upstream.URL, Token: "host-token",
+			}}}, mustCompileMCPAllow(t, map[string][]string{"example": tt.policy}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -189,8 +209,12 @@ func TestMCPToolPermissions(t *testing.T) {
 				t.Fatalf("status %d, want %d: %s", response.Code, tt.status, response.Body)
 			}
 			if tt.status == http.StatusOK {
-				if calls.Load() != before+1 || response.Body.String() != tt.body || response.Header().Get("Content-Type") != "text/event-stream" || response.Header().Get("Mcp-Session-Id") != "session-1" {
-					t.Fatalf("MCP forwarding changed: %v %s", response.Header(), response.Body)
+				wantBody := ""
+				if tt.body != "" {
+					wantBody = "data: " + tt.body + "\n\n"
+				}
+				if calls.Load() != before+1 || lastBody.Load() != tt.body || response.Body.String() != wantBody || response.Header().Get("Content-Type") != "text/event-stream" || response.Header().Get("Mcp-Session-Id") != "session-1" {
+					t.Fatalf("MCP forwarding changed: header=%v body=%q upstream=%q", response.Header(), response.Body, lastBody.Load())
 				}
 			} else if calls.Load() != before {
 				t.Fatal("rejected request reached upstream")
@@ -200,20 +224,194 @@ func TestMCPToolPermissions(t *testing.T) {
 					ID    json.Number              `json:"id"`
 					Error struct{ Message string } `json:"error"`
 				}
-				if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || result.ID.String() != "9007199254740993" || !strings.Contains(result.Error.Message, "allowedTools") {
+				if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || result.ID.String() != "9007199254740993" || !strings.Contains(result.Error.Message, "permissions.mcp.allow") {
 					t.Fatalf("missing tool rejection or request ID: %s (%v)", response.Body, err)
 				}
 			}
 		})
 	}
+
+	// Omitted or empty permissions.mcp.allow must not expose any configured server.
+	for _, allow := range []map[string][]string{nil, {}, {"example": {}}} {
+		servers, cleanup, err := mcpServers(config.HostConfig{MCP: map[string]config.MCPServer{"example": {
+			URL: upstream.URL, Token: "host-token",
+		}}}, mustCompileMCPAllow(t, allow))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanup()
+		if len(servers) != 0 {
+			t.Fatalf("allow=%v exposed %d servers", allow, len(servers))
+		}
+	}
 }
 
-func TestMCPInvalidToolPolicy(t *testing.T) {
-	_, _, err := mcpServers(config.HostConfig{MCP: map[string]config.MCPServer{"example": {
-		URL: "http://127.0.0.1/mcp", Token: "host-token", AllowedTools: []string{"^get_", "["},
-	}}})
-	if err == nil || !strings.Contains(err.Error(), "mcp.example: allowedTools[1]") {
-		t.Fatalf("invalid policy did not fail with config context: %v", err)
+func TestMCPSessionAllowlist(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		jsonResponse bool
+	}{
+		{"json", true},
+		{"event stream", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var executed atomic.Int32
+			server := mcp.NewServer(&mcp.Implementation{Name: "alerts", Version: "1"}, nil)
+			for _, name := range []string{"send", "send_bulk", "admin"} {
+				mcp.AddTool(server, &mcp.Tool{Name: name}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+					executed.Add(1)
+					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "sent"}}}, nil, nil
+				})
+			}
+			upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+				return server
+			}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: tt.jsonResponse}))
+			defer upstream.Close()
+
+			cfg := config.HostConfig{MCP: map[string]config.MCPServer{
+				"alerts": {URL: upstream.URL},
+				"other":  {URL: upstream.URL},
+			}}
+			for _, profile := range []struct {
+				name         string
+				allow        map[string][]string
+				visible      []string
+				callable     []string
+				denied       []string
+				otherExposed bool
+			}{
+				{
+					name:     "exact tool",
+					allow:    map[string][]string{"alerts": {`^send$`}},
+					visible:  []string{"send"},
+					callable: []string{"send"},
+					denied:   []string{"send_bulk", "admin"},
+				},
+				{
+					name:     "prefix regex",
+					allow:    map[string][]string{"alerts": {`^send`}},
+					visible:  []string{"send", "send_bulk"},
+					callable: []string{"send", "send_bulk"},
+					denied:   []string{"admin"},
+				},
+				{
+					name:     "whole server",
+					allow:    map[string][]string{"alerts": {`.*`}},
+					visible:  []string{"admin", "send", "send_bulk"},
+					callable: []string{"admin", "send", "send_bulk"},
+				},
+				{
+					name:         "both servers",
+					allow:        map[string][]string{"alerts": {`.*`}, "other": {`.*`}},
+					visible:      []string{"admin", "send", "send_bulk"},
+					callable:     []string{"admin", "send", "send_bulk"},
+					otherExposed: true,
+				},
+				{
+					name:  "explicitly empty",
+					allow: map[string][]string{},
+				},
+				{
+					name:  "omitted denies all",
+					allow: nil,
+				},
+			} {
+				t.Run(profile.name, func(t *testing.T) {
+					servers, cleanup, err := mcpServers(cfg, mustCompileMCPAllow(t, profile.allow))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer cleanup()
+					mux := http.NewServeMux()
+					for _, route := range servers {
+						mux.Handle(route.Path, route.Handler)
+					}
+					proxy := httptest.NewServer(mux)
+					defer proxy.Close()
+					connect := func(name string) (*mcp.ClientSession, error) {
+						client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+						return client.Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: proxy.URL + "/mcp/" + name}, nil)
+					}
+					other, err := connect("other")
+					if err == nil {
+						other.Close()
+					}
+					if (err == nil) != profile.otherExposed {
+						t.Fatalf("other server exposed = %t, error: %v", err == nil, err)
+					}
+					client, err := connect("alerts")
+					if profile.visible == nil {
+						if err == nil {
+							client.Close()
+							t.Fatal("disallowed allowlist exposed alerts")
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer client.Close()
+					result, err := client.ListTools(t.Context(), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var names []string
+					for _, tool := range result.Tools {
+						names = append(names, tool.Name)
+					}
+					slices.Sort(names)
+					if !slices.Equal(names, profile.visible) {
+						t.Fatalf("tools = %v, want %v", names, profile.visible)
+					}
+					before := executed.Load()
+					for _, name := range profile.denied {
+						if _, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: name}); err == nil {
+							t.Errorf("disallowed tool %s was callable", name)
+						}
+					}
+					if executed.Load() != before {
+						t.Fatalf("denied tool executed upstream: %d -> %d", before, executed.Load())
+					}
+					for _, name := range profile.callable {
+						resultCall, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: name})
+						if err != nil || resultCall.IsError {
+							t.Fatalf("call %s = %v, %v", name, resultCall, err)
+						}
+					}
+					if got := executed.Load() - before; got != int32(len(profile.callable)) {
+						t.Fatalf("upstream executions = %d, want %d", got, len(profile.callable))
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestMCPDiscoveryReplay(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Last-Event-ID") != "previous" {
+			t.Errorf("unexpected replay request %s %v", r.Method, r.Header)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "\xef\xbb\xbf: heartbeat\r\nid: page-two\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\r\n"+
+			"data: \"result\":{\"tools\":[{\"name\":\"send\"},{\"name\":\"admin\"}],\"nextCursor\":\"page-three\"}}\r\n\r\n")
+	}))
+	defer upstream.Close()
+	servers, cleanup, err := mcpServers(config.HostConfig{MCP: map[string]config.MCPServer{"alerts": {
+		URL: upstream.URL,
+	}}}, mustCompileMCPAllow(t, map[string][]string{"alerts": {`^send$`}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	req := httptest.NewRequest(http.MethodGet, "/mcp/alerts", nil)
+	req.Header.Set("Last-Event-ID", "previous")
+	resp := httptest.NewRecorder()
+	servers[0].Handler.ServeHTTP(resp, req)
+	body := resp.Body.String()
+	if resp.Code != http.StatusOK || strings.Contains(body, "admin") || !strings.Contains(body, `"name":"send"`) ||
+		!strings.Contains(body, "id: page-two\n") || !strings.Contains(body, `"nextCursor":"page-three"`) {
+		t.Fatalf("incorrect replay: %d %s", resp.Code, body)
 	}
 }
 

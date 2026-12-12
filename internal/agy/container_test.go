@@ -658,9 +658,11 @@ func TestPermissionsSettingsProjection(t *testing.T) {
 	// Non-empty permissions configure unattended agy defaults while leaving
 	// rule evaluation solely to Pact's PreToolUse hook.
 	perms := harness.Permissions{
-		Ask: harness.PermissionRules{
-			Commands: []string{`\bgit\b.*\bpush\b`},
-			MCP:      []string{`^linear/create_`},
+		MCP: harness.MCPPermissions{
+			Ask: map[string][]string{"linear": {`^create_`}},
+		},
+		Commands: harness.CommandPermissions{
+			Ask: []string{`\bgit\b.*\bpush\b`},
 		},
 	}
 	projectedRaw, err := readMirroredSettings(harnessDir, perms)

@@ -38,13 +38,14 @@ const (
 )
 
 type Chief struct {
-	Harness                 harness.Name `yaml:"harness,omitempty"`
-	Model                   string       `yaml:"model,omitempty"`
-	Effort                  string       `yaml:"effort,omitempty"`
-	Prompt                  string       `yaml:"prompt,omitempty"`
-	Workspace               string       `yaml:"workspace,omitempty"`
-	MaxDispatchesPerTurn    *int         `yaml:"maxDispatchesPerTurn,omitempty"`
-	MaxHumanMessagesPerTurn *int         `yaml:"maxHumanMessagesPerTurn,omitempty"`
+	Permissions             harness.Permissions `yaml:"permissions,omitempty"`
+	Harness                 harness.Name        `yaml:"harness,omitempty"`
+	Model                   string              `yaml:"model,omitempty"`
+	Effort                  string              `yaml:"effort,omitempty"`
+	Prompt                  string              `yaml:"prompt,omitempty"`
+	Workspace               string              `yaml:"workspace,omitempty"`
+	MaxDispatchesPerTurn    *int                `yaml:"maxDispatchesPerTurn,omitempty"`
+	MaxHumanMessagesPerTurn *int                `yaml:"maxHumanMessagesPerTurn,omitempty"`
 }
 
 func (c *Chief) EffectiveMaxDispatchesPerTurn() int {
@@ -62,21 +63,21 @@ func (c *Chief) EffectiveMaxHumanMessagesPerTurn() int {
 }
 
 type Staff struct {
-	Description string       `yaml:"description,omitempty"`
-	Harness     harness.Name `yaml:"harness,omitempty"`
-	Model       string       `yaml:"model,omitempty"`
-	Effort      string       `yaml:"effort,omitempty"`
-	Prompt      string       `yaml:"prompt,omitempty"`
-	Workspace   string       `yaml:"workspace,omitempty"`
+	Permissions harness.Permissions `yaml:"permissions,omitempty"`
+	Description string              `yaml:"description,omitempty"`
+	Harness     harness.Name        `yaml:"harness,omitempty"`
+	Model       string              `yaml:"model,omitempty"`
+	Effort      string              `yaml:"effort,omitempty"`
+	Prompt      string              `yaml:"prompt,omitempty"`
+	Workspace   string              `yaml:"workspace,omitempty"`
 }
 
 type MCPServer struct {
-	URL          string            `yaml:"url"`
-	Token        string            `yaml:"token,omitempty"`
-	TokenFile    string            `yaml:"tokenFile,omitempty"`
-	OAuth        *MCPOAuth         `yaml:"oauth,omitempty"`
-	Headers      map[string]string `yaml:"headers,omitempty"`
-	AllowedTools []string          `yaml:"allowedTools,omitempty"`
+	URL       string            `yaml:"url"`
+	Token     string            `yaml:"token,omitempty"`
+	TokenFile string            `yaml:"tokenFile,omitempty"`
+	OAuth     *MCPOAuth         `yaml:"oauth,omitempty"`
+	Headers   map[string]string `yaml:"headers,omitempty"`
 }
 
 type MCPOAuth struct {
@@ -216,6 +217,9 @@ func Load(path string) (HostConfig, error) {
 		return HostConfig{}, fmt.Errorf("invalid defaultHarness %q (expected agy or pi)", cfg.DefaultHarness)
 	}
 	if cfg.Chief != nil {
+		if err := cfg.Chief.Permissions.ValidateAt("chief.permissions"); err != nil {
+			return HostConfig{}, err
+		}
 		if cfg.Chief.Harness != "" && !cfg.Chief.Harness.Valid() {
 			return HostConfig{}, fmt.Errorf("invalid chief.harness %q (expected agy or pi)", cfg.Chief.Harness)
 		}
@@ -239,6 +243,9 @@ func Load(path string) (HostConfig, error) {
 		}
 		seenStaffNames[lower] = name
 		member := cfg.Staff[name]
+		if err := member.Permissions.ValidateAt("staff." + name + ".permissions"); err != nil {
+			return HostConfig{}, err
+		}
 		if member.Harness != "" && !member.Harness.Valid() {
 			return HostConfig{}, fmt.Errorf("invalid staff.%s.harness %q (expected agy or pi)", name, member.Harness)
 		}
@@ -359,6 +366,19 @@ func (cfg HostConfig) EffectiveDefaultHarness() harness.Name {
 		return cfg.DefaultHarness
 	}
 	return harness.Pi
+}
+
+// ChiefPermissions returns the effective permissions for Chief sessions.
+func (cfg HostConfig) ChiefPermissions() harness.Permissions {
+	if cfg.Chief == nil {
+		return cfg.Permissions
+	}
+	return cfg.Permissions.Resolve(cfg.Chief.Permissions)
+}
+
+// StaffPermissions returns the effective permissions for the given staff member.
+func (cfg HostConfig) StaffPermissions(member Staff) harness.Permissions {
+	return cfg.Permissions.Resolve(member.Permissions)
 }
 
 // ResolveTargetSettings resolves harness, model, and effort for an inbox target

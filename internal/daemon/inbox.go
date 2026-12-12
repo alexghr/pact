@@ -321,7 +321,8 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			ClaimedAt: time.Now().UnixMilli(),
 			Wakeup:    wakeupPtr,
 		}, roster, recent),
-		ExtraMCP: map[string]http.Handler{chief.MCPServerName: handler},
+		ExtraMCP:    map[string]http.Handler{chief.MCPServerName: handler},
+		Permissions: new(cfg.ChiefPermissions()),
 	}
 	return handler, opts, nil
 }
@@ -822,6 +823,7 @@ func staffSessionOptions(cfg config.HostConfig, item state.InboxItem, member con
 	return session.Options{
 		InboxItemID:  item.ID,
 		Workspace:    staffWorkspacePath(cfg, item.Target, member),
+		Permissions:  new(cfg.StaffPermissions(member)),
 		Title:        fmt.Sprintf("Staff %s item %d", item.Target, item.ID),
 		Backend:      backend,
 		Model:        model,
