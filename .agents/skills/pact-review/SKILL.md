@@ -7,53 +7,31 @@ description: Supply Pact-specific review patterns and examples learned from ag/p
 
 These patterns apply to `ag/pact` at `forge.alexghr.me`, the codebase whose Go module
 is `github.com/alexghr/pact`. Resolve repository identity through the forge and
-Git metadata; the checkout's directory name is insufficient. Do not apply it
+Git metadata; the checkout's directory name is insufficient. Do not apply them
 to another repository just because Pact runs the session.
 
-Use `review-pr` for the PR workflow when available. This skill supplies patterns
-and references to the coordinator and concern reviewers; it does not launch a
-second coordinator. It can also supply policy for a local branch review.
-Read the `AGENTS.md` at the selected policy revision for current conventions.
+Use `review-pr` for the workflow; this skill supplies its policy. Read
+`AGENTS.md` at the selected policy revision for current conventions.
 
-## Scope and routing
+| Concern | Pattern reference |
+| --- | --- |
+| Ownership, APIs, control flow, validation, approval contract | [Design](references/design.md) |
+| Test behavior and use of real components | [Tests](references/tests.md) |
+| Documentation audience and protocol examples | [Documentation](references/docs.md) |
 
-Use these learned patterns to focus investigations and recognize recurring
-problems. They are not an exhaustive checklist or a limit on findings. Reviewers
-can raise other concerns relevant to the PR using their own judgment and current
-evidence. The operator decides which suggestions to implement or ignore.
+Patterns focus investigations; they are not exhaustive. Cite the pattern ID in
+a finding and its marker whenever a pattern informed it.
 
-Read relevant PR discussion for context. A previous rejection or deferral is
-not a standing prohibition on raising a concern. Link that discussion and
-explain the concern's relevance to the current change.
+## Checks
 
-| Concern | Capability | Pattern reference |
-| --- | --- | --- |
-| Ownership, APIs, control flow, approval contract | `review-design` | [Design](references/design.md) |
-| Test behavior and use of real components | `review-tests` | [Tests](references/tests.md) |
-| Documentation audience and protocol examples | `review-docs` | [Documentation](references/docs.md) |
+Run `./shell p-ci --report FILE` with `PACT_CI_BASE` set to the recorded diff
+base. `p-ci` covers dependencies, package layout, new cmd test files, config
+YAML naming, direct Docker commands, formatting, build, and tests; report its
+failures as check results, not findings. Optional real SSH, Docker, and agent
+integrations have their documented prerequisites; report what actually ran.
 
-The coordinator's behavioral correctness pass remains part of the review even
-without a matching Pact pattern. Use relevant patterns to guide investigations;
-group unaffected patterns by concern with a brief reason. Code-only changes
-can affect documentation. For small changes the coordinator can perform these
-investigations itself; otherwise delegate by concern, not by rule. Give workers
-the pinned references and relevant context explicitly.
+## Maintaining patterns
 
-Run checks through `./shell p-ci --report FILE`, with `PACT_CI_BASE` set to the
-recorded diff base. Keep check results separate from semantic findings. Optional
-real SSH, Docker, and Codex integrations have their documented prerequisites;
-report what was actually run. Use real components for any additional
-reproduction, following the testing guidance in `AGENTS.md`.
-
-`p-ci` covers dependencies, package layout, new cmd test files, config YAML
-naming, direct Docker commands, formatting, build, and tests. Keep those results
-in the check report; explain additional semantic concerns rather than repeating
-check diagnostics as inline findings.
-
-For each finding, show the relevant source, evidence, impact, and suggested
-correction. Cite a pattern ID and its history when one informed the finding;
-other findings need no pre-existing pattern. Explain assumptions or uncertainty.
-
-Maintain reusable patterns and examples through ordinary repository changes,
-using comments, replies, and resulting code as source context. Keep PR-specific
-acceptance, rejection, and deferral in the PR discussion.
+When the operator raises a reusable concern that the agent review missed, add or
+extend a pattern in a follow-up change, linking the comment as its source. Keep
+PR-specific acceptance, rejection, and deferral in the PR discussion.

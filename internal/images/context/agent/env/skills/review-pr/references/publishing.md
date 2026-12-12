@@ -1,65 +1,44 @@
 # Publish a review
 
-Publish only when requested by the task or an existing standing instruction.
-Creating a follow-up issue needs authorization covering issues; authorization
-to post a PR review alone does not include it. Workers return findings to the
-coordinator and never publish independently.
+Publish only when the task or a standing instruction asks for it. Authorization
+to post a review does not cover creating issues.
 
-Before posting, refresh the PR's head and target branch and read current reviews
-and discussions. If the head or diff base has changed, retain the result as
-superseded and review the new delta before publishing. Recheck whether another
-reviewer has already raised or resolved each finding.
+Before posting, refresh the PR head and target branch and reread reviews and
+discussion. If the head or diff base moved, review the new delta first, or
+withhold publication and report both revisions. Drop findings another reviewer
+has already raised or resolved.
 
-For each finding, derive a stable key from the canonical repository URL,
-PR number, affected symbol or behavior, and pattern ID when present. Exclude head SHA and line
-number so the identity survives pushes. Include a marker such as
-`<!-- review-finding:KEY -->` in its body. Match earlier markers and semantically
-equivalent existing comments. Update an existing agent comment when supported;
-otherwise leave the existing discussion in place and report any changed status
-in the summary. Never duplicate it simply because updating is unavailable.
+Mark each finding with a key that survives pushes:
 
-Identify the reviewed head with a short commit ID. Keep full revisions, policy
-files, pattern coverage, passed-check lists, and investigation details in the
-local result artifact; include them publicly only when requested. Use inline
-comments only when the provider can bind them to the recorded commit. Pass that
-commit explicitly. Otherwise put findings in a summary review with links
-to files at the full reviewed commit, rather than anchoring them to a possibly
-moving diff. For Forgejo these links use `/src/commit/COMMIT/PATH#LNUMBER`.
-The current Forgejo MCP `create_pull_review` tool does not expose a commit field;
-use its summary body in that case. Do not assume API fields are tool arguments.
+```text
+<!-- review-finding:OWNER/REPO#PR:SLUG -->
+```
 
-Submit one coherent review, using the provider's comment-only state unless the
-task requests an approval or change-request decision. Lead with actual findings.
-For no new findings, use one short paragraph of one or two sentences: the outcome
-and short head, plus only material check failures or validation gaps. For example:
+`SLUG` is a short kebab-case name for the affected symbol or behavior, prefixed
+with the pattern ID when one applies, e.g.
+`<!-- review-finding:ag/pact#249:PACT-TEST-001-wakeup-e2e-duplicate -->`. Match
+earlier markers and equivalent comments; update an existing agent comment when
+possible, otherwise mention its status in the summary rather than repeating it.
+
+Post one comment-only review unless the task asks for approval or changes.
+Label it with the short reviewed commit. Lead with findings, each with its
+severity. Link sources at the full reviewed commit; for Forgejo use
+`/src/commit/COMMIT/PATH#LSTART-LEND`. Use inline comments only if the tool
+can bind them to that commit; the Forgejo MCP `create_pull_review` cannot, so
+use its summary body.
+
+With no new findings, post one or two sentences: the outcome, the short head,
+and only material check failures or validation gaps.
 
 > No new findings at `679fb72`. Dependency check failed on five added modules; live OAuth flow untested.
 
-If the review is partial, say so and name the missing scope. Skip policy-file
-lists, rule inventories, process narration, routine successful checks, lists of
-dependency names, and repeated earlier findings. Detailed evidence belongs with
-an actual finding or in the local report. Expand only when the operator requests
-detail.
+Leave out policy-file lists, pattern inventories, process narration, and
+routine passing checks. On an unchanged rerun, reuse the earlier review.
 
-When publication is requested, post a summary even when there are no semantic
-findings or a check fails. On an unchanged rerun, reuse the earlier posted review
-rather than posting another identical clean review.
+After posting, read the review back and recheck the head. If a write times out
+or is ambiguous, read the forge before retrying; if it still cannot be
+confirmed, report publication as uncertain and stop. Finish with the review URL
+without repeating its contents.
 
-Read the posted result and current head after submission. If the head moved,
-report that the published review covers the recorded older commit; do not imply
-that the new head is reviewed. After a timeout or ambiguous write result, read
-the forge before retrying. If the write cannot be confirmed, report publication
-as uncertain and stop rather than risking duplicate reviews or issues.
-
-A local result file is not publication. Finish an authorized publish task with
-the URL of the posted or reused review, or the specific failure that prevented
-publication. Return the link without repeating the posted review in chat.
-If a moved revision supersedes the review, identify the recorded
-and current revisions and explain that publication was withheld. Do not end
-with just the findings and a local artifact path when posting was requested.
-
-When authorized, a follow-up issue includes its originating PR/comment, relevant
-pattern if any, evidence, and suggested outcome. Search existing issues and
-discussions before creating it. Link an existing work item rather than creating
-a duplicate. Include prior decisions as context so the operator can reassess
-the concern; rejection or deferral alone does not prohibit raising it.
+When follow-up issues are authorized, search for an existing one first. Include
+the originating PR or comment, evidence, pattern if any, and suggested outcome.

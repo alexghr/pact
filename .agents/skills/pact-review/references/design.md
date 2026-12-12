@@ -117,3 +117,49 @@ recursive calls, interface methods, and coherent groups may warrant a different
 order. A finding should name the reader's entrypoint, the declaration that
 interrupts the explanation, and a focused reorder that reduces jumping. Do not
 request repository-wide sorting or move declarations merely to satisfy a rule.
+
+## PACT-DESIGN-007: Enforce each invariant once, in its owner
+
+For changed validation or limits, find every layer that checks the same
+invariant. Keep the check in the operation that owns the state, and remove
+copies in handlers, middleware, or the store unless each protects a distinct
+entry point. Do not keep fallback branches for states the owner makes
+impossible; fail on them instead. Keep adjustable product limits in application
+code rather than database constraints.
+
+Sources: [duplicated checks and fallbacks](https://forge.alexghr.me/ag/pact/pulls/249#issuecomment-2276),
+[hop limit belongs in application code](https://forge.alexghr.me/ag/pact/pulls/249#issuecomment-2271).
+
+Pattern from PR 249: per-turn wakeup limits were checked in both
+`toolStateMiddleware` and the schedule runner, delay bounds were validated in
+the handler and again in the store, and five functions fell back to
+`time.Now()` for a zero `now`. A finding names each copy and the owner that
+should keep the check. Checks at a real host/container boundary are separate
+entry points, not duplicates.
+
+## PACT-DESIGN-008: Ship only what the change uses
+
+Schema columns, enum values, indexes, and options for a later part of a feature
+belong in the change that uses them. Check that every added declaration has a
+caller or reader in this change.
+
+Source: [part-2 schema shipped early](https://forge.alexghr.me/ag/pact/pulls/249#issuecomment-2276).
+
+Pattern from PR 249: a `session_end` wakeup kind, `watch_session_id` column, and
+an index for it shipped with time-based wakeups only. Migrations are hard to
+retract, so unused schema costs more than unused code.
+
+## PACT-DESIGN-009: Route mutations through the write path
+
+When adding an agent tool, inbox source, or other entry point, classify it by
+its effect. Anything that changes state goes through the same write path as
+other mutations, including per-turn limits and the transaction that commits the
+decision. Values reserved for one producer must be rejected from other
+producers.
+
+Source: [cancel_wakeup treated as read-only; any caller could set source: wakeup](https://forge.alexghr.me/ag/pact/pulls/249#issuecomment-2276).
+
+Pattern from PR 249: `cancel_wakeup` ran through the read-only middleware
+branch with no per-turn limit, and scheduled wakeups persisted even when the
+turn's decision never committed. Trace the new entry point to where its effect
+is persisted and compare that with an existing write tool.

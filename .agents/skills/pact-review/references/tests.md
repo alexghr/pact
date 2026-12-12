@@ -9,7 +9,13 @@ changes preserve the behavior it protects. Consider existing coverage before
 adding another test of the same failure mode.
 
 Sources: [custom logic versus Docker arguments](https://forge.alexghr.me/ag/pact/pulls/2#issuecomment-6),
-[remove a trivial command test](https://forge.alexghr.me/ag/pact/pulls/28#issuecomment-172).
+[remove a trivial command test](https://forge.alexghr.me/ag/pact/pulls/28#issuecomment-172),
+[repeated end-to-end and stub-argument tests](https://forge.alexghr.me/ag/pact/pulls/249#issuecomment-2276).
+
+Pattern from PR 249: an end-to-end wakeup test re-checked the hop limit already
+covered by a focused test, and a handler test mostly asserted the arguments
+passed to a stub. The useful missing test drove the hop limit through the real
+`prepareTriage` path. Name the overlapping test and the failure mode both cover.
 
 Executable-boundary tests can be appropriate for exit status, standard streams,
 and signals. A config test can protect meaningful precedence or validation
