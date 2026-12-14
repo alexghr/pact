@@ -362,79 +362,38 @@ is safe to repeat and requires no restart.
 
 ## MCP
 
-Configure MCP servers with named entries under `mcp` in your Pact config (`url`,
-optional `oauth`, `token`, or `tokenFile`, and optional static `headers`). See
-[the MCP bridge documentation](docs/mcp-bridge.md) for connection details and
-host OAuth setup. For OAuth MCP servers, run `pact mcp login [--config PATH] NAME`
-on the host (and `pact mcp status` or `pact mcp logout NAME` to inspect or remove
-local grants): grants are stored host-only under `oauthDir` (default
-`~/.local/state/pact/mcp-oauth`), refresh automatically on the host, and take
-effect immediately in running sessions without entering containers.
-
-Configured servers are not exposed until allowed under `permissions.mcp.allow`.
+Configure MCP forwarding with named entries under `mcp` in your Pact config. See
+[the MCP bridge documentation](docs/mcp-bridge.md) for endpoints, credentials
+(`oauth`, `token`, or `tokenFile`), and tool permission regexes. For OAuth MCP
+servers, run `pact mcp login [--config PATH] NAME` on the host (and
+`pact mcp status` or `pact mcp logout NAME` to inspect or remove local grants):
+grants are stored host-only under `oauthDir` (default `~/.local/state/pact/mcp-oauth`),
+refresh automatically on the host, and take effect immediately in running
+sessions without entering containers. Use `allowedTools` to allow specific
+upstream tool names; other tool calls are denied on the host.
 
 ## Permissions
 
-Configure MCP access and interactive confirmation prompts under `permissions` in
-`config.yaml` using Go regular expressions. Top-level `permissions` applies to
-ephemeral sessions and serves as the default for `chief` and `staff`; set
-`chief.permissions` or `staff.<name>.permissions` to override individual fields
-per role (omitted fields inherit the default; `{}` or `[]` clears that field).
-Standard YAML anchors and merge keys (`<<`) let roles extend or tweak the
-default server map without duplicating entries:
+Optionally configure top-level `permissions.ask` in `config.yaml` with Go
+regular expressions to pause for confirmation before matching agent shell
+commands or MCP tool calls (`<server>/<tool>`):
 
 ```yaml
 permissions:
-  mcp:
-    allow: &default_mcp
-      forgejo: ['^(get|list)_.*$']
-      linear:  ['^(list|create)_.*$']
-    ask:
-      linear:  ['^create_']
-  commands:
-    ask:
+  ask:
+    commands:
       - '\bgit\b.*\bpush\b'
-
-chief:
-  permissions:
     mcp:
-      allow:
-        alerts: ['^send_message$']  # Chief sees only alerts (+ private pact_chief)
-
-staff:
-  bob:
-    permissions:
-      mcp:
-        allow:
-          <<: *default_mcp          # inherits linear, overrides only forgejo
-          forgejo: ['.*']
-  amy: {}                           # inherits top-level permissions
-  lexy:
-    permissions:
-      mcp:
-        allow: {}                   # no configured MCP servers
+      - '^linear/create_'
 ```
 
-- **`permissions.mcp.allow` (hard host boundary, deny-by-default)**: maps each
-  configured server name to Go regexes matched against its upstream tool names
-  (anchor with `^` and `$` to match whole names). Servers omitted from the map
-  (or mapped to `[]`) are not registered or reachable in the session. Mounted
-  servers hide disallowed tools from `tools/list` and reject disallowed
-  `tools/call` requests on the host. The Chief's private `pact_chief` tools are
-  unaffected, so a restricted Chief can still dispatch work to staff with
-  broader MCP access; restrict staff permissions as well when you need a
-  tighter boundary. See
-  [MCP permissions](docs/mcp-bridge.md#tool-permissions-and-role-scoping).
-- **`permissions.mcp.ask` and `permissions.commands.ask` (best-effort harness
-  guardrail)**: Go regexes matched against upstream tool names (keyed by server
-  name) or raw shell command lines. Matching calls pause for interactive
-  confirmation; detached idle shutdown does not interrupt pending approvals
-  (`pact attach <id>` to answer). Unmatched calls run automatically across all
-  three harnesses. With no `ask` rules, Pi adds no approval prompts and
-  Antigravity and Claude Code start in bypass mode. See
-  [Pi integration](docs/pi.md#tool-approvals) and
-  [Claude Code integration](docs/claude.md).
+Detached idle shutdown does not interrupt pending approvals. Run
+`pact attach <id>` to answer the native approval prompt. Pact allows unmatched
+calls across all three harnesses. Claude can still request user input or
+enforce native restrictions. With no rules, Pi adds no approval
+prompts and Antigravity and Claude Code start in bypass mode. See
+[Pi integration](docs/pi.md#tool-approvals) and [Claude Code integration](docs/claude.md).
 
-Interactive `ask` prompts are a best-effort guardrail, not a security boundary.
-Keep hard limits on the host with `permissions.mcp.allow`, `git.allowedRemotes`,
-and upstream IAM/RBAC.
+These prompts are a best-effort guardrail, not a security boundary. Keep hard
+limits on the host with `mcp.<name>.allowedTools`, `git.allowedRemotes`, and
+upstream IAM/RBAC.

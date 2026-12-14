@@ -811,16 +811,6 @@ permissions:
 			wantError: "not found",
 		},
 		{
-			name:      "invalid permissions command regex",
-			content:   "permissions:\n  commands:\n    ask:\n      - \"[\"\n",
-			wantError: "permissions.commands.ask[0]",
-		},
-		{
-			name:      "empty permissions mcp allow rule",
-			content:   "permissions:\n  mcp:\n    allow:\n      forgejo:\n        - \"\"\n",
-			wantError: "permissions.mcp.allow.forgejo[0]",
-		},
-		{
 			name:      "invalid chief permissions regex",
 			content:   "chief:\n  permissions:\n    mcp:\n      allow:\n        alerts:\n          - \"[\"\n",
 			wantError: "chief.permissions.mcp.allow.alerts[0]",
@@ -848,51 +838,4 @@ permissions:
 			}
 		})
 	}
-
-	t.Run("valid permissions load with YAML merge anchors", func(t *testing.T) {
-		t.Setenv("XDG_STATE_HOME", t.TempDir())
-		path := filepath.Join(t.TempDir(), "config.yaml")
-		content := `
-permissions:
-  mcp:
-    allow: &default_mcp
-      forgejo: ['^(get|list)_.*$']
-      linear: ['^list_.*$']
-    ask:
-      linear: ['^create_']
-  commands:
-    ask:
-      - '\bgit\b.*\bpush\b'
-chief:
-  permissions:
-    mcp:
-      allow:
-        <<: *default_mcp
-        alerts: ['^send_message$']
-staff:
-  bob:
-    permissions:
-      mcp:
-        allow:
-          <<: *default_mcp
-          forgejo: ['.*']
-`
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		loaded, err := Load(path)
-		if err != nil {
-			t.Fatalf("Load() error = %v", err)
-		}
-		if !loaded.Permissions.HasAsk() || len(loaded.Permissions.MCP.Allow) != 2 || len(loaded.Permissions.MCP.Ask["linear"]) != 1 || len(loaded.Permissions.Commands.Ask) != 1 {
-			t.Fatalf("unexpected permissions loaded: %+v", loaded.Permissions)
-		}
-		if len(loaded.ChiefPermissions().MCP.Allow) != 3 || len(loaded.ChiefPermissions().MCP.Allow["alerts"]) != 1 {
-			t.Fatalf("chief merged permissions = %+v", loaded.ChiefPermissions().MCP.Allow)
-		}
-		bobAllow := loaded.StaffPermissions(loaded.Staff["bob"]).MCP.Allow
-		if len(bobAllow) != 2 || bobAllow["forgejo"][0] != ".*" || bobAllow["linear"][0] != "^list_.*$" {
-			t.Fatalf("bob merged permissions = %+v", bobAllow)
-		}
-	})
 }

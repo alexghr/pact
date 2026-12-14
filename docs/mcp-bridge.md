@@ -129,49 +129,29 @@ staff:
         allow: {}                 # no configured MCP servers
 ```
 
-- **`permissions.mcp.allow`** is a deny-by-default map from configured server
-  name to Go regular expressions matched against that server's upstream tool
-  names (without a server or client prefix). Matching is case-sensitive and
-  uses normal regex substring matching; anchor with `^` and `$` (for example,
-  `^get_issue$` or `^(get|list)_.*$`) to match whole tool names. Omitting
-  `allow` (or setting `{}`) exposes no configured servers; mapping a server to
-  `[]` disables it (useful with YAML `<<` merges). To explicitly allow every
-  tool on a server, map it to `['.*']`.
-- Servers absent from `permissions.mcp.allow` (or mapped to `[]`) are neither
-  registered in the harness nor reachable through the session's host bridge.
-  On mounted servers, `mcpproxy` filters `tools/list` (both JSON and SSE
-  responses, including event-stream replay) to hide disallowed tools and
-  rejects disallowed `tools/call` requests on the host with HTTP 403 and a
-  JSON-RPC error preserving the request ID.
+- **`permissions.mcp.allow`** (host-enforced, deny-by-default) maps configured
+  server names to Go regexes matched case-sensitively against upstream tool
+  names; anchor with `^` and `$` to match whole names. Servers omitted from the
+  map, or mapped to `[]`, are not registered in the harness or reachable through
+  the host bridge. On allowed servers, the host hides disallowed tools from
+  `tools/list` (JSON and SSE) and rejects disallowed `tools/call` requests with
+  HTTP 403.
 - **`permissions.mcp.ask`** (keyed by server name) and
-  **`permissions.commands.ask`** configure best-effort interactive confirmation
-  prompts enforced inside the harness (see
-  [`README.md#permissions`](../README.md#permissions)). Host `allow` rules are
-  never sent to the container and do not disable harness bypass mode when `ask`
-  is empty.
-- **Role overrides**: Top-level `permissions` applies to ephemeral sessions and
-  as the default for `chief` and `staff`. `chief.permissions` and
-  `staff.<name>.permissions` override `mcp.allow`, `mcp.ask`, and `commands.ask`
-  independently: an omitted field inherits the top-level default, while `{}` or
-  `[]` explicitly clears it for that role. Use YAML anchors and `<<` merge keys
-  when a role should inherit the default server map and add, override, or
-  disable (`[]`) individual servers. All harnesses (Pi, Antigravity, and Claude
-  Code) use the same policy. It applies to inbox runs and interactive starts on
-  Chief and staff workspaces, and is reapplied from the daemon's profile config
-  on cold resume based on the saved workspace. A live execution keeps its
-  existing policy; restart the run to apply config edits. Token files continue
-  to be read on every forwarded request.
-- The Chief's private `pact_chief` tools are unaffected by `permissions.mcp.allow`
-  wherever Pact supplies them. Because a restricted Chief can still dispatch
-  work to configured staff, it can reach any server exposed to those staff
-  members; restrict staff permissions as well when limiting what Chief triage
-  can reach indirectly.
+  **`permissions.commands.ask`** are best-effort confirmation prompts enforced
+  inside the harness. `allow` rules are never sent to the container.
+- **Role overrides**: top-level `permissions` applies to ephemeral sessions and
+  is the default for `chief` and `staff`. `chief.permissions` and
+  `staff.<name>.permissions` override `mcp.allow`, `mcp.ask`, and
+  `commands.ask` independently: omitted fields inherit, `{}` or `[]` clears.
+  Policy is resolved from the saved workspace on start and cold resume; restart
+  a live run to apply config edits.
+- The Chief's private `pact_chief` tools are unaffected. A restricted Chief can
+  still dispatch to staff with broader access, so restrict staff too when
+  needed.
 
-Invalid regexes fail config loading and identify the field and index.
-Host filtering covers Pact-bridged servers and their tools, not resources or
-prompts on a mounted server, tool arguments, or connections the harness or
-agent makes independently. Scope upstream credentials when arguments or
-non-tool MCP methods must be restricted.
+Invalid regexes fail config loading. Host filtering covers bridged tools only,
+not resources, prompts, tool arguments, or connections the agent makes
+independently; scope upstream credentials for those.
 
 POST bodies must be single, uncompressed JSON message objects, limited to 1 MiB.
 The proxy matches JSON field names case-sensitively when inspecting the method,

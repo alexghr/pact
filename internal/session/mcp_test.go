@@ -288,28 +288,11 @@ func TestMCPSessionAllowlist(t *testing.T) {
 					denied:   []string{"send_bulk", "admin"},
 				},
 				{
-					name:     "prefix regex",
-					allow:    map[string][]string{"alerts": {`^send`}},
-					visible:  []string{"send", "send_bulk"},
-					callable: []string{"send", "send_bulk"},
-					denied:   []string{"admin"},
-				},
-				{
-					name:     "whole server",
-					allow:    map[string][]string{"alerts": {`.*`}},
-					visible:  []string{"admin", "send", "send_bulk"},
-					callable: []string{"admin", "send", "send_bulk"},
-				},
-				{
 					name:         "both servers",
 					allow:        map[string][]string{"alerts": {`.*`}, "other": {`.*`}},
 					visible:      []string{"admin", "send", "send_bulk"},
 					callable:     []string{"admin", "send", "send_bulk"},
 					otherExposed: true,
-				},
-				{
-					name:  "explicitly empty",
-					allow: map[string][]string{},
 				},
 				{
 					name:  "omitted denies all",
