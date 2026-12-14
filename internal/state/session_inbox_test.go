@@ -88,14 +88,14 @@ func TestSessionInboxesBatchAndLineage(t *testing.T) {
 	retrySess := createLinkedInboxSession(t, store, t.TempDir(), "Staff cleo follow-up", followUpID)
 
 	// 4. Multiple inbox items referencing different executions of one session -> highest item ID wins.
-	tieItem1, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "worker", Source: InboxSourceManual, Text: "First task"})
+	tieItem1, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Source: InboxSourceManual, Text: "First task"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimInbox(ctx, "worker"); err != nil || !ok {
-		t.Fatalf("claim worker 1: (%v, %v)", ok, err)
+	if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
+		t.Fatalf("claim bob 1: (%v, %v)", ok, err)
 	}
-	tieSess := createLinkedInboxSession(t, store, t.TempDir(), "Worker item", tieItem1)
+	tieSess := createLinkedInboxSession(t, store, t.TempDir(), "Staff bob item", tieItem1)
 	if err := store.FinishExecution(ctx, tieSess.ExecutionID, Succeeded, 0, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestSessionInboxesBatchAndLineage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tieItem2, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "worker", Source: InboxSourceManual, Text: "Second task on same session"})
+	tieItem2, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Source: InboxSourceManual, Text: "Second task on same session"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestSessionInboxesMissingParentsAndCycles(t *testing.T) {
 	selfCycleSess := createSession(t, store, t.TempDir())
 	if _, err := store.db.ExecContext(ctx, `
 		INSERT INTO inbox_items(id, parent_id, target, source, text, status, execution_id, created_at)
-		VALUES (300, 300, 'worker', 'retry', 'Self cycle item', 'running', ?, 1)
+		VALUES (300, 300, 'bob', 'retry', 'Self cycle item', 'running', ?, 1)
 	`, selfCycleSess.ExecutionID); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestSessionInboxesMissingParentsAndCycles(t *testing.T) {
 		}
 		if _, err := store.db.ExecContext(ctx, `
 			INSERT INTO inbox_items(id, parent_id, target, source, text, status, execution_id, created_at)
-			VALUES (?, ?, 'worker', 'retry', 'Deep chain item', 'running', ?, 1)
+			VALUES (?, ?, 'bob', 'retry', 'Deep chain item', 'running', ?, 1)
 		`, id, parent, execID); err != nil {
 			t.Fatal(err)
 		}

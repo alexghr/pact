@@ -177,13 +177,13 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 		t.Fatal("second execution linked to the same inbox item")
 	}
 
-	// Completing chief item with a worker child unlocks the chief queue and populates the worker queue.
-	workerRes, err := store.CommitChiefDecision(ctx, ChiefDecision{
+	// Completing chief item with a staff child unlocks the chief queue and populates the staff queue.
+	staffRes, err := store.CommitChiefDecision(ctx, ChiefDecision{
 		InboxID: ids[0],
 		Status:  InboxStatusCompleted,
-		Detail:  "routed to worker",
+		Detail:  "routed to bob",
 		Children: []EnqueueInboxItem{{
-			Target:  InboxTargetWorker,
+			Target:  "bob",
 			Source:  InboxSourceChief,
 			Text:    "Draft a PR for signal 1",
 			Harness: "agy",
@@ -192,20 +192,20 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 		}},
 		Now: time.Now(),
 	})
-	if err != nil || len(workerRes.ChildIDs) != 1 {
-		t.Fatalf("CommitChiefDecision = (%+v, %v)", workerRes, err)
+	if err != nil || len(staffRes.ChildIDs) != 1 {
+		t.Fatalf("CommitChiefDecision = (%+v, %v)", staffRes, err)
 	}
-	workerItemID := workerRes.ChildIDs[0]
-	if parent, err := store.InboxItem(ctx, ids[0]); err != nil || parent.Status != InboxStatusCompleted || parent.Detail != "routed to worker" {
+	staffItemID := staffRes.ChildIDs[0]
+	if parent, err := store.InboxItem(ctx, ids[0]); err != nil || parent.Status != InboxStatusCompleted || parent.Detail != "routed to bob" {
 		t.Fatalf("completed chief parent = (%+v, %v)", parent, err)
 	}
 
-	// Both chief and worker targets can run concurrently (1 each).
-	workerClaim, ok, err := store.ClaimInbox(ctx, InboxTargetWorker)
-	if err != nil || !ok || workerClaim.ID != workerItemID || workerClaim.ParentID != ids[0] ||
-		workerClaim.Source != InboxSourceChief || workerClaim.Harness != "agy" ||
-		workerClaim.Model != "gpt-6.2-sol" || workerClaim.Effort != "high" {
-		t.Fatalf("worker claim = (%+v, %v, %v)", workerClaim, ok, err)
+	// Both chief and staff targets can run concurrently (1 each).
+	staffClaim, ok, err := store.ClaimInbox(ctx, "bob")
+	if err != nil || !ok || staffClaim.ID != staffItemID || staffClaim.ParentID != ids[0] ||
+		staffClaim.Source != InboxSourceChief || staffClaim.Harness != "agy" ||
+		staffClaim.Model != "gpt-6.2-sol" || staffClaim.Effort != "high" {
+		t.Fatalf("staff claim = (%+v, %v, %v)", staffClaim, ok, err)
 	}
 	chiefClaim2, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
 	if err != nil || !ok || chiefClaim2.ID != ids[1] {
@@ -213,27 +213,27 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 	}
 
 	// Finishing a chief execution must not alter a running chief item, while
-	// finishing a worker execution transitions the worker item automatically.
+	// finishing a staff execution transitions the staff item automatically.
 	if err := store.FinishExecution(ctx, chiefSess.ExecutionID, Succeeded, 0, "", "detachedIdle"); err != nil {
 		t.Fatal(err)
 	}
-	workerSess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "agy"}, workerItemID)
+	staffSess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "agy"}, staffItemID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.StartExecution(ctx, workerSess.ExecutionID); err != nil {
+	if err := store.StartExecution(ctx, staffSess.ExecutionID); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.BindBackendRef(ctx, workerSess.ExecutionID, "worker-conv", true); err != nil {
+	if err := store.BindBackendRef(ctx, staffSess.ExecutionID, "staff-conv", true); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.FinishExecution(ctx, workerSess.ExecutionID, Succeeded, 0, "", "detachedIdle"); err != nil {
+	if err := store.FinishExecution(ctx, staffSess.ExecutionID, Succeeded, 0, "", "detachedIdle"); err != nil {
 		t.Fatal(err)
 	}
-	workerDone, err := store.InboxItem(ctx, workerItemID)
-	if err != nil || workerDone.Status != InboxStatusCompleted || workerDone.SessionID != workerSess.ID ||
-		workerDone.AcceptedAt == 0 || workerDone.LaunchedAt == 0 || workerDone.DeliveredAt == 0 {
-		t.Fatalf("completed worker item = %+v, %v", workerDone, err)
+	staffDone, err := store.InboxItem(ctx, staffItemID)
+	if err != nil || staffDone.Status != InboxStatusCompleted || staffDone.SessionID != staffSess.ID ||
+		staffDone.AcceptedAt == 0 || staffDone.LaunchedAt == 0 || staffDone.DeliveredAt == 0 {
+		t.Fatalf("completed staff item = %+v, %v", staffDone, err)
 	}
 
 	// Chief item 2 enqueues a human inbox item; human items are never claimed.
@@ -321,7 +321,7 @@ func TestUpgradeMigratesInboxToTargetModel(t *testing.T) {
 	}
 
 	workerItem, err := store.InboxItem(ctx, 3)
-	if err != nil || workerItem.Target != InboxTargetWorker || workerItem.Status != InboxStatusRunning ||
+	if err != nil || workerItem.Target != "worker" || workerItem.Status != InboxStatusRunning ||
 		workerItem.Text != "Fix CI failure" || workerItem.SessionID != 7 ||
 		workerItem.AcceptedAt != 100 || workerItem.LaunchedAt != 200 || workerItem.DeliveredAt != 250 {
 		t.Fatalf("migrated worker item = %+v, %v", workerItem, err)
@@ -333,7 +333,7 @@ func TestUpgradeMigratesInboxToTargetModel(t *testing.T) {
 	// Verify self-referencing parent_id FK works cleanly after table rename.
 	childID, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
 		ParentID: 4,
-		Target:   InboxTargetWorker,
+		Target:   "bob",
 		Source:   InboxSourceChief,
 		Text:     "Child brief",
 	})
@@ -360,7 +360,7 @@ func TestInboxNamedStaffTargets(t *testing.T) {
 	}
 	defer store.Close()
 
-	for _, bad := range []string{"../escape", "-bad", "bob smith", "Chief", "WORKER", "Human"} {
+	for _, bad := range []string{"../escape", "-bad", "bob smith", "Chief", "Human"} {
 		if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: bad, Text: "nope"}); err == nil {
 			t.Fatalf("EnqueueInbox(%q) succeeded, want error", bad)
 		}
@@ -381,7 +381,7 @@ func TestInboxNamedStaffTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []string{InboxTargetChief, InboxTargetWorker, InboxTargetHuman} {
+	for _, target := range []string{InboxTargetChief, InboxTargetHuman} {
 		if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: target, Text: "Built-in " + target}); err != nil {
 			t.Fatal(err)
 		}
@@ -453,7 +453,7 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 	}
 	defer store.Close()
 
-	// 1. Unlinked running chief item, launched unverifiable worker item,
+	// 1. Unlinked running chief item, launched unverifiable staff item,
 	//    unstarted staff item, and already-finished chief execution item.
 	unlinkedChief, err := store.AddManualSignal(ctx, "Unlinked chief", "")
 	if err != nil {
@@ -463,26 +463,26 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 		t.Fatalf("claim chief: %v, %v", ok, err)
 	}
 
-	worker1, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: InboxTargetWorker, Text: "Worker 1"})
+	lexy1, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "lexy", Text: "Lexy 1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	worker2, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: InboxTargetWorker, Text: "Worker 2"})
+	lexy2, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "lexy", Text: "Lexy 2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimInbox(ctx, InboxTargetWorker); err != nil || !ok {
-		t.Fatalf("claim worker1: %v, %v", ok, err)
+	if _, ok, err := store.ClaimInbox(ctx, "lexy"); err != nil || !ok {
+		t.Fatalf("claim lexy1: %v, %v", ok, err)
 	}
-	workerWorkspace := t.TempDir()
-	workerSess, err := store.CreateSession(ctx, Workspace{Path: workerWorkspace, Status: "ready"}, Session{Backend: "pi"}, worker1)
+	lexyWorkspace := t.TempDir()
+	lexySess, err := store.CreateSession(ctx, Workspace{Path: lexyWorkspace, Status: "ready"}, Session{Backend: "pi"}, lexy1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordExecutionRuntime(ctx, workerSess.ExecutionID, "engine-a", "container-1"); err != nil {
+	if err := store.RecordExecutionRuntime(ctx, lexySess.ExecutionID, "engine-a", "container-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.StartExecution(ctx, workerSess.ExecutionID); err != nil {
+	if err := store.StartExecution(ctx, lexySess.ExecutionID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -502,8 +502,8 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Unconfirmed recovery keeps worker1 running/blocked; confirmed stop interrupts bob1 and unblocks bob2.
-	if err := store.RecoverExecution(ctx, workerSess.ExecutionID, false, "container may still run"); err != nil {
+	// Unconfirmed recovery keeps lexy1 running/blocked; confirmed stop interrupts bob1 and unblocks bob2.
+	if err := store.RecoverExecution(ctx, lexySess.ExecutionID, false, "container may still run"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RecoverExecution(ctx, bobSess.ExecutionID, true, "daemon stopped before starting"); err != nil {
@@ -517,15 +517,15 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 	if err != nil || gotChief.Status != InboxStatusInterrupted {
 		t.Fatalf("unlinked chief after RecoverInbox = (%+v, %v)", gotChief, err)
 	}
-	gotWorker1, err := store.InboxItem(ctx, worker1)
-	if err != nil || gotWorker1.Status != InboxStatusRunning || gotWorker1.Detail != "container may still run" {
-		t.Fatalf("unconfirmed worker1 after RecoverInbox = (%+v, %v)", gotWorker1, err)
+	gotLexy1, err := store.InboxItem(ctx, lexy1)
+	if err != nil || gotLexy1.Status != InboxStatusRunning || gotLexy1.Detail != "container may still run" {
+		t.Fatalf("unconfirmed lexy1 after RecoverInbox = (%+v, %v)", gotLexy1, err)
 	}
-	if _, ok, err := store.ClaimInbox(ctx, InboxTargetWorker); err != nil || ok {
-		t.Fatalf("unconfirmed worker1 did not block worker2: ok=%v err=%v", ok, err)
+	if _, ok, err := store.ClaimInbox(ctx, "lexy"); err != nil || ok {
+		t.Fatalf("unconfirmed lexy1 did not block lexy2: ok=%v err=%v", ok, err)
 	}
-	if unconfirmedID, err := store.UnconfirmedWorkspaceSession(ctx, workerWorkspace); err != nil || unconfirmedID != workerSess.ID {
-		t.Fatalf("UnconfirmedWorkspaceSession = (%d, %v), want %d", unconfirmedID, err, workerSess.ID)
+	if unconfirmedID, err := store.UnconfirmedWorkspaceSession(ctx, lexyWorkspace); err != nil || unconfirmedID != lexySess.ID {
+		t.Fatalf("UnconfirmedWorkspaceSession = (%d, %v), want %d", unconfirmedID, err, lexySess.ID)
 	}
 
 	gotBob1, err := store.InboxItem(ctx, bob1)
@@ -536,52 +536,52 @@ func TestExecutionRecoveryAndInboxReconciliation(t *testing.T) {
 		t.Fatalf("bob2 not unblocked after confirmed stop: (%+v, %v, %v)", claimedBob2, ok, err)
 	}
 
-	// Confirming worker1 later transitions both execution and inbox item to interrupted and unblocks worker2.
-	if err := store.RecoverExecution(ctx, workerSess.ExecutionID, true, "agent container is gone"); err != nil {
+	// Confirming lexy1 later transitions both execution and inbox item to interrupted and unblocks lexy2.
+	if err := store.RecoverExecution(ctx, lexySess.ExecutionID, true, "agent container is gone"); err != nil {
 		t.Fatal(err)
 	}
-	gotWorker1, err = store.InboxItem(ctx, worker1)
-	if err != nil || gotWorker1.Status != InboxStatusInterrupted || gotWorker1.Detail != "agent container is gone" {
-		t.Fatalf("worker1 after confirmed stop = (%+v, %v)", gotWorker1, err)
+	gotLexy1, err = store.InboxItem(ctx, lexy1)
+	if err != nil || gotLexy1.Status != InboxStatusInterrupted || gotLexy1.Detail != "agent container is gone" {
+		t.Fatalf("lexy1 after confirmed stop = (%+v, %v)", gotLexy1, err)
 	}
-	if unconfirmedID, err := store.UnconfirmedWorkspaceSession(ctx, workerWorkspace); err != nil || unconfirmedID != 0 {
+	if unconfirmedID, err := store.UnconfirmedWorkspaceSession(ctx, lexyWorkspace); err != nil || unconfirmedID != 0 {
 		t.Fatalf("UnconfirmedWorkspaceSession after confirm = (%d, %v), want 0", unconfirmedID, err)
 	}
-	if claimedWorker2, ok, err := store.ClaimInbox(ctx, InboxTargetWorker); err != nil || !ok || claimedWorker2.ID != worker2 {
-		t.Fatalf("worker2 not unblocked after worker1 confirmed stop: (%+v, %v, %v)", claimedWorker2, ok, err)
+	if claimedLexy2, ok, err := store.ClaimInbox(ctx, "lexy"); err != nil || !ok || claimedLexy2.ID != lexy2 {
+		t.Fatalf("lexy2 not unblocked after lexy1 confirmed stop: (%+v, %v, %v)", claimedLexy2, ok, err)
 	}
 
 	// 2. Live FinishExecution(StopUnconfirmed) keeps running inbox item blocked and resists FinishInboxItem.
-	worker2Sess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "pi"}, worker2)
+	lexy2Sess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "pi"}, lexy2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.FinishExecution(ctx, worker2Sess.ExecutionID, StopUnconfirmed, 1, "docker rm failed", ""); err != nil {
+	if err := store.FinishExecution(ctx, lexy2Sess.ExecutionID, StopUnconfirmed, 1, "docker rm failed", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.FinishInboxItem(ctx, worker2, InboxStatusFailed, "should not overwrite"); err == nil {
+	if err := store.FinishInboxItem(ctx, lexy2, InboxStatusFailed, "should not overwrite"); err == nil {
 		t.Fatal("FinishInboxItem overwrote item linked to stopUnconfirmed execution")
 	}
-	gotWorker2, err := store.InboxItem(ctx, worker2)
-	if err != nil || gotWorker2.Status != InboxStatusRunning || gotWorker2.Detail != "docker rm failed" {
-		t.Fatalf("worker2 after StopUnconfirmed = (%+v, %v)", gotWorker2, err)
+	gotLexy2, err := store.InboxItem(ctx, lexy2)
+	if err != nil || gotLexy2.Status != InboxStatusRunning || gotLexy2.Detail != "docker rm failed" {
+		t.Fatalf("lexy2 after StopUnconfirmed = (%+v, %v)", gotLexy2, err)
 	}
 
 	// 3. Older stopUnconfirmed execution behind a newer succeeded execution is still detected.
-	newerExec, err := store.CreateExecution(ctx, worker2Sess.ID, worker2Sess.Settings)
+	newerExec, err := store.CreateExecution(ctx, lexy2Sess.ID, lexy2Sess.Settings)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := store.FinishExecution(ctx, newerExec, Succeeded, 0, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	unfinished, err := store.HasUnfinishedExecution(ctx, worker2Sess.ID)
+	unfinished, err := store.HasUnfinishedExecution(ctx, lexy2Sess.ID)
 	if err != nil || !unfinished {
 		t.Fatalf("HasUnfinishedExecution with older stopUnconfirmed = (%v, %v), want true", unfinished, err)
 	}
-	blocking, ok, err := store.UnfinishedSessionExecution(ctx, worker2Sess.ID)
-	if err != nil || !ok || blocking.ID != worker2Sess.ExecutionID || blocking.Status != StopUnconfirmed {
-		t.Fatalf("UnfinishedSessionExecution = (%+v, %v, %v), want exec %d", blocking, ok, err, worker2Sess.ExecutionID)
+	blocking, ok, err := store.UnfinishedSessionExecution(ctx, lexy2Sess.ID)
+	if err != nil || !ok || blocking.ID != lexy2Sess.ExecutionID || blocking.Status != StopUnconfirmed {
+		t.Fatalf("UnfinishedSessionExecution = (%+v, %v, %v), want exec %d", blocking, ok, err, lexy2Sess.ExecutionID)
 	}
 }
 
@@ -713,10 +713,10 @@ func TestEnumParsingAndStoreBoundaries(t *testing.T) {
 		t.Error("ParseInboxStatus(succeeded) succeeded, want error")
 	}
 
-	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: InboxTargetWorker, Source: "webhook", Text: "bad source"}); err == nil {
+	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Source: "webhook", Text: "bad source"}); err == nil {
 		t.Error("EnqueueInbox accepted invalid source")
 	}
-	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: InboxTargetWorker, Source: InboxSourceManual, Harness: "codex", Text: "bad harness"}); err == nil {
+	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Source: InboxSourceManual, Harness: "codex", Text: "bad harness"}); err == nil {
 		t.Error("EnqueueInbox accepted invalid harness")
 	}
 

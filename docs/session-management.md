@@ -106,7 +106,7 @@ commands.
 
 `inbox_items` stores a self-referencing DAG of work items (`parent_id` linking
 delegations and replies to their parent item). Each row has a `target`
-(`chief`, `worker`, `human`, or a valid staff name), a `source` (`manual`,
+(`chief`, `human`, or a valid staff name), a `source` (`manual`,
 `chief`, etc.), optional `harness`/`model`/`effort` overrides, a
 `status` (`queued`, `running`, `completed`, `dismissed`, `failed`, or
 `interrupted`), at most one linked `execution_id`, and `delivered_at`.
@@ -124,7 +124,7 @@ before it starts a triage run.
 
 The daemon runs independent per-target schedulers (at most one `running` item
 per target). All
-automated inbox sessions launched by these schedulers (`chief`, `worker`, and
+automated inbox sessions launched by these schedulers (`chief` and
 named `staff`) use a 3-second detached idle shutdown window once their turn
 settles so containers are removed and per-target queues advance promptly:
 
@@ -182,19 +182,21 @@ settles so containers are removed and per-target queues advance promptly:
      `completed`, stores the summary in `detail`, and when `humanNote` is
      provided atomically queues a `[note]` child item targeting `human`.
    - `dispatch`: takes `tasks` (`1..chief.maxDispatchesPerTurn`, default 3; each
-     item has `brief`, required `staff` when `staff` is configured and rejected
-     otherwise, plus optional `harness`/`model`/`effort`), optional
+     item has required `staff` and `brief`, plus optional
+     `harness`/`model`/`effort`), optional
      `humanMessages` (`0..chief.maxHumanMessagesPerTurn`, default 1; each item
      has `text` and optional `kind`: `"note"` default or `"question"`), and
-     optional `summary` (stored in `detail`). Re-validates against freshly
-     loaded `config.yaml` (forbidding `target = "chief"` and dropping
-     incompatible profile `model`/`effort` on `harness` override), atomically
-     marks the `chief` item `completed` and inserts all `queued` child items
-     (`target = "worker"` or `target = "<staff>"` plus optional `target =
-     "human"` `[note]`/`[question]` items, `parent_id = chiefItem.ID`, `source
-     = "chief"`) via `CommitChiefDecision`, wakes affected schedulers
-     post-commit, and returns all created child IDs so Chief can record them in
-     desk notes. Example `dispatch` arguments (staff mode):
+     optional `summary` (stored in `detail`). Omitted from triage `tools/list`
+     when no `staff` are configured; interactive sessions still register
+     `dispatch` and validate against freshly loaded config. Re-validates against
+     freshly loaded `config.yaml` (requiring at least one configured staff
+     member, forbidding `target = "chief"`, and dropping incompatible profile
+     `model`/`effort` on `harness` override), atomically marks the `chief` item
+     `completed` and inserts all `queued` child items (`target = "<staff>"` plus
+     optional `target = "human"` `[note]`/`[question]` items, `parent_id =
+     chiefItem.ID`, `source = "chief"`) via `CommitChiefDecision`, wakes the
+     staff scheduler post-commit, and returns all created child IDs so Chief can
+     record them in desk notes. Example `dispatch` arguments:
 
      ```json
      {
@@ -218,29 +220,26 @@ settles so containers are removed and per-target queues advance promptly:
      and stores the reason in `detail`.
    - Exiting or timing out without recording a decision marks the `chief` item
      `failed` (or `interrupted` on daemon shutdown) with zero partial children.
-2. **Worker scheduler (`target = "worker"`)**: Independently claims the oldest
-   `queued` `worker` item, resolves defaults (`defaultHarness` plus any item
-   overrides), and launches a detached worker session in a fresh managed
-   workspace. `CreateSession` links `inbox_items.execution_id` atomically before
-   the container starts. `BindBackendRef` records `delivered_at` once when the
-   harness confirms initial prompt delivery (for Pi, a durable conversation
-   whose first user message matches the startup brief; for Antigravity, the
-   first `PreInvocation` hook on the bound conversation); `FinishExecution`
-   transitions the running item to `completed`, `interrupted`, or `failed` (or
-   leaves it `running` with the error detail if container removal was
-   `stopUnconfirmed`). Resuming a worker session creates a new execution and
-   never rewrites the original item's `execution_id` or `delivered_at`.
-3. **Staff scheduler (`target = "<staff>"`)**: Polls `QueuedStaffTargets` before
+2. **Staff scheduler (`target = "<staff>"`)**: Polls `QueuedStaffTargets` before
    reloading `config.yaml` (skipping disk reads when idle). For each configured
    staff member with queued items, no live session on their canonical workspace,
    and no `stopUnconfirmed` execution on that workspace, claims one queued item
    under the daemon registry lock and launches it asynchronously in that staff
    member's persistent workspace (`<workspaceRoot>/staff/<name>` by default, or
    `staff.<name>.workspace`) with resolved `harness`/`model`/`effort` settings
-   and `staff.<name>.prompt` as `SystemPrompt`. Distinct staff execute
+   and `staff.<name>.prompt` as `SystemPrompt`. `CreateSession` links
+   `inbox_items.execution_id` atomically before the container starts.
+   `BindBackendRef` records `delivered_at` once when the harness confirms
+   initial prompt delivery (for Pi, a durable conversation whose first user
+   message matches the startup brief; for Antigravity, the first `PreInvocation`
+   hook on the bound conversation); `FinishExecution` transitions the running
+   item to `completed`, `interrupted`, or `failed` (or leaves it `running` with
+   the error detail if container removal was `stopUnconfirmed`). Resuming a
+   staff session creates a new execution and never rewrites the original item's
+   `execution_id` or `delivered_at`. Distinct staff execute
    concurrently; items for the same staff member execute strictly FIFO one at a
-   time, and queued items targeting a staff member removed from `config.yaml`
-   fail cleanly. The daemon's workspace guard (`checkStaffWorkspaceFree`)
+   time, and queued items targeting an unconfigured staff name fail cleanly.
+   The daemon's workspace guard (`checkProfileWorkspaceFree`)
    coordinates live in-memory sessions, `running` `inbox_items` rows, and
    `stopUnconfirmed` workspace executions under the registry lock so manual `-w`
    starts and cold `pact resume` calls cannot collide with a busy or unconfirmed
@@ -260,7 +259,7 @@ and additive `children` when child items exist.
 
 The daemon stops manual and resumed executions after 30 continuous minutes both
 detached and semantically idle (3 seconds for automated inbox executions:
-`chief`, `worker`, and named `staff`). Attachment, new work, active MCP calls (`tools/call`,
+`chief` and named `staff`). Attachment, new work, active MCP calls (`tools/call`,
 `resources/read`, `prompts/get`, `completion/complete`, and mutating/blocking
 `tasks/*` calls; excluding passive listeners such as `GET` event streams and
 `POST` `subscriptions/listen`, notifications, keepalives, and discovery/list

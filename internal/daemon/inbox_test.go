@@ -73,7 +73,6 @@ func newTestInboxScheduler(cfg config.HostConfig, store *state.Store) *inboxSche
 		sessions:   make(map[int64]*liveSession),
 		workers:    &workers,
 		wakeChief:  make(chan struct{}, 4),
-		wakeWorker: make(chan struct{}, 4),
 		wakeStaff:  make(chan struct{}, 4),
 	}
 }
@@ -233,12 +232,10 @@ func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 
 	scheduler := newTestInboxScheduler(cfg, store)
 	scheduler.wakeChief = make(chan struct{})
-	scheduler.wakeWorker = make(chan struct{})
 	scheduler.wakeStaff = make(chan struct{})
 	runCtx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
 	wg.Go(func() { scheduler.runChief(runCtx) })
-	wg.Go(func() { scheduler.runWorker(runCtx) })
 	wg.Go(func() { scheduler.runStaff(runCtx) })
 
 	sendWake := func(name string, ch chan struct{}) {
@@ -255,10 +252,8 @@ func TestInboxSchedulersSkipConfigReloadWhenIdle(t *testing.T) {
 
 	// Empty queues: each unbuffered send proves a full idle iteration without reading config.yaml.
 	sendWake("chief", scheduler.wakeChief)
-	sendWake("worker", scheduler.wakeWorker)
 	sendWake("staff", scheduler.wakeStaff)
 	sendWake("chief", scheduler.wakeChief)
-	sendWake("worker", scheduler.wakeWorker)
 	sendWake("staff", scheduler.wakeStaff)
 
 	cancel()
@@ -281,9 +276,15 @@ func TestDaemonInboxLiveConfigReloadAndSessionLinking(t *testing.T) {
 		}
 		chiefIDs[i] = id
 	}
-	workerID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
-		Target: state.InboxTargetWorker, Source: state.InboxSourceManual,
+	staffID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+		Target: "bob", Source: state.InboxSourceManual,
 		Text: "Fix flaky test", Harness: "agy", Model: "gemini-pro", Effort: "medium",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyWorkerID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+		Target: "worker", Source: state.InboxSourceManual, Text: "Legacy anonymous worker item",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -295,18 +296,23 @@ func TestDaemonInboxLiveConfigReloadAndSessionLinking(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Enable schedulers without chief config: worker runs, chief items wait.
+	// Enable staff config without chief config: configured staff runs, unconfigured
+	// "worker" fails cleanly, and chief items wait.
+	cfg.Staff = map[string]config.Staff{"bob": {Harness: "pi"}}
 	writeHostConfig(t, configPath, cfg)
 
-	gotWorker := awaitInboxStatus(t, ctx, store, workerID, state.InboxStatusFailed)
-	workerSess, err := store.Session(ctx, gotWorker.SessionID)
-	if err != nil || gotWorker.SessionID == 0 || gotWorker.Detail == "" ||
-		workerSess.Backend != "agy" || workerSess.Settings.Model != "gemini-pro" ||
-		workerSess.Settings.Effort != "medium" || !workerSess.WorkspaceManaged || workerSess.Status != "startupFailed" {
-		t.Fatalf("worker item=%+v session=%+v err=%v", gotWorker, workerSess, err)
+	gotStaff := awaitInboxStatus(t, ctx, store, staffID, state.InboxStatusFailed)
+	staffSess, err := store.Session(ctx, gotStaff.SessionID)
+	wantBobWorkspace := filepath.Join(cfg.WorkspaceRoot, "staff", "bob")
+	if err != nil || gotStaff.SessionID == 0 || gotStaff.Detail == "" ||
+		staffSess.Backend != "agy" || staffSess.Settings.Model != "gemini-pro" ||
+		staffSess.Settings.Effort != "medium" || staffSess.WorkspaceManaged ||
+		staffSess.Workspace != wantBobWorkspace || staffSess.Status != "startupFailed" {
+		t.Fatalf("staff item=%+v session=%+v err=%v", gotStaff, staffSess, err)
 	}
-	if dirs, err := os.ReadDir(cfg.WorkspaceRoot); err != nil || len(dirs) != 1 || dirs[0].Name() != filepath.Base(workerSess.Workspace) {
-		t.Fatalf("worker managed workspaces = %v, %v", dirs, err)
+	gotLegacy := awaitInboxStatus(t, ctx, store, legacyWorkerID, state.InboxStatusFailed)
+	if gotLegacy.SessionID != 0 || !strings.Contains(gotLegacy.Detail, `staff "worker" is not configured`) {
+		t.Fatalf("unconfigured worker item = %+v", gotLegacy)
 	}
 	for _, id := range chiefIDs {
 		if item, err := store.InboxItem(ctx, id); err != nil || item.Status != state.InboxStatusQueued {
@@ -354,7 +360,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	if err := os.MkdirAll(chiefWorkspace, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_, startupCfg, store := newInboxTestEnv(t, &config.Chief{
+	configPath, startupCfg, store := newInboxTestEnv(t, &config.Chief{
 		Harness: "agy", Model: "gemini-fast", Effort: "low",
 		Prompt: "Keep briefs crisp.", Workspace: chiefWorkspace,
 	})
@@ -364,16 +370,16 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	}
 	scheduler := newTestInboxScheduler(startupCfg, store)
 
-	drainWorkerWake := func() bool {
+	drainStaffWake := func() bool {
 		select {
-		case <-scheduler.wakeWorker:
+		case <-scheduler.wakeStaff:
 			return true
 		default:
 			return false
 		}
 	}
 
-	// 1. Dismiss over real hostbridge.
+	// 1. Dismiss over real hostbridge. Without staff configured, dispatch is omitted.
 	itemDismiss := claimChiefInbox(t, ctx, store, "Noisy cron alert")
 	hDismiss, optsDismiss, err := scheduler.prepareTriage(ctx, loadedCfg, itemDismiss)
 	if err != nil {
@@ -385,17 +391,22 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		t.Fatalf("unexpected chief options: %+v", optsDismiss)
 	}
 	_, client, endpoint := startChiefBridge(t, ctx, hDismiss)
+	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
+		"tasks": []map[string]any{{"staff": "bob", "brief": "No staff configured"}},
+	}); err != nil || (!strings.Contains(body, `"isError":true`) && !strings.Contains(body, `"error"`)) {
+		t.Fatalf("dispatch without staff = %q, %v", body, err)
+	}
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dismiss", map[string]any{"reason": "expected nightly alert"}); err != nil || strings.Contains(body, `"isError":true`) {
 		t.Fatalf("dismiss = %q, %v", body, err)
 	}
 	scheduler.finishTriage(ctx, ctx, hDismiss, itemDismiss.ID, nil)
 	if item, err := store.InboxItem(ctx, itemDismiss.ID); err != nil || item.Status != state.InboxStatusDismissed ||
-		item.Detail != "expected nightly alert" || drainWorkerWake() {
+		item.Detail != "expected nightly alert" || drainStaffWake() {
 		t.Fatalf("dismissed item = %+v, %v", item, err)
 	}
 
 	// 1b. Direct completion over real hostbridge marks completed with detail,
-	// creates no child item, does not wake workers, and rejects retries.
+	// creates no child item, does not wake staff, and rejects retries.
 	itemComplete := claimChiefInbox(t, ctx, store, "Create issue for flaky test")
 	hComplete, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemComplete)
 	if err != nil {
@@ -407,7 +418,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	}
 	scheduler.finishTriage(ctx, ctx, hComplete, itemComplete.ID, nil)
 	if item, err := store.InboxItem(ctx, itemComplete.ID); err != nil || item.Status != state.InboxStatusCompleted ||
-		item.Detail != "Created issue #42" || drainWorkerWake() {
+		item.Detail != "Created issue #42" || drainStaffWake() {
 		t.Fatalf("completed item = %+v, %v", item, err)
 	}
 	if children, err := store.InboxChildren(ctx, itemComplete.ID); err != nil || len(children) != 0 {
@@ -428,7 +439,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		t.Fatalf("needs_human_input = %q, %v", body, err)
 	}
 	scheduler.finishTriage(ctx, ctx, hHuman, itemHuman.ID, nil)
-	if item, err := store.InboxItem(ctx, itemHuman.ID); err != nil || item.Status != state.InboxStatusCompleted || drainWorkerWake() {
+	if item, err := store.InboxItem(ctx, itemHuman.ID); err != nil || item.Status != state.InboxStatusCompleted || drainStaffWake() {
 		t.Fatalf("human parent = %+v, %v", item, err)
 	}
 	if child := findInboxChild(t, ctx, store, itemHuman.ID); child.Target != state.InboxTargetHuman || child.Source != state.InboxSourceChief ||
@@ -436,59 +447,67 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		t.Fatalf("human child = %+v", child)
 	}
 
-	// 3. dispatch rejects invalid harness and anonymous staff parameter, allows retry, enqueues worker child with overrides, and wakes worker.
+	// 3. With staff configured, dispatch rejects invalid harness and unknown staff, allows retry, enqueues staff child with overrides, and wakes staff.
+	withStaffCfg := loadedCfg
+	withStaffCfg.Staff = map[string]config.Staff{"bob": {Description: "Backend"}}
+	writeHostConfig(t, configPath, withStaffCfg)
+	withStaffCfg, err = loadInboxConfig(startupCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	itemDispatch := claimChiefInbox(t, ctx, store, "Draft PR for bug 1")
-	hDispatch, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemDispatch)
+	hDispatch, _, err := scheduler.prepareTriage(ctx, withStaffCfg, itemDispatch)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, client, endpoint = startChiefBridge(t, ctx, hDispatch)
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
-		"tasks": []map[string]any{{"staff": "bob", "brief": "Wrong mode"}},
+		"tasks": []map[string]any{{"staff": "worker", "brief": "Removed target"}},
 	}); err != nil || !strings.Contains(body, `"isError":true`) || !strings.Contains(body, "staff") {
-		t.Fatalf("anonymous staff arg reply = %q, %v", body, err)
+		t.Fatalf("unknown staff arg reply = %q, %v", body, err)
 	}
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
-		"tasks": []map[string]any{{"harness": "codex", "brief": "Wrong harness"}},
+		"tasks": []map[string]any{{"staff": "bob", "harness": "codex", "brief": "Wrong harness"}},
 	}); err != nil || !strings.Contains(body, `"isError":true`) || !strings.Contains(body, "harness") {
 		t.Fatalf("invalid harness reply = %q, %v", body, err)
 	}
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
-		"tasks":   []map[string]any{{"harness": "agy", "model": "gpt-6.2-sol", "effort": "high", "brief": "Investigate bug 1 and open a draft PR."}},
-		"summary": "dispatched bug 1 to worker",
+		"tasks":   []map[string]any{{"staff": "bob", "harness": "agy", "model": "gpt-6.2-sol", "effort": "high", "brief": "Investigate bug 1 and open a draft PR."}},
+		"summary": "dispatched bug 1 to bob",
 	}); err != nil || strings.Contains(body, `"isError":true`) {
 		t.Fatalf("valid dispatch = %q, %v", body, err)
 	}
 	scheduler.finishTriage(ctx, ctx, hDispatch, itemDispatch.ID, nil)
-	if item, err := store.InboxItem(ctx, itemDispatch.ID); err != nil || item.Status != state.InboxStatusCompleted || item.Detail != "dispatched bug 1 to worker" || !drainWorkerWake() {
+	if item, err := store.InboxItem(ctx, itemDispatch.ID); err != nil || item.Status != state.InboxStatusCompleted || item.Detail != "dispatched bug 1 to bob" || !drainStaffWake() {
 		t.Fatalf("dispatched parent = %+v, %v", item, err)
 	}
-	if child := findInboxChild(t, ctx, store, itemDispatch.ID); child.Target != state.InboxTargetWorker || child.Source != state.InboxSourceChief ||
+	if child := findInboxChild(t, ctx, store, itemDispatch.ID); child.Target != "bob" || child.Source != state.InboxSourceChief ||
 		child.Status != state.InboxStatusQueued || child.Text != "Investigate bug 1 and open a draft PR." ||
 		child.Harness != "agy" || child.Model != "gpt-6.2-sol" || child.Effort != "high" {
-		t.Fatalf("worker child = %+v", child)
+		t.Fatalf("staff child = %+v", child)
 	}
 
-	// 4. dispatch with omitted overrides resolves defaultHarness.
+	// 4. dispatch with omitted overrides resolves staff/defaultHarness.
 	itemDefault := claimChiefInbox(t, ctx, store, "Check flaky lint")
-	hDefault, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemDefault)
+	hDefault, _, err := scheduler.prepareTriage(ctx, withStaffCfg, itemDefault)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, client, endpoint = startChiefBridge(t, ctx, hDefault)
 	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
-		"tasks": []map[string]any{{"brief": "Reproduce flaky lint."}},
+		"tasks": []map[string]any{{"staff": "bob", "brief": "Reproduce flaky lint."}},
 	}); err != nil || strings.Contains(body, `"isError":true`) {
 		t.Fatalf("default dispatch = %q, %v", body, err)
 	}
 	scheduler.finishTriage(ctx, ctx, hDefault, itemDefault.ID, nil)
-	if child := findInboxChild(t, ctx, store, itemDefault.ID); child.Harness != "pi" || child.Model != "" || child.Effort != "" || !drainWorkerWake() {
-		t.Fatalf("default worker child = %+v", child)
+	if child := findInboxChild(t, ctx, store, itemDefault.ID); child.Target != "bob" || child.Harness != "pi" || child.Model != "" || child.Effort != "" || !drainStaffWake() {
+		t.Fatalf("default staff child = %+v", child)
 	}
 
 	// 5. Undecided outcomes: silent exit, triage timeout, and daemon cancellation.
 	itemSilent := claimChiefInbox(t, ctx, store, "Silent failure")
-	hSilent, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemSilent)
+	hSilent, _, err := scheduler.prepareTriage(ctx, withStaffCfg, itemSilent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +518,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	}
 
 	itemTimeout := claimChiefInbox(t, ctx, store, "Timed out triage")
-	hTimeout, _, err := scheduler.prepareTriage(ctx, loadedCfg, itemTimeout)
+	hTimeout, _, err := scheduler.prepareTriage(ctx, withStaffCfg, itemTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,16 +533,16 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	// 6. Cancelled daemon context rejects decision callbacks safely and marks interrupted.
 	itemCancel := claimChiefInbox(t, ctx, store, "Cancelled triage")
 	stoppedDaemonCtx, cancelDaemon := context.WithCancel(ctx)
-	cancelDaemon()
-	hCancel, _, err := scheduler.prepareTriage(stoppedDaemonCtx, loadedCfg, itemCancel)
+	hCancel, _, err := scheduler.prepareTriage(stoppedDaemonCtx, withStaffCfg, itemCancel)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cancelDaemon()
 	for _, tc := range []struct {
 		name string
 		args map[string]any
 	}{
-		{name: "dispatch", args: map[string]any{"tasks": []map[string]any{{"brief": "Late worker"}}}},
+		{name: "dispatch", args: map[string]any{"tasks": []map[string]any{{"staff": "bob", "brief": "Late staff task"}}}},
 		{name: "complete", args: map[string]any{"summary": "Late complete"}},
 		{name: "dismiss", args: map[string]any{"reason": "Late dismiss"}},
 		{name: "needs_human_input", args: map[string]any{"reason": "Late human"}},
@@ -533,7 +552,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 		}
 	}
 	scheduler.finishTriage(stoppedDaemonCtx, stoppedDaemonCtx, hCancel, itemCancel.ID, stoppedDaemonCtx.Err())
-	if item, err := store.InboxItem(ctx, itemCancel.ID); err != nil || item.Status != state.InboxStatusInterrupted || drainWorkerWake() {
+	if item, err := store.InboxItem(ctx, itemCancel.ID); err != nil || item.Status != state.InboxStatusInterrupted || drainStaffWake() {
 		t.Fatalf("cancelled item = %+v, %v", item, err)
 	}
 }
@@ -551,7 +570,13 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 			if err := os.MkdirAll(chiefWorkspace, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			_, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: chiefWorkspace})
+			configPath, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: chiefWorkspace})
+			cfg.Staff = map[string]config.Staff{"bob": {}}
+			writeHostConfig(t, configPath, cfg)
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if _, err := store.AddManualSignal(t.Context(), "Race dispatch with teardown", ""); err != nil {
 				t.Fatal(err)
 			}
@@ -600,7 +625,7 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 				defer close(dispatchReqDone)
 				for {
 					body, err := postChiefToolHTTP(t.Context(), client, endpoint, "dispatch", map[string]any{
-						"tasks": []map[string]any{{"harness": "pi", "brief": "Investigate teardown race"}},
+						"tasks": []map[string]any{{"staff": "bob", "harness": "pi", "brief": "Investigate teardown race"}},
 					})
 					if err == nil && strings.Contains(body, "another decision call is already in progress") {
 						continue
@@ -612,7 +637,7 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 			probeDeadline := time.After(5 * time.Second)
 			for {
 				body, err := postChiefToolHTTP(t.Context(), client, endpoint, "dispatch", map[string]any{
-					"tasks": []map[string]any{{"harness": "codex", "brief": "probe"}},
+					"tasks": []map[string]any{{"staff": "bob", "harness": "codex", "brief": "probe"}},
 				})
 				if err == nil && strings.Contains(body, "another decision call is already in progress") {
 					break
@@ -685,7 +710,7 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 			}
 			child := findInboxChild(t, t.Context(), store, item.ID)
 			if got.Status != state.InboxStatusCompleted || len(items) != 2 ||
-				child.Target != state.InboxTargetWorker ||
+				child.Target != "bob" ||
 				child.Text != "Investigate teardown race" || child.Status != state.InboxStatusQueued {
 				t.Fatalf("triage-timeout outcome = %+v, child = %+v, all items = %+v", got, child, items)
 			}
@@ -693,11 +718,17 @@ func TestChiefTriageInFlightDecisionTeardownRace(t *testing.T) {
 	}
 }
 
-func TestInboxClaimErrorAndWorkerOutcomes(t *testing.T) {
+func TestInboxClaimErrorAndStaffOutcomes(t *testing.T) {
 	ctx := t.Context()
-	_, cfg, store := newInboxTestEnv(t, nil)
+	configPath, cfg, store := newInboxTestEnv(t, nil)
+	cfg.Staff = map[string]config.Staff{"bob": {}}
+	writeHostConfig(t, configPath, cfg)
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	id, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
-		Target: state.InboxTargetWorker, Source: state.InboxSourceManual, Text: "Trigger claim error",
+		Target: "bob", Source: state.InboxSourceManual, Text: "Trigger claim error",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -717,7 +748,7 @@ func TestInboxClaimErrorAndWorkerOutcomes(t *testing.T) {
 	`); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker); err == nil || ok {
+	if _, ok, err := store.ClaimInbox(ctx, "bob"); err == nil || ok {
 		t.Fatalf("ClaimInbox with failing trigger = (%v, %v), want error", ok, err)
 	}
 	if item, err := store.InboxItem(ctx, id); err != nil || item.Status != state.InboxStatusQueued {
@@ -727,16 +758,16 @@ func TestInboxClaimErrorAndWorkerOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	claimed, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker)
+	claimed, ok, err := store.ClaimInbox(ctx, "bob")
 	if err != nil || !ok {
 		t.Fatalf("ClaimInbox = (%+v, %v, %v)", claimed, ok, err)
 	}
 	scheduler := newTestInboxScheduler(cfg, store)
 	cancelledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	scheduler.executeWorkerItem(cancelledCtx, cfg, claimed)
+	scheduler.executeStaffItem(cancelledCtx, cfg, claimed, cfg.Staff["bob"])
 	if item, err := store.InboxItem(ctx, claimed.ID); err != nil || item.Status != state.InboxStatusInterrupted || item.SessionID != 0 {
-		t.Fatalf("interrupted worker item = %+v, %v", item, err)
+		t.Fatalf("interrupted staff item = %+v, %v", item, err)
 	}
 
 	for _, tc := range []struct {
@@ -745,139 +776,23 @@ func TestInboxClaimErrorAndWorkerOutcomes(t *testing.T) {
 		want   state.InboxStatus
 		detail string
 	}{
-		{text: "Complete worker", want: state.InboxStatusCompleted},
-		{text: "Fail worker", runErr: errors.New("exit status 1"), want: state.InboxStatusFailed, detail: "exit status 1"},
+		{text: "Complete staff", want: state.InboxStatusCompleted},
+		{text: "Fail staff", runErr: errors.New("exit status 1"), want: state.InboxStatusFailed, detail: "exit status 1"},
 	} {
-		wid, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
-			Target: state.InboxTargetWorker, Source: state.InboxSourceManual, Text: tc.text,
+		sid, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+			Target: "bob", Source: state.InboxSourceManual, Text: tc.text,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		item, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker)
-		if err != nil || !ok || item.ID != wid {
+		item, ok, err := store.ClaimInbox(ctx, "bob")
+		if err != nil || !ok || item.ID != sid {
 			t.Fatalf("ClaimInbox = (%+v, %v, %v)", item, ok, err)
 		}
-		finishWorkerItem(ctx, store, slog.New(slog.DiscardHandler), state.InboxTargetWorker, item.ID, tc.runErr)
+		finishStaffItem(ctx, store, slog.New(slog.DiscardHandler), "bob", item.ID, tc.runErr)
 		if got, err := store.InboxItem(ctx, item.ID); err != nil || got.Status != tc.want || got.Detail != tc.detail {
-			t.Fatalf("finishWorkerItem(%q) = %+v, %v", tc.text, got, err)
+			t.Fatalf("finishStaffItem(%q) = %+v, %v", tc.text, got, err)
 		}
-	}
-}
-
-func TestChiefTriageStaffRoutingOverHostBridge(t *testing.T) {
-	ctx := t.Context()
-	chiefWorkspace := filepath.Join(t.TempDir(), "chief")
-	bobWorkspace := filepath.Join(t.TempDir(), "bob")
-	for _, dir := range []string{chiefWorkspace, bobWorkspace} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	configPath, cfg, store := newInboxTestEnv(t, &config.Chief{
-		Harness: "agy", Model: "gemini-fast", Effort: "low", Workspace: chiefWorkspace,
-	})
-	cfg.Staff = map[string]config.Staff{
-		"bob": {
-			Description: "Owns backend",
-			Harness:     "pi",
-			Model:       "gpt-5",
-			Effort:      "high",
-			Prompt:      "Keep diffs minimal.",
-			Workspace:   bobWorkspace,
-		},
-		"lexy": {
-			Description: "Owns QA",
-			Harness:     "agy",
-		},
-	}
-	writeHostConfig(t, configPath, cfg)
-	loadedCfg, err := config.Load(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scheduler := newTestInboxScheduler(loadedCfg, store)
-
-	// Populate an active running item + queued item for bob so the roster reflects live state.
-	runningBobID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceChief, Text: "Fix auth bug"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
-		t.Fatalf("ClaimInbox(bob) = (%v, %v)", ok, err)
-	}
-	bobSess, err := store.CreateSession(ctx, state.Workspace{Path: bobWorkspace, Status: "ready"}, state.Session{Backend: "pi", Title: "Staff bob"}, runningBobID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	queuedBobID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceChief, Text: "Follow up auth tests"})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Staff mode prompt includes live roster; missing staff is retryable; valid staff queues bob item and wakes staff.
-	item1 := claimChiefInbox(t, ctx, store, "Refactor API handler")
-	h1, opts1, err := scheduler.prepareTriage(ctx, loadedCfg, item1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		"Staff roster:",
-		fmt.Sprintf(`- bob: Owns backend (defaults: harness=pi, model=gpt-5, effort=high) — busy (inbox #%d, session %d: "Fix auth bug", 1 queued)`, runningBobID, bobSess.ID),
-		fmt.Sprintf(`  queued: #%d "Follow up auth tests"`, queuedBobID),
-		"- lexy: Owns QA (defaults: harness=agy) — idle",
-	} {
-		if !strings.Contains(opts1.Prompt, want) {
-			t.Fatalf("UserPrompt missing %q:\n%s", want, opts1.Prompt)
-		}
-	}
-
-	_, client, endpoint := startChiefBridge(t, ctx, h1)
-	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
-		"tasks": []map[string]any{{"brief": "Missing staff"}},
-	}); err != nil || !strings.Contains(body, `"isError":true`) || !strings.Contains(body, "staff") {
-		t.Fatalf("missing staff reply = %q, %v", body, err)
-	}
-	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
-		"tasks": []map[string]any{{"staff": "bob", "brief": "Refactor API handler cleanly."}},
-	}); err != nil || strings.Contains(body, `"isError":true`) || !strings.Contains(chiefToolReplyText(t, body), `-> staff "bob"`) {
-		t.Fatalf("valid staff dispatch = %q, %v", body, err)
-	}
-	scheduler.finishTriage(ctx, ctx, h1, item1.ID, nil)
-
-	select {
-	case <-scheduler.wakeStaff:
-	default:
-		t.Fatal("staff dispatch did not wake staff scheduler")
-	}
-	select {
-	case <-scheduler.wakeWorker:
-		t.Fatal("staff dispatch unexpectedly woke anonymous worker scheduler")
-	default:
-	}
-
-	child1 := findInboxChild(t, ctx, store, item1.ID)
-	if child1.Target != "bob" || child1.Source != state.InboxSourceChief || child1.Status != state.InboxStatusQueued ||
-		child1.Harness != "pi" || child1.Model != "gpt-5" || child1.Effort != "high" {
-		t.Fatalf("bob child1 = %+v", child1)
-	}
-
-	// 2. Harness override drops incompatible staff model/effort on queued child item.
-	item2 := claimChiefInbox(t, ctx, store, "Switch bob to agy")
-	h2, _, err := scheduler.prepareTriage(ctx, loadedCfg, item2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, client, endpoint = startChiefBridge(t, ctx, h2)
-	if body, err := postChiefToolHTTP(ctx, client, endpoint, "dispatch", map[string]any{
-		"tasks": []map[string]any{{"staff": "bob", "harness": "agy", "brief": "Run with agy default model."}},
-	}); err != nil || strings.Contains(body, `"isError":true`) {
-		t.Fatalf("override staff dispatch = %q, %v", body, err)
-	}
-	scheduler.finishTriage(ctx, ctx, h2, item2.ID, nil)
-	child2 := findInboxChild(t, ctx, store, item2.ID)
-	if child2.Target != "bob" || child2.Harness != "agy" || child2.Model != "" || child2.Effort != "" {
-		t.Fatalf("bob override child2 = %+v", child2)
 	}
 }
 
@@ -1255,7 +1170,7 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		if got, err := store.InboxItem(ctx, queuedID); err != nil || got.Status != state.InboxStatusQueued {
 			t.Fatalf("queued bob item changed while stopUnconfirmed: %+v, %v", got, err)
 		}
-		roster, err := scheduler.buildStaffRoster(ctx, loadedCfg, []string{"bob"}, "pi")
+		roster, err := scheduler.buildStaffRoster(ctx, loadedCfg, []string{"bob"})
 		if err != nil || len(roster) != 1 || !roster[0].Busy || roster[0].ActiveSessionID != manual.ID || roster[0].ActiveBrief != "unconfirmed previous stop" {
 			t.Fatalf("buildStaffRoster(stopUnconfirmed) = (%+v, %v)", roster, err)
 		}
@@ -1480,31 +1395,7 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 		t.Fatalf("chief session = (%+v, %v), want stopReason detachedIdle", sess, err)
 	}
 
-	// 2. Anonymous worker (executeWorkerItem -> launchInboxSession) uses automatedIdleTimeout.
-	workerID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: state.InboxTargetWorker, Source: state.InboxSourceManual, Text: "Worker idle test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	workerItem, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker)
-	if err != nil || !ok || workerItem.ID != workerID {
-		t.Fatalf("ClaimInbox(worker) = (%+v, %v, %v)", workerItem, ok, err)
-	}
-	workerDone := make(chan struct{})
-	go func() {
-		defer close(workerDone)
-		scheduler.executeWorkerItem(runCtx, loadedCfg, workerItem)
-	}()
-	workerRun := awaitStarted("worker")
-	assertIdleWindow("worker", workerRun.live, true)
-	<-workerDone
-	if got, err := store.InboxItem(ctx, workerID); err != nil || got.Status != state.InboxStatusCompleted {
-		t.Fatalf("worker item = (%+v, %v), want completed", got, err)
-	}
-	if sess, err := store.Session(ctx, workerRun.record.ID); err != nil || sess.StopReason != "detachedIdle" {
-		t.Fatalf("worker session = (%+v, %v), want stopReason detachedIdle", sess, err)
-	}
-
-	// 3. Named staff (runStaff -> executeStaffItem -> launchInboxSession) uses
+	// 2. Named staff (runStaff -> executeStaffItem -> launchInboxSession) uses
 	//    automatedIdleTimeout and unblocks queued same-staff work on idle shutdown.
 	bob1, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{Target: "bob", Source: state.InboxSourceChief, Text: "Staff task 1"})
 	if err != nil {
@@ -1532,7 +1423,7 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 		}
 	}
 
-	// 4. Manual start and cold resume via provision keep manualIdleTimeout (30m).
+	// 3. Manual start and cold resume via provision keep manualIdleTimeout (30m).
 	scheduler.mu.Lock()
 	manualID, _, err := scheduler.provision(runCtx, loadedCfg, request{
 		Options: &session.Options{Workspace: manualWorkspace, Backend: "pi", ConfigPath: configPath},
@@ -1707,11 +1598,6 @@ func TestChiefMultiDispatchAndFreshConfigOverHostBridge(t *testing.T) {
 	default:
 		t.Fatal("multi-dispatch did not wake staff scheduler")
 	}
-	select {
-	case <-scheduler.wakeWorker:
-		t.Fatal("staff multi-dispatch unexpectedly woke anonymous worker scheduler")
-	default:
-	}
 
 	gotParent, err := store.InboxItem(ctx, parent.ID)
 	if err != nil || gotParent.Status != state.InboxStatusCompleted || gotParent.Detail != "split auth fix across bob and lexy" {
@@ -1822,9 +1708,16 @@ func TestInteractiveChiefTools(t *testing.T) {
 	amy := map[string]any{"staff": "Amy", "brief": "verify the release"}
 	tasks := []map[string]any{amy, {"staff": "Amy", "brief": "check release notes"}}
 	messages := []map[string]any{{"text": "Verification queued"}, {"text": "Release notes queued"}}
+	reject(map[string]any{"tasks": []map[string]any{{"brief": "missing staff"}}}, "staff")
 	reject(map[string]any{"tasks": []map[string]any{bob}}, "unknown staff")
 	reject(map[string]any{"tasks": tasks}, "limit is 1")
 	reject(map[string]any{"tasks": []map[string]any{amy}, "humanMessages": messages}, "limit is 1")
+
+	emptyStaffCfg := cfg
+	emptyStaffCfg.Staff = nil
+	writeHostConfig(t, path, emptyStaffCfg)
+	reject(map[string]any{"tasks": []map[string]any{amy}}, "no staff configured")
+	writeHostConfig(t, path, cfg)
 
 	cfg.Chief.MaxDispatchesPerTurn = new(2)
 	cfg.Chief.MaxHumanMessagesPerTurn = new(2)

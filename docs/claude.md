@@ -7,7 +7,7 @@ Then start or queue a Claude Code session.
 pact setup claude
 pact start --harness claude --model sonnet --effort medium
 pact start -d --harness claude -p 'Review the latest changes'
-pact inbox add --target worker --harness claude 'Review the latest changes'
+pact inbox add --target bob --harness claude 'Review the latest changes'
 ```
 
 Set `defaultHarness`, `chief.harness`, or `staff.<name>.harness` to `claude`

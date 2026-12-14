@@ -405,8 +405,9 @@ func bridgeHTTPRequestCancellation(ctx context.Context) (context.Context, func()
 }
 
 func (h *Handler) registerTools(server *mcp.Server) {
-	if h.actions.Dispatch != nil {
-		description := dispatchDescription(h.actions.Staff, h.maxDispatches, h.maxHumanMessages)
+	hasDispatch := h.actions.Dispatch != nil && (h.actions.Interactive || len(h.actions.Staff) > 0)
+	if hasDispatch {
+		description := dispatchDescription(h.maxDispatches, h.maxHumanMessages)
 		schema := dispatchInputSchema(h.actions.Staff, h.maxDispatches, h.maxHumanMessages, h.actions.Interactive)
 		if h.actions.Interactive {
 			description = "Queue a batch of tasks and optional operator messages without a parent inbox item. Each call queues a separate batch and uses the current roster and dispatch limits."
@@ -428,13 +429,13 @@ func (h *Handler) registerTools(server *mcp.Server) {
 	} else if !h.actions.Interactive && h.actions.Dismiss != nil {
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "dismiss",
-			Description: "Dismiss the current inbox item without acting or queueing worker or human follow-up. Mutually exclusive with complete, dispatch, and needs_human_input.",
+			Description: "Dismiss the current inbox item without acting or queueing staff or human follow-up. Mutually exclusive with complete, dispatch, and needs_human_input.",
 		}, h.handleDismiss)
 	}
 	if h.actions.NeedsHumanInput != nil {
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "needs_human_input",
-			Description: "Queue a standalone blocking question in the human inbox when operator clarification or a decision is needed before any worker can act.",
+			Description: "Queue a standalone blocking question in the human inbox when operator clarification or a decision is needed before any staff member can act.",
 		}, h.handleNeedsHumanInput)
 	}
 
@@ -463,7 +464,7 @@ func (h *Handler) registerTools(server *mcp.Server) {
 		InputSchema: getInboxItemInputSchema(),
 	}, h.handleGetInboxItem)
 
-	canStageWakeups := !h.actions.Interactive && (h.actions.Dispatch != nil || h.actions.Complete != nil || h.actions.Dismiss != nil || h.actions.NeedsHumanInput != nil)
+	canStageWakeups := !h.actions.Interactive && (hasDispatch || h.actions.Complete != nil || h.actions.Dismiss != nil || h.actions.NeedsHumanInput != nil)
 	if (canStageWakeups && h.actions.WakeupHop < state.MaxWakeupHops) || h.actions.ScheduleWakeup != nil {
 		description := "Stage a one-shot time wakeup using either a relative delay (5m to 7d) or a future RFC3339 timestamp (at, 5m to 7d from now) that starts a fresh Chief session. Write fuller context to /home/pact/workspace first and distill note to <= 140 characters. Must be called before your triage decision and is persisted atomically with it; chained auto-wakeups are limited to 3 hops."
 		if h.actions.Interactive {
@@ -553,6 +554,9 @@ func parseDispatchInput(raw dispatchInput) (DispatchRequest, error) {
 			Effort:  strings.TrimSpace(item.Effort),
 			Brief:   strings.TrimSpace(item.Brief),
 		}
+		if task.Staff == "" || !utf8.ValidString(task.Staff) {
+			return DispatchRequest{}, fmt.Errorf("task %d: dispatch requires a nonempty UTF-8 staff name", i+1)
+		}
 		if task.Brief == "" || !utf8.ValidString(task.Brief) {
 			return DispatchRequest{}, fmt.Errorf("task %d: dispatch requires a nonempty UTF-8 brief", i+1)
 		}
@@ -607,14 +611,12 @@ func (req DispatchRequest) ValidatePolicy(cfg config.HostConfig) error {
 		return fmt.Errorf("too many humanMessages in one turn: requested %d, limit is %d (chief.maxHumanMessagesPerTurn); combine into fewer messages", len(req.HumanMessages), limit)
 	}
 
+	if len(cfg.Staff) == 0 {
+		return errors.New("no staff configured; configure at least one staff member to dispatch tasks")
+	}
+
 	for i, task := range req.Tasks {
 		staff := task.Staff
-		if len(cfg.Staff) == 0 {
-			if staff != "" {
-				return fmt.Errorf("task %d: staff is not configured; omit the staff parameter", i+1)
-			}
-			continue
-		}
 		if staff == "" {
 			return fmt.Errorf("task %d: dispatch requires staff (available: %s)", i+1, strings.Join(slices.Sorted(maps.Keys(cfg.Staff)), ", "))
 		}
@@ -759,8 +761,6 @@ func formatDispatchReply(created []CreatedItem, interactive bool) string {
 			} else {
 				fmt.Fprintf(&b, "\n- #%d -> human", item.ID)
 			}
-		case state.InboxTargetWorker:
-			fmt.Fprintf(&b, "\n- #%d -> worker", item.ID)
 		default:
 			fmt.Fprintf(&b, "\n- #%d -> staff %q", item.ID, item.Target)
 		}
@@ -796,7 +796,7 @@ func (h *Handler) handleListStaff(ctx context.Context, _ *mcp.CallToolRequest, _
 }
 
 type listInboxInput struct {
-	Target   string `json:"target,omitempty" jsonschema:"Optional target filter (chief, worker, human, or staff name)."`
+	Target   string `json:"target,omitempty" jsonschema:"Optional target filter (chief, human, or staff name)."`
 	Status   string `json:"status,omitempty" jsonschema:"Optional status filter."`
 	ParentID *int64 `json:"parentId,omitempty" jsonschema:"Optional parent inbox item ID filter."`
 	Limit    *int   `json:"limit,omitempty"`
@@ -1302,16 +1302,19 @@ func SystemPrompt(customPrompt string, defaultHarness harness.Name, hasStaff boo
 	b.WriteString("## Wakeups\n\n")
 	fmt.Fprintf(&b, "Before committing your triage decision, you may stage a one-shot time wakeup (`schedule_wakeup`, with either relative `delay` `5m` to `7d` or future RFC3339 timestamp `at` `5m` to `7d` from now) or stage cancellation of pending wakeups (`cancel_wakeup`). Staged wakeup changes are persisted atomically when your decision commits and dropped if no decision commits. Each wakeup starts a fresh Chief session with only your `<= %d`-character `note`; write fuller context to `/home/pact/workspace` first and point to it in `note`. Chained auto-wakeups are limited to at most %d hops (`schedule_wakeup` is unavailable on the final hop).\n\n", state.MaxWakeupNoteRunes, state.MaxWakeupHops)
 	b.WriteString("## Decision contract\n\n")
-	b.WriteString("Before finishing your turn, commit **exactly one** write decision from `pact_chief` (`complete`, `dispatch`, `needs_human_input`, or `dismiss`):\n")
-	b.WriteString("- `complete`: Mark the item completed after handling an eligible small task directly. Supply a concise `summary` of what was done or found (including any created IDs, URLs, or answers), and an optional `humanNote` when you want to send a non-blocking report or status update to the operator without dispatching a worker.\n")
 	if hasStaff {
-		fmt.Fprintf(&b, "- `dispatch`: Atomically completes this item and queues `1` to `%d` tasks in `tasks` for configured `staff` members, plus up to `%d` optional operator message(s) in `humanMessages` (`kind: \"note\"` for non-blocking breakdowns/caveats or `kind: \"question\"` when some groundwork can start while one decision needs operator input), and an optional triage `summary`. Tasks assigned to **distinct staff members run in parallel**, while multiple tasks assigned to the **same staff member serialize FIFO** on that member's persistent workspace; spread independent work across distinct idle staff when parallelism is desired. Each task requires `staff` and a clear, self-contained `brief` (workers have their own role prompt and persistent workspace, but do not see your Chief desk notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`), `model`, and `effort` (omitting them uses that staff member's defaults, then `%s`).\n", maxDispatches, maxHumanMessages, defaultHarness)
+		b.WriteString("Before finishing your turn, commit **exactly one** write decision from `pact_chief` (`complete`, `dispatch`, `needs_human_input`, or `dismiss`):\n")
+		b.WriteString("- `complete`: Mark the item completed after handling an eligible small task directly. Supply a concise `summary` of what was done or found (including any created IDs, URLs, or answers), and an optional `humanNote` when you want to send a non-blocking report or status update to the operator without dispatching a task.\n")
+		fmt.Fprintf(&b, "- `dispatch`: Atomically completes this item and queues `1` to `%d` tasks in `tasks` for configured `staff` members, plus up to `%d` optional operator message(s) in `humanMessages` (`kind: \"note\"` for non-blocking breakdowns/caveats or `kind: \"question\"` when some groundwork can start while one decision needs operator input), and an optional triage `summary`. Tasks assigned to **distinct staff members run in parallel**, while multiple tasks assigned to the **same staff member serialize FIFO** on that member's persistent workspace; spread independent work across distinct idle staff when parallelism is desired. Each task requires `staff` and a clear, self-contained `brief` (staff members have their own role prompt and persistent workspace, but do not see your Chief desk notes unless you include them), plus optional `harness` (`\"pi\"`, `\"agy\"`, or `\"claude\"`), `model`, and `effort` (omitting them uses that staff member's defaults, then `%s`).\n", maxDispatches, maxHumanMessages, defaultHarness)
+		b.WriteString("- `needs_human_input`: Queue a standalone blocking question or request in the `human` inbox when no groundwork can safely begin until the operator provides missing context or a decision.\n")
+		b.WriteString("- `dismiss`: Mutually exclusive with `complete`, `dispatch`, and `needs_human_input`. Dismiss the item when no action, staff dispatch, or human follow-up is needed (noise, FYI, or duplicate of active work).\n")
+		fmt.Fprintf(&b, "\nNever target `chief` recursively. If a request requires more than %d tasks, consolidate related work or ask the human operator how to prioritize.\n", maxDispatches)
 	} else {
-		fmt.Fprintf(&b, "- `dispatch`: Atomically completes this item and queues `1` to `%d` tasks in `tasks` for the `worker` target in fresh managed workspaces (anonymous `worker` items run sequentially FIFO), plus up to `%d` optional operator message(s) in `humanMessages` (`kind: \"note\"` or `\"question\"`), and an optional triage `summary`. Each task requires a clear, self-contained `brief` (workers do not see your workspace notes unless you include them), plus optional `harness` (`\"pi\"` or `\"agy\"`, default `%s`), `model`, and `effort`.\n", maxDispatches, maxHumanMessages, defaultHarness)
+		b.WriteString("No staff members are configured, so `dispatch` is unavailable. Before finishing your turn, commit **exactly one** write decision from `pact_chief` (`complete`, `needs_human_input`, or `dismiss`):\n")
+		b.WriteString("- `complete`: Mark the item completed after handling an eligible small task directly. Supply a concise `summary` of what was done or found (including any created IDs, URLs, or answers), and an optional `humanNote` when you want to send a non-blocking report or status update to the operator.\n")
+		b.WriteString("- `needs_human_input`: Queue a standalone blocking question or request in the `human` inbox when the task requires staff configuration, missing context, or an operator decision.\n")
+		b.WriteString("- `dismiss`: Mutually exclusive with `complete` and `needs_human_input`. Dismiss the item when no action or human follow-up is needed (noise, FYI, or duplicate of active work).\n")
 	}
-	b.WriteString("- `needs_human_input`: Queue a standalone blocking question or request in the `human` inbox when no groundwork can safely begin until the operator provides missing context or a decision.\n")
-	b.WriteString("- `dismiss`: Mutually exclusive with `complete`, `dispatch`, and `needs_human_input`. Dismiss the item when no action, worker, or human follow-up is needed (noise, FYI, or duplicate of active work).\n")
-	fmt.Fprintf(&b, "\nNever target `chief` recursively. If a request requires more than %d tasks, consolidate related work or ask the human operator how to prioritize.\n", maxDispatches)
 
 	if trimmed := strings.TrimSpace(customPrompt); trimmed != "" {
 		b.WriteString("\n## Operator instructions\n\n")
@@ -1334,7 +1337,7 @@ You are Pact's Chief of Staff, working directly with the operator. Help manage s
 
 - list_staff shows the live roster, availability, queued work, and defaults.
 - list_inbox filters inbox items; get_inbox_item shows full details and children.
-- dispatch queues tasks for named staff, or for anonymous workers when no staff is configured. It can also queue operator messages.
+- dispatch queues tasks for configured staff. It can also queue operator messages.
 - complete leaves a standalone note in the human inbox; needs_human_input leaves a standalone question. Prefer talking directly to the operator when no inbox follow-up is needed.
 - dismiss takes an explicit queued inbox item ID; it cannot stop running work.
 - list_wakeups shows wakeups. schedule_wakeup and cancel_wakeup take effect immediately. A one-shot wakeup starts a fresh inbox run when the desk is free; leave fuller context on your desk and point to it in the short wakeup note.
@@ -1401,7 +1404,11 @@ func UserPrompt(signal Signal, staff []StaffMember, recent []state.InboxItem) st
 			}
 		}
 	}
-	b.WriteString("\nYou may call read-only `pact_chief` tools (`list_staff`, `list_inbox`, `get_inbox_item`, `list_wakeups`) as needed, then commit exactly one decision (`complete`, `dispatch`, `needs_human_input`, or `dismiss`) and finish.")
+	if len(staff) > 0 {
+		b.WriteString("\nYou may call read-only `pact_chief` tools (`list_staff`, `list_inbox`, `get_inbox_item`, `list_wakeups`) as needed, then commit exactly one decision (`complete`, `dispatch`, `needs_human_input`, or `dismiss`) and finish.")
+	} else {
+		b.WriteString("\nYou may call read-only `pact_chief` tools (`list_staff`, `list_inbox`, `get_inbox_item`, `list_wakeups`) as needed, then commit exactly one decision (`complete`, `needs_human_input`, or `dismiss`) and finish.")
+	}
 	return b.String()
 }
 
@@ -1554,56 +1561,40 @@ func mustSchema[T any]() *jsonschema.Schema {
 	return s
 }
 
-func dispatchDescription(staff []string, maxDispatches, maxHumanMessages int) string {
-	if len(staff) > 0 {
-		return fmt.Sprintf("Atomically complete this triage item and queue 1..%d staff task(s) (plus up to %d optional operator message(s)). Tasks for distinct staff run in parallel; multiple tasks for the same staff serialize FIFO. Call at most one write decision tool per triage.", maxDispatches, maxHumanMessages)
-	}
-	return fmt.Sprintf("Atomically complete this triage item and queue 1..%d worker task(s) (plus up to %d optional operator message(s)). Call at most one write decision tool per triage.", maxDispatches, maxHumanMessages)
+func dispatchDescription(maxDispatches, maxHumanMessages int) string {
+	return fmt.Sprintf("Atomically complete this triage item and queue 1..%d staff task(s) (plus up to %d optional operator message(s)). Tasks for distinct staff run in parallel; multiple tasks for the same staff serialize FIFO. Call at most one write decision tool per triage.", maxDispatches, maxHumanMessages)
 }
 
 func dispatchInputSchema(staff []string, maxDispatches, maxHumanMessages int, interactive bool) *jsonschema.Schema {
-	taskRequired := []string{"brief"}
-	harnessDesc := "Worker harness to run. Omit to use Pact's defaultHarness."
-	modelDesc := "Model name for the selected harness. Omit to use the harness default."
-	effortDesc := "Reasoning effort for the selected harness (e.g. low, medium, high, xhigh, max). Omit to use the harness default."
-	if len(staff) > 0 || interactive {
-		taskRequired = []string{"staff", "brief"}
-		harnessDesc = "Optional harness override. Omit to use the staff member's default harness (or Pact's defaultHarness)."
-		modelDesc = "Optional model override. Omit to use the staff member's default model."
-		effortDesc = "Optional reasoning effort override (e.g. low, medium, high, xhigh, max). Omit to use the staff member's default effort."
+	staffSchema := &jsonschema.Schema{
+		Type:        "string",
+		Enum:        enumValues(staff),
+		Description: "Configured staff profile name to assign this task to.",
+	}
+	if interactive {
+		staffSchema.Enum = nil
+		staffSchema.Description = "Configured staff profile name from list_staff."
 	}
 
 	taskProperties := map[string]*jsonschema.Schema{
+		"staff": staffSchema,
 		"brief": {
 			Type:        "string",
-			Description: "Self-contained actionable instructions for the worker session.",
+			Description: "Self-contained actionable instructions for the staff session.",
 		},
 		"harness": {
 			Type:        "string",
 			Enum:        enumValues(harness.Names()),
-			Description: harnessDesc,
+			Description: "Optional harness override. Omit to use the staff member's default harness (or Pact's defaultHarness).",
 		},
 		"model": {
 			Type:        "string",
-			Description: modelDesc,
+			Description: "Optional model override. Omit to use the staff member's default model.",
 		},
 		"effort": {
 			Type:        "string",
-			Description: effortDesc,
+			Description: "Optional reasoning effort override (e.g. low, medium, high, xhigh, max). Omit to use the staff member's default effort.",
 		},
-	}
-	if len(staff) > 0 || interactive {
-		taskProperties["staff"] = &jsonschema.Schema{
-			Type:        "string",
-			Enum:        enumValues(staff),
-			Description: "Configured staff profile name to assign this task to.",
-		}
-	}
-
-	if interactive {
-		taskRequired = []string{"brief"}
-		taskProperties["staff"].Enum = nil
-		taskProperties["staff"].Description = "Staff profile name from list_staff. Omit only when no staff are configured."
 	}
 
 	schema := &jsonschema.Schema{
@@ -1619,7 +1610,7 @@ func dispatchInputSchema(staff []string, maxDispatches, maxHumanMessages int, in
 				Items: &jsonschema.Schema{
 					Type:                 "object",
 					AdditionalProperties: falseSchema(),
-					Required:             taskRequired,
+					Required:             []string{"staff", "brief"},
 					Properties:           taskProperties,
 				},
 			},

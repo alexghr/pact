@@ -332,35 +332,20 @@ func TestResolveTargetSettings(t *testing.T) {
 			wantEffort:  "high",
 		},
 		{
-			name:        "worker inherits defaultHarness",
-			cfg:         HostConfig{DefaultHarness: "agy"},
-			target:      "worker",
-			wantHarness: "agy",
-		},
-		{
-			name:        "worker falls back to pi when defaultHarness omitted",
-			cfg:         HostConfig{},
-			target:      "worker",
-			wantHarness: "pi",
-		},
-		{
-			name:        "worker keeps explicit overrides",
-			cfg:         cfg,
-			target:      "worker",
-			inHarness:   "agy",
-			inModel:     "gpt-6.2-sol",
-			inEffort:    "high",
-			wantHarness: "agy",
-			wantModel:   "gpt-6.2-sol",
-			wantEffort:  "high",
-		},
-		{
 			name:        "staff inherits staff defaults",
 			cfg:         cfg,
 			target:      "bob",
 			wantHarness: "pi",
 			wantModel:   "gpt-5",
 			wantEffort:  "high",
+		},
+		{
+			name:        "staff falls back to pi when defaultHarness omitted",
+			cfg:         HostConfig{Staff: map[string]Staff{"lexy": {Model: "gpt-default", Effort: "medium"}}},
+			target:      "lexy",
+			wantHarness: "pi",
+			wantModel:   "gpt-default",
+			wantEffort:  "medium",
 		},
 		{
 			name:        "staff falls back to defaultHarness and inherits model and effort",
@@ -407,7 +392,7 @@ func TestResolveTargetSettings(t *testing.T) {
 		{
 			name:      "invalid harness rejected",
 			cfg:       cfg,
-			target:    "worker",
+			target:    "bob",
 			inHarness: "codex",
 			wantError: "invalid harness",
 		},
@@ -518,7 +503,7 @@ func TestStaffConfigValidationAndPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("empty staff map preserves anonymous mode", func(t *testing.T) {
+	t.Run("empty staff map loads cleanly", func(t *testing.T) {
 		path := filepath.Join(configDir, "config.yaml")
 		raw := "databasePath: ../state/store.sqlite\nworkspaceRoot: ../workspaces\nharnessStateRoot: ../state/harness\nstaff: {}\n"
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
@@ -544,7 +529,7 @@ func TestStaffConfigValidationAndPaths(t *testing.T) {
 		})
 	}
 
-	for _, reserved := range []string{"chief", "Chief", "worker", "WORKER", "human", "Human"} {
+	for _, reserved := range []string{"chief", "Chief", "human", "Human"} {
 		t.Run("reserved name "+reserved, func(t *testing.T) {
 			_, err := writeAndLoad(t, HostConfig{
 				Staff: map[string]Staff{reserved: {}},

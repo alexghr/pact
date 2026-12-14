@@ -280,8 +280,8 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	workerID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
-		Target: state.InboxTargetWorker,
+	lexyID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+		Target: "lexy",
 		Source: state.InboxSourceManual,
 		Text:   "Investigate the build time.",
 	})
@@ -303,23 +303,23 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	if _, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief); err != nil || !ok {
 		t.Fatalf("claim chief: %v, %v", ok, err)
 	}
-	if _, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker); err != nil || !ok {
-		t.Fatalf("claim worker: %v, %v", ok, err)
+	if _, ok, err := store.ClaimInbox(ctx, "lexy"); err != nil || !ok {
+		t.Fatalf("claim lexy: %v, %v", ok, err)
 	}
 	if _, ok, err := store.ClaimInbox(ctx, "bob"); err != nil || !ok {
 		t.Fatalf("claim bob: %v, %v", ok, err)
 	}
 
-	// A launched worker and a run that never crossed the start boundary both
+	// A launched staff run and a run that never crossed the start boundary both
 	// look unfinished in the catalogue, but only the former may still be live.
-	workerSess, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, workerID)
+	lexySess, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, lexyID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordExecutionRuntime(ctx, workerSess.ExecutionID, "old-engine", strings.Repeat("a", 64)); err != nil {
+	if err := store.RecordExecutionRuntime(ctx, lexySess.ExecutionID, "old-engine", strings.Repeat("a", 64)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.StartExecution(ctx, workerSess.ExecutionID); err != nil {
+	if err := store.StartExecution(ctx, lexySess.ExecutionID); err != nil {
 		t.Fatal(err)
 	}
 	unstartedSess, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: "ready"}, state.Session{Backend: "pi"}, unstartedID)
@@ -329,7 +329,7 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 	socket, stop := serveTestDaemon(t, cfg)
 
 	for id, want := range map[int64]state.ExecutionStatus{
-		workerSess.ID:    state.StopUnconfirmed,
+		lexySess.ID:      state.StopUnconfirmed,
 		unstartedSess.ID: state.Interrupted,
 	} {
 		run, err := store.Session(ctx, id)
@@ -356,18 +356,18 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 		}
 		return reply
 	}
-	if reply := send(request{ResumeID: &workerSess.ID, ConfigPath: configPath, Detach: true}); !strings.Contains(reply.Error, "unconfirmed stop") {
-		t.Fatalf("resume of possibly live worker: %+v", reply)
+	if reply := send(request{ResumeID: &lexySess.ID, ConfigPath: configPath, Detach: true}); !strings.Contains(reply.Error, "unconfirmed stop") {
+		t.Fatalf("resume of possibly live staff session: %+v", reply)
 	}
-	if reply := send(request{SessionID: workerSess.ID}); !strings.Contains(reply.Error, "unconfirmed stop") {
-		t.Fatalf("attach of possibly live worker: %+v", reply)
+	if reply := send(request{SessionID: lexySess.ID}); !strings.Contains(reply.Error, "unconfirmed stop") {
+		t.Fatalf("attach of possibly live staff session: %+v", reply)
 	}
 
 	// Unlinked and confirmed-stopped items become interrupted; the unverifiable
-	// worker stays running to keep its target queue blocked.
+	// staff item stays running to keep its target queue blocked.
 	for id, want := range map[int64]state.InboxStatus{
 		chiefID:     state.InboxStatusInterrupted,
-		workerID:    state.InboxStatusRunning,
+		lexyID:      state.InboxStatusRunning,
 		unstartedID: state.InboxStatusInterrupted,
 		queuedID:    state.InboxStatusQueued,
 	} {
@@ -394,12 +394,12 @@ func TestDaemonRecoversInboxAndLocksCatalogue(t *testing.T) {
 		t.Fatalf("second daemon changed an active item: %+v, %v", item, err)
 	}
 
-	// Confirming the old worker container stopped transitions the item to interrupted.
-	if err := store.RecoverExecution(ctx, workerSess.ExecutionID, true, "agent container is gone"); err != nil {
+	// Confirming the old staff container stopped transitions the item to interrupted.
+	if err := store.RecoverExecution(ctx, lexySess.ExecutionID, true, "agent container is gone"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.InboxItem(ctx, workerID); err != nil || got.Status != state.InboxStatusInterrupted {
-		t.Fatalf("worker item after confirmed stop = (%+v, %v)", got, err)
+	if got, err := store.InboxItem(ctx, lexyID); err != nil || got.Status != state.InboxStatusInterrupted {
+		t.Fatalf("staff item after confirmed stop = (%+v, %v)", got, err)
 	}
 
 	// A killed daemon leaves its socket on disk without a listener; restarting

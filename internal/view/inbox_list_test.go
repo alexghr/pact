@@ -24,7 +24,7 @@ func TestWriteInboxListHumanOutput(t *testing.T) {
 	items := []state.InboxItem{
 		{ID: 1, Target: "chief", Source: "manual", Status: "completed", SessionID: 10, Text: "Fix login bug"},
 		{ID: 2, ParentID: 1, Target: "ada", Source: "chief", Status: "running", Text: exactASCII},
-		{ID: 3, Target: "worker", Source: "chief", Status: "queued", Text: longASCII},
+		{ID: 3, Target: "sam", Source: "chief", Status: "queued", Text: longASCII},
 		{ID: 4, Target: "human", Source: "chief", Status: "queued", Text: multiLineShort},
 		{ID: 5, Target: "bram", Source: "chief", Status: "running", SessionID: 12, Text: multiLineLong},
 		{ID: 6, Target: "chief", Source: "manual", Status: "queued", Text: utf8FitsRunes},

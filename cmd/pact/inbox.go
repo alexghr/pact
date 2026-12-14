@@ -48,7 +48,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	switch command {
 	case "add":
 		usage = addInboxUsage
-		flags.StringVar(&target, "target", state.InboxTargetChief, "Target queue (chief, worker, human, or staff name)")
+		flags.StringVar(&target, "target", state.InboxTargetChief, "Target queue (chief, human, or staff name)")
 		flags.Func("parent", "Link to parent inbox item `ID`", setParent)
 		flags.Func("reply", "Alias for --parent", setParent)
 		flags.StringVar(&rawHarness, "harness", "", "Override target harness (agy, claude, or pi)")
@@ -63,7 +63,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		})
 	case "list":
 		usage = listInboxUsage
-		flags.StringVar(&target, "target", "", "Filter items by target (chief, worker, human, or staff name)")
+		flags.StringVar(&target, "target", "", "Filter items by target (chief, human, or staff name)")
 		flags.Func("parent", "Filter items by parent inbox item `ID`", setParent)
 		flags.BoolVar(&all, "all", false, "Show all items, including completed, dismissed, failed, and interrupted")
 		flags.BoolVar(&all, "a", false, "Alias for --all")
@@ -105,7 +105,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			return errors.New("one inbox item text argument is required")
 		}
 		if !state.IsValidInboxTarget(target) {
-			return fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", target)
+			return fmt.Errorf("invalid target %q (expected chief, human, or staff name)", target)
 		}
 		if rawHarness != "" {
 			var err error

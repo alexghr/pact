@@ -46,7 +46,7 @@ private `pact_chief` tools.
 
 Detached manual and resumed sessions shut down
 gracefully after 30 continuous minutes of genuine idleness; automated inbox runs
-(Chief of Staff triage, anonymous `worker`, and named `staff` sessions) shut
+(Chief of Staff triage and named `staff` sessions) shut
 down after 3 seconds of idleness once their turn settles. Attached sessions,
 active work, and live approvals/dialogs are exempt; terminal silence alone is
 not idle. Workspace files and the saved conversation remain. Reopen a stopped
@@ -114,7 +114,6 @@ operator. Submit items from any directory, even without a running daemon.
 
 ```sh
 pact inbox add "The build took 40 minutes."
-pact inbox add --target worker "Investigate the slow build."
 pact inbox add --target bob "Fix the backend API timeout."
 pact inbox add --reply 1 "Yes, go ahead."
 pact inbox list
@@ -128,7 +127,7 @@ pact inbox dismiss 1
 ```
 
 `add` prints the saved item ID. Submissions default to `--target chief` and
-`source = "manual"` (optional `--target chief|worker|human|<staff>`, `--parent ID`
+`source = "manual"` (optional `--target chief|human|<staff>`, `--parent ID`
 or `--reply ID` to link to a parent item, `--harness`, `--model`, and `--effort`
 override the target and execution settings). To retry a submission idempotently,
 pass `--request-key KEY` before the text: the same key and text return the
@@ -141,8 +140,8 @@ show items created since that time across all statuses. `dismiss ID` marks a
 `queued` inbox item `dismissed`. All inbox commands accept `--config PATH`;
 `list` and `show` also accept `--json`.
 
-The daemon runs independent per-target schedulers (`chief`, `worker`, and
-configured `staff` targets, at most one running execution per target).
+The daemon runs independent per-target schedulers (`chief` and configured
+`staff` targets, at most one running execution per target).
 Starting a manual session does not create an inbox item, but an interactive
 Chief can queue items using its tools.
 
@@ -172,7 +171,7 @@ inspect live staff and inbox state and records one outcome:
   follow-up.
 - **Dispatch**: atomically completes the `chief` item and inserts
   `1..maxDispatchesPerTurn` queued child items (`parent_id` set to the `chief`
-  item, `source = "chief"`) for `target = "worker"` or configured `staff` names
+  item, `source = "chief"`) for configured `staff` names
   (with optional `harness`, `model`, and `effort` overrides), plus up to
   `maxHumanMessagesPerTurn` optional `[note]` or `[question]` items in the
   operator's `human` inbox (`pact inbox list --target human`).
@@ -182,16 +181,12 @@ inspect live staff and inbox state and records one outcome:
   (`pact inbox list --target human`).
 - **Dismiss**: marks the `chief` item `dismissed` with the reason in `detail`.
 
-The `worker` scheduler independently claims the oldest queued `worker` item,
-resolves defaults from `defaultHarness` and any item overrides, and starts a
-detached worker session in a fresh managed workspace. Use `pact inbox show ID`
-to inspect lineage (`Parent` and `Children`), target, source, status, linked
-session ID, launch and delivery confirmation, and `Detail`, and
-`pact resume SESSION_ID` to attach or reopen a worker session.
+Use `pact inbox show ID` to inspect lineage (`Parent` and `Children`), target,
+source, status, linked session ID, launch and delivery confirmation, and
+`Detail`, and `pact resume SESSION_ID` to attach or reopen an inbox session.
 
 To route Chief dispatches (or direct `pact inbox add --target <name>` items) to
-named persistent worker profiles instead of anonymous fresh workspaces, add an
-optional `staff` map to `config.yaml`:
+named persistent staff profiles, configure a `staff` map in `config.yaml`:
 
 ```yaml
 chief:
@@ -215,10 +210,10 @@ staff:
 
 Each staff entry supports `description`, optional `harness` (`"pi"`, `"agy"`, or `"claude"`,
 falling back to `defaultHarness` then `"pi"`), `model`, `effort`, `prompt`
-(appended to that worker's system prompt), and `workspace` (defaulting to
+(appended to that member's system prompt), and `workspace` (defaulting to
 `<workspaceRoot>/staff/<name>`). Staff names must start with an ASCII letter or
 digit, contain only ASCII letters, digits, `-`, or `_`, and cannot match
-reserved target names (`chief`, `worker`, `human`) or another staff name
+reserved target names (`chief`, `human`) or another staff name
 case-insensitively. Each staff member must have a distinct canonical workspace
 path (and cannot share `chief.workspace`).
 
@@ -238,8 +233,9 @@ When `staff` is configured:
   resumed session on a staff workspace pauses inbox dispatch for that staff
   member until it stops.
 
-Omitting `staff` (or leaving it empty) preserves anonymous `worker` target
-behavior.
+Chief `dispatch` requires at least one configured staff member; when `staff` is
+omitted or empty, Chief can still handle items directly (`complete`), request
+human input (`needs_human_input`), or `dismiss` them.
 
 Items interrupted by a daemon stop or crash become `interrupted` on restart.
 

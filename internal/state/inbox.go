@@ -20,9 +20,8 @@ type InboxSource string
 type InboxStatus string
 
 const (
-	InboxTargetChief  = "chief"
-	InboxTargetWorker = "worker"
-	InboxTargetHuman  = "human"
+	InboxTargetChief = "chief"
+	InboxTargetHuman = "human"
 
 	InboxSourceManual InboxSource = "manual"
 	InboxSourceChief  InboxSource = "chief"
@@ -230,11 +229,11 @@ func (s *Store) EnqueueInbox(ctx context.Context, item EnqueueInboxItem) (int64,
 }
 
 // IsValidInboxTarget reports whether target is a valid built-in target
-// ("chief", "worker", or "human") or staff target name (ASCII letters, digits,
-// '-' or '_', starting with an ASCII letter or digit).
+// ("chief" or "human") or staff target name (ASCII letters, digits, '-' or '_',
+// starting with an ASCII letter or digit).
 func IsValidInboxTarget(target string) bool {
 	switch target {
-	case InboxTargetChief, InboxTargetWorker, InboxTargetHuman:
+	case InboxTargetChief, InboxTargetHuman:
 		return true
 	}
 	return config.ValidateStaffName(target) == nil
@@ -255,7 +254,7 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 		item.Target = InboxTargetChief
 	}
 	if !IsValidInboxTarget(item.Target) {
-		return EnqueueInboxItem{}, fmt.Errorf("invalid inbox target %q (expected chief, worker, human, or staff name)", item.Target)
+		return EnqueueInboxItem{}, fmt.Errorf("invalid inbox target %q (expected chief, human, or staff name)", item.Target)
 	}
 	if item.Source == "" {
 		item.Source = InboxSourceManual
@@ -399,7 +398,7 @@ func (s *Store) QueuedStaffTargets(ctx context.Context) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT i.target
 		FROM inbox_items i
-		WHERE i.target NOT IN (?, ?, ?)
+		WHERE i.target NOT IN (?, ?)
 		  AND i.status = 'queued'
 		  AND NOT EXISTS (
 		    SELECT 1 FROM inbox_items r
@@ -407,7 +406,7 @@ func (s *Store) QueuedStaffTargets(ctx context.Context) ([]string, error) {
 		  )
 		GROUP BY i.target
 		ORDER BY MIN(i.id)
-	`, InboxTargetChief, InboxTargetWorker, InboxTargetHuman)
+	`, InboxTargetChief, InboxTargetHuman)
 	if err != nil {
 		return nil, fmt.Errorf("list queued staff targets: %w", err)
 	}
@@ -428,10 +427,10 @@ func (s *Store) QueuedStaffTargets(ctx context.Context) ([]string, error) {
 // staff members, ordered by ID.
 func (s *Store) ActiveStaffInboxItems(ctx context.Context) ([]InboxItem, error) {
 	rows, err := s.db.QueryContext(ctx, inboxQuery+`
-		WHERE i.target NOT IN (?, ?, ?)
+		WHERE i.target NOT IN (?, ?)
 		  AND i.status IN (?, ?)
 		ORDER BY i.id
-	`, InboxTargetChief, InboxTargetWorker, InboxTargetHuman, InboxStatusRunning, InboxStatusQueued)
+	`, InboxTargetChief, InboxTargetHuman, InboxStatusRunning, InboxStatusQueued)
 	if err != nil {
 		return nil, fmt.Errorf("list active staff inbox items: %w", err)
 	}
@@ -458,13 +457,13 @@ func (s *Store) LatestTerminalStaffInboxItems(ctx context.Context) ([]InboxItem,
 			SELECT i.id,
 			       ROW_NUMBER() OVER (PARTITION BY i.target ORDER BY i.id DESC) AS rn
 			FROM inbox_items i
-			WHERE i.target NOT IN (?, ?, ?)
+			WHERE i.target NOT IN (?, ?)
 			  AND i.status IN (?, ?, ?, ?)
 		)
 		`+inboxQuery+`
 		JOIN ranked r ON r.id = i.id AND r.rn = 1
 		ORDER BY i.target
-	`, InboxTargetChief, InboxTargetWorker, InboxTargetHuman,
+	`, InboxTargetChief, InboxTargetHuman,
 		InboxStatusCompleted, InboxStatusFailed, InboxStatusInterrupted, InboxStatusDismissed)
 	if err != nil {
 		return nil, fmt.Errorf("list latest terminal staff inbox items: %w", err)

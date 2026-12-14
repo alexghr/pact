@@ -50,7 +50,7 @@ func BuildSessionFilter(workspace string, statuses []string, since string, all b
 // items (queued, running).
 func BuildInboxFilter(target string, parentID int64, statuses []string, since string, all bool, now time.Time) (InboxFilter, error) {
 	if target != "" && !IsValidInboxTarget(target) {
-		return InboxFilter{}, fmt.Errorf("invalid target %q (expected chief, worker, human, or staff name)", target)
+		return InboxFilter{}, fmt.Errorf("invalid target %q (expected chief, human, or staff name)", target)
 	}
 	if parentID < 0 {
 		return InboxFilter{}, fmt.Errorf("invalid parent ID %d (must be positive)", parentID)

@@ -21,7 +21,7 @@ func TestWriteSessionListTableRendering(t *testing.T) {
 	sessions := []state.Session{
 		{ID: 44, Backend: "pi", Status: state.Running, UpdatedAt: updated, Title: "Staff cleo item 87"},
 		{ID: 43, Backend: "agy", Status: state.Running, UpdatedAt: updated, Title: "Chief triage item 85"},
-		{ID: 42, Backend: "pi", Status: state.Succeeded, UpdatedAt: updated, Title: "Inbox item 84"},
+		{ID: 42, Backend: "pi", Status: state.Succeeded, UpdatedAt: updated, Title: "Staff sam item 84"},
 		{ID: 41, Backend: "pi", Status: state.Running, UpdatedAt: updated, Title: "Staff bob item 88"},
 		{ID: 40, Backend: "pi", Status: state.Running, UpdatedAt: updated, Title: "  Interactive\n\tsession\u2028bad byte: \xff  "},
 	}
@@ -44,7 +44,7 @@ func TestWriteSessionListTableRendering(t *testing.T) {
 		},
 		42: {
 			InboxRef: state.InboxRef{
-				ID: 84, Target: state.InboxTargetWorker, Source: state.InboxSourceManual,
+				ID: 84, Target: "sam", Source: state.InboxSourceManual,
 				Status: state.InboxStatusCompleted, Text: exactRunes,
 			},
 		},
@@ -81,7 +81,7 @@ func TestWriteSessionListTableRendering(t *testing.T) {
 	wantSummaries := []string{
 		"cleo (#87 ← #85): " + strings.TrimRight(longRoot[:previewMaxRunes-1], " ") + "…",
 		"chief (#85): Line 1 " + strings.Repeat("🚀日本語", 18) + "…",
-		"worker (#84): " + exactRunes,
+		"sam (#84): " + exactRunes,
 		"bob (#88): Fix backend timeout",
 		`Interactive session bad byte: \xff`,
 	}

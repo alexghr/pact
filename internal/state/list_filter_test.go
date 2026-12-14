@@ -240,7 +240,7 @@ func TestInboxListFilters(t *testing.T) {
 	idDismissedBeforeMidnight := insertItem(InboxTargetChief, InboxStatusDismissed, midnight.Add(-time.Millisecond))
 	idFailedRecent := insertItem("bob", InboxStatusFailed, now.Add(-2*time.Hour))
 	idFailedRecentTie := insertItem("bob", InboxStatusFailed, now.Add(-2*time.Hour))
-	idInterruptedOld := insertItem(InboxTargetWorker, InboxStatusInterrupted, now.Add(-48*time.Hour))
+	idInterruptedOld := insertItem("sam", InboxStatusInterrupted, now.Add(-48*time.Hour))
 	idChildCompleted := insertChild(idCompletedMidnight, "bob", InboxStatusCompleted, now.Add(-45*time.Minute))
 	idChildQueued := insertChild(idCompletedMidnight, "lexy", InboxStatusQueued, now.Add(-40*time.Minute))
 

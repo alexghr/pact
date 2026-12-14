@@ -254,6 +254,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		var calls int
 		var got DispatchRequest
 		h := NewHandler(Actions{
+			Staff:                   []string{"bob"},
 			MaxDispatchesPerTurn:    2,
 			MaxHumanMessagesPerTurn: 1,
 			Dispatch: func(_ context.Context, req DispatchRequest) ([]CreatedItem, error) {
@@ -263,7 +264,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 				}
 				got = req
 				return []CreatedItem{
-					{ID: 42, Target: "worker"},
+					{ID: 42, Target: "bob"},
 					{ID: 43, Target: "human", Kind: HumanMessageKindNote},
 				}, nil
 			},
@@ -275,15 +276,17 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 
 		for _, args := range []string{
 			`{"tasks":[]}`,
-			`{"tasks":[{"brief":"a"},{"brief":"b"},{"brief":"c"}]}`,
-			`{"tasks":[{"brief":"a"}],"humanMessages":[{"kind":"note","text":"1"},{"kind":"question","text":"2"}]}`,
-			`{"tasks":[{"brief":"a","extra":true}]}`,
-			`{"tasks":[{"staff":"bob","brief":"Fix CI"}]}`,
+			`{"tasks":[{"staff":"bob","brief":"a"},{"staff":"bob","brief":"b"},{"staff":"bob","brief":"c"}]}`,
+			`{"tasks":[{"staff":"bob","brief":"a"}],"humanMessages":[{"kind":"note","text":"1"},{"kind":"question","text":"2"}]}`,
+			`{"tasks":[{"staff":"bob","brief":"a","extra":true}]}`,
+			`{"tasks":[{"brief":"Fix CI"}]}`,
+			`{"tasks":[{"staff":"chief","brief":"Recurse"}]}`,
+			`{"tasks":[{"staff":"unknown","brief":"Fix CI"}]}`,
 			`{"tasks":[{"staff":"","brief":"Fix CI"}]}`,
-			`{"tasks":[{"harness":"codex","brief":"Fix CI"}]}`,
-			`{"tasks":[{"brief":"  "}]}`,
-			`{"tasks":[{"brief":"a"}],"humanMessages":[{"kind":"alert","text":"hi"}]}`,
-			`{"tasks":[{"brief":"a"}],"humanMessages":[{"kind":"note","text":"   "}]}`,
+			`{"tasks":[{"staff":"bob","harness":"codex","brief":"Fix CI"}]}`,
+			`{"tasks":[{"staff":"bob","brief":"  "}]}`,
+			`{"tasks":[{"staff":"bob","brief":"a"}],"humanMessages":[{"kind":"alert","text":"hi"}]}`,
+			`{"tasks":[{"staff":"bob","brief":"a"}],"humanMessages":[{"kind":"note","text":"   "}]}`,
 		} {
 			resp := decodeToolResponse(t, postMCP(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"dispatch","arguments":%s}}`, args)))
 			if !resp.Result.IsError || h.Decided() || calls != 0 {
@@ -291,14 +294,14 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			}
 		}
 
-		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"harness":"pi","brief":"Fix CI"}]}}}`))
+		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"bob","harness":"pi","brief":"Fix CI"}]}}}`))
 		if !resp.Result.IsError || h.Decided() || calls != 1 {
 			t.Fatalf("failed dispatch = %+v decided=%v calls=%d", resp, h.Decided(), calls)
 		}
 
-		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"harness":"agy","model":"gpt-6.2-sol","effort":"medium","brief":"Draft PR for issue 10"}],"humanMessages":[{"text":"Dispatched issue 10."}],"summary":"routed issue 10"}}}`))
+		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"bob","harness":"agy","model":"gpt-6.2-sol","effort":"medium","brief":"Draft PR for issue 10"}],"humanMessages":[{"text":"Dispatched issue 10."}],"summary":"routed issue 10"}}}`))
 		want := DispatchRequest{
-			Tasks:         []DispatchTask{{Harness: "agy", Model: "gpt-6.2-sol", Effort: "medium", Brief: "Draft PR for issue 10"}},
+			Tasks:         []DispatchTask{{Staff: "bob", Harness: "agy", Model: "gpt-6.2-sol", Effort: "medium", Brief: "Draft PR for issue 10"}},
 			HumanMessages: []HumanMessage{{Kind: HumanMessageKindNote, Text: "Dispatched issue 10."}},
 			Summary:       "routed issue 10",
 		}
@@ -306,7 +309,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			t.Fatalf("valid dispatch = %+v decided=%v calls=%d got=%+v want=%+v", resp, h.Decided(), calls, got, want)
 		}
 		if len(resp.Result.Content) != 1 ||
-			!strings.Contains(resp.Result.Content[0].Text, "#42 -> worker") ||
+			!strings.Contains(resp.Result.Content[0].Text, `#42 -> staff "bob"`) ||
 			!strings.Contains(resp.Result.Content[0].Text, "#43 -> human (note)") {
 			t.Fatalf("unexpected dispatch reply: %+v", resp.Result.Content)
 		}
@@ -356,6 +359,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 
 		var dismissed string
 		h1 := NewHandler(Actions{
+			Staff: []string{"bob"},
 			Dismiss: func(_ context.Context, req DismissRequest) error {
 				dismissed = req.Reason
 				return nil
@@ -373,7 +377,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		if resp.Result.IsError || !h1.Decided() || dismissed != "duplicate alert" {
 			t.Fatalf("dismiss = %+v decided=%v reason=%q", resp, h1.Decided(), dismissed)
 		}
-		resp = decodeToolResponse(t, postMCP(t, h1, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"brief":"late"}]}}}`))
+		resp = decodeToolResponse(t, postMCP(t, h1, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"bob","brief":"late"}]}}}`))
 		if !resp.Result.IsError {
 			t.Fatalf("dispatch after dismiss = %+v, want error", resp)
 		}
@@ -516,10 +520,11 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		h := NewHandler(Actions{
+			Staff: []string{"bob"},
 			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
 				close(entered)
 				<-release
-				return []CreatedItem{{ID: 99, Target: "worker"}}, nil
+				return []CreatedItem{{ID: 99, Target: "bob"}}, nil
 			},
 			Dismiss: func(_ context.Context, _ DismissRequest) error {
 				dismissCalls.Add(1)
@@ -529,7 +534,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 
 		dispatchDone := make(chan rpcToolResponse, 1)
 		go func() {
-			dispatchDone <- decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"brief":"Investigate"}]}}}`))
+			dispatchDone <- decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"bob","brief":"Investigate"}]}}}`))
 		}()
 		<-entered
 
@@ -578,10 +583,11 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		readEntered := make(chan struct{})
 		readRelease := make(chan struct{})
 		h := NewHandler(Actions{
+			Staff: []string{"bob"},
 			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
 				close(dispatchEntered)
 				<-dispatchRelease
-				return []CreatedItem{{ID: 77, Target: "worker"}}, nil
+				return []CreatedItem{{ID: 77, Target: "bob"}}, nil
 			},
 			Dismiss: func(_ context.Context, _ DismissRequest) error {
 				t.Error("dismiss should not be called")
@@ -600,7 +606,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 
 		dispatchDone := make(chan rpcToolResponse, 1)
 		go func() {
-			dispatchDone <- decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"brief":"Investigate"}]}}}`))
+			dispatchDone <- decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"bob","brief":"Investigate"}]}}}`))
 		}()
 		<-dispatchEntered
 
@@ -666,7 +672,7 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 	})
 
-	t.Run("staff mode schema validation and multi-dispatch", func(t *testing.T) {
+	t.Run("dispatch schema, multi-dispatch, and no-staff or interactive modes", func(t *testing.T) {
 		var calls int
 		var got DispatchRequest
 		actions := Actions{
@@ -730,18 +736,6 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			t.Fatalf("dispatch humanMessages schema = %+v", humanSchema)
 		}
 
-		for _, args := range []string{
-			`{"tasks":[{"brief":"Fix bug"}]}`,
-			`{"tasks":[{"staff":"  ","brief":"Fix bug"}]}`,
-			`{"tasks":[{"staff":"chief","brief":"Recurse"}]}`,
-			`{"tasks":[{"staff":"charlie","brief":"Fix bug"}]}`,
-		} {
-			resp := decodeToolResponse(t, postMCP(t, h, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch","arguments":%s}}`, args)))
-			if !resp.Result.IsError || h.Decided() || calls != 0 {
-				t.Fatalf("invalid staff %s = %+v decided=%v calls=%d", args, resp, h.Decided(), calls)
-			}
-		}
-
 		resp := decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"bob","brief":"Fix Foo"},{"staff":"lexy","brief":"Test Foo"}]}}}`))
 		if resp.Result.IsError || !h.Decided() || calls != 1 || len(got.Tasks) != 2 || got.Tasks[0].Staff != "bob" || got.Tasks[1].Staff != "lexy" {
 			t.Fatalf("valid staff dispatch = %+v decided=%v calls=%d got=%+v", resp, h.Decided(), calls, got)
@@ -752,32 +746,52 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			t.Fatalf("unexpected staff dispatch reply: %+v", resp.Result.Content)
 		}
 
-		// Anonymous mode schema must omit staff and require only brief.
+		// Triage mode without configured staff omits dispatch from tools/list.
 		actions.Staff = nil
 		actions.MaxDispatchesPerTurn = 2
-		anonList := postMCP(t, NewHandler(actions), `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
-		if anonList.Code != http.StatusOK {
-			t.Fatalf("anonymous tools/list status = %d: %s", anonList.Code, anonList.Body.String())
+		noStaffList := postMCP(t, NewHandler(actions), `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
+		if noStaffList.Code != http.StatusOK {
+			t.Fatalf("no-staff tools/list status = %d: %s", noStaffList.Code, noStaffList.Body.String())
 		}
 		listed.Result.Tools = nil
-		if err := json.Unmarshal(anonList.Body.Bytes(), &listed); err != nil {
+		if err := json.Unmarshal(noStaffList.Body.Bytes(), &listed); err != nil {
 			t.Fatal(err)
 		}
-		anonIdx := -1
+		for _, tool := range listed.Result.Tools {
+			if tool.Name == "dispatch" {
+				t.Fatalf("triage tools/list without staff unexpectedly advertised dispatch: %+v", listed)
+			}
+		}
+
+		// Interactive mode always exposes dispatch with staff required and open enum
+		// so live-reloaded staff names are accepted.
+		actions.Interactive = true
+		interactiveHandler := NewHandler(actions)
+		interactiveList := postMCP(t, interactiveHandler, `{"jsonrpc":"2.0","id":5,"method":"tools/list"}`)
+		if interactiveList.Code != http.StatusOK {
+			t.Fatalf("interactive tools/list status = %d: %s", interactiveList.Code, interactiveList.Body.String())
+		}
+		listed.Result.Tools = nil
+		if err := json.Unmarshal(interactiveList.Body.Bytes(), &listed); err != nil {
+			t.Fatal(err)
+		}
+		interactiveIdx := -1
 		for i, tool := range listed.Result.Tools {
 			if tool.Name == "dispatch" {
-				anonIdx = i
+				interactiveIdx = i
 				break
 			}
 		}
-		if anonIdx < 0 {
-			t.Fatalf("anonymous tools/list missing dispatch: %+v", listed)
+		if interactiveIdx < 0 {
+			t.Fatalf("interactive tools/list missing dispatch: %+v", listed)
 		}
-		anonTasks := listed.Result.Tools[anonIdx].InputSchema.Properties["tasks"]
-		if _, hasStaff := anonTasks.Items.Properties["staff"]; hasStaff ||
-			anonTasks.MaxItems != 2 ||
-			strings.Join(anonTasks.Items.Required, ",") != "brief" {
-			t.Fatalf("anonymous dispatch tasks schema = %+v", anonTasks)
+		interactiveTasks := listed.Result.Tools[interactiveIdx].InputSchema.Properties["tasks"]
+		if strings.Join(interactiveTasks.Items.Required, ",") != "staff,brief" ||
+			len(interactiveTasks.Items.Properties["staff"].Enum) != 0 {
+			t.Fatalf("interactive dispatch tasks schema = %+v", interactiveTasks)
+		}
+		if bad := decodeToolResponse(t, postMCP(t, interactiveHandler, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"dispatch","arguments":{"tasks":[{"staff":"  ","brief":"Fix bug"}]}}}`)); !bad.Result.IsError || calls != 1 {
+			t.Fatalf("interactive blank staff = %+v calls=%d", bad, calls)
 		}
 	})
 
@@ -830,6 +844,15 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			if !strings.Contains(prompt, want) {
 				t.Fatalf("UserPrompt missing %q:\n%s", want, prompt)
 			}
+		}
+
+		noStaffSys := SystemPrompt("", harness.Pi, false, 3, 1)
+		if !strings.Contains(noStaffSys, "`dispatch` is unavailable") || strings.Contains(noStaffSys, "`worker` target") {
+			t.Fatalf("no-staff SystemPrompt unexpected:\n%s", noStaffSys)
+		}
+		noStaffPrompt := UserPrompt(Signal{ID: 10, Source: state.InboxSourceManual, Text: "Check status"}, nil, nil)
+		if strings.Contains(noStaffPrompt, "`dispatch`") {
+			t.Fatalf("no-staff UserPrompt unexpectedly mentions dispatch:\n%s", noStaffPrompt)
 		}
 	})
 
@@ -952,6 +975,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 	var dispatchCalls atomic.Int32
 	var listStaffCalls atomic.Int32
 	chiefHandler := NewHandler(Actions{
+		Staff: []string{"bob"},
 		ListStaff: func(_ context.Context) ([]StaffMember, error) {
 			listStaffCalls.Add(1)
 			return []StaffMember{{Name: "bob", Harness: harness.Pi}}, nil
@@ -959,7 +983,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		Dispatch: func(_ context.Context, req DispatchRequest) ([]CreatedItem, error) {
 			dispatchCalls.Add(1)
 			dispatched = req
-			return []CreatedItem{{ID: 77, Target: "worker"}}, nil
+			return []CreatedItem{{ID: 77, Target: "bob"}}, nil
 		},
 	})
 	mcpServer := httptest.NewServer(chiefHandler)
@@ -977,7 +1001,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		if turn.Add(1) == 1 {
 			arguments, _ := json.Marshal(map[string]string{
-				"code": `await tools.mcp__pact_chief__list_staff({}); text(await tools.mcp__pact_chief__dispatch({tasks: [{harness: "agy", model: "gpt-6.2-sol", effort: "high", brief: "Prepare a draft PR"}], summary: "routed flaky test"}));`,
+				"code": `await tools.mcp__pact_chief__list_staff({}); text(await tools.mcp__pact_chief__dispatch({tasks: [{staff: "bob", harness: "agy", model: "gpt-6.2-sol", effort: "high", brief: "Prepare a draft PR"}], summary: "routed flaky test"}));`,
 			})
 			chunk := map[string]any{
 				"id": "chief-turn-1",
@@ -1014,7 +1038,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	systemPrompt := SystemPrompt("Prefer draft PRs for bugs.", "agy", false, 3, 1)
+	systemPrompt := SystemPrompt("Prefer draft PRs for bugs.", "agy", true, 3, 1)
 	userPrompt := UserPrompt(Signal{ID: 1, Source: "manual", Text: "Fix flaky test", CreatedAt: time.Now().UnixMilli()}, nil, nil)
 	options := harness.Options{
 		Model:        "local-llama/gpt-oss-20b",
@@ -1076,7 +1100,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		t.Fatalf("listStaffCalls = %d, dispatchCalls = %d, decided = %v", listStaffCalls.Load(), dispatchCalls.Load(), chiefHandler.Decided())
 	}
 	want := DispatchRequest{
-		Tasks:   []DispatchTask{{Harness: "agy", Model: "gpt-6.2-sol", Effort: "high", Brief: "Prepare a draft PR"}},
+		Tasks:   []DispatchTask{{Staff: "bob", Harness: "agy", Model: "gpt-6.2-sol", Effort: "high", Brief: "Prepare a draft PR"}},
 		Summary: "routed flaky test",
 	}
 	if !reflect.DeepEqual(dispatched, want) {
@@ -1088,7 +1112,7 @@ func TestPiCallsChiefMCPHandler(t *testing.T) {
 		t.Fatalf("model request missing chief system prompt or signal: %s", firstReq)
 	}
 	secondReq := <-requests
-	if !bytes.Contains(secondReq, []byte("#77 -> worker")) {
+	if !bytes.Contains(secondReq, []byte(`#77 -> staff \\\"bob\\\"`)) {
 		t.Fatalf("second model turn did not receive host dispatch reply: %s", secondReq)
 	}
 }

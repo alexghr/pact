@@ -200,7 +200,7 @@ func (s *Store) FinishExecution(ctx context.Context, id int64, status ExecutionS
 	if err := recordUpdate(result, err); err != nil {
 		return err
 	}
-	// Worker and staff items follow execution exit directly; chief items
+	// Staff items follow execution exit directly; chief items
 	// transition through their MCP decision or the chief scheduler's post-turn check.
 	// Keep any linked running item blocked when container removal is unconfirmed.
 	var inboxStatus InboxStatus

@@ -353,14 +353,19 @@ func decodeHostConfig(data []byte) (HostConfig, error) {
 	return cfg, nil
 }
 
-// ResolveTargetSettings resolves harness, model, and effort for an inbox target
-// ("chief", "worker", or a configured staff name), applying config defaults
-// while preserving explicit overrides.
-func (cfg HostConfig) ResolveTargetSettings(target string, overrideHarness harness.Name, model, effort string) (harness.Name, string, string, error) {
-	defaultHarness := cfg.DefaultHarness
-	if defaultHarness == "" {
-		defaultHarness = harness.Pi
+// EffectiveDefaultHarness returns DefaultHarness, falling back to harness.Pi.
+func (cfg HostConfig) EffectiveDefaultHarness() harness.Name {
+	if cfg.DefaultHarness != "" {
+		return cfg.DefaultHarness
 	}
+	return harness.Pi
+}
+
+// ResolveTargetSettings resolves harness, model, and effort for an inbox target
+// ("chief" or a configured staff name), applying config defaults while
+// preserving explicit overrides.
+func (cfg HostConfig) ResolveTargetSettings(target string, overrideHarness harness.Name, model, effort string) (harness.Name, string, string, error) {
+	defaultHarness := cfg.EffectiveDefaultHarness()
 
 	resolved := harness.Name(strings.TrimSpace(string(overrideHarness)))
 	model = strings.TrimSpace(model)
@@ -373,14 +378,10 @@ func (cfg HostConfig) ResolveTargetSettings(target string, overrideHarness harne
 		} else if resolved == "" {
 			resolved = defaultHarness
 		}
-	case "worker":
-		if resolved == "" {
-			resolved = defaultHarness
-		}
 	default:
 		member, ok := cfg.Staff[target]
 		if !ok {
-			return "", "", "", fmt.Errorf("unknown inbox target %q (expected chief, worker, or configured staff)", target)
+			return "", "", "", fmt.Errorf("unknown inbox target %q (expected chief or configured staff)", target)
 		}
 		resolved, model, effort = applyProfileDefaults(resolved, model, effort, member.Harness, member.Model, member.Effort, defaultHarness)
 	}
@@ -431,7 +432,7 @@ func ValidateMCPName(name string) error {
 
 // ValidateStaffName reports whether name is a valid, non-reserved staff
 // identifier (ASCII letters, digits, '-' or '_', starting with an ASCII letter
-// or digit, and not matching the built-in targets "chief", "worker", or "human").
+// or digit, and not matching the built-in targets "chief" or "human").
 func ValidateStaffName(name string) error {
 	if name == "" {
 		return fmt.Errorf("invalid staff name %q (expected ASCII letters, digits, '-' or '_', starting with letter or digit)", name)
@@ -450,7 +451,7 @@ func ValidateStaffName(name string) error {
 		}
 	}
 	switch strings.ToLower(name) {
-	case "chief", "worker", "human":
+	case "chief", "human":
 		return fmt.Errorf("staff name %q is reserved", name)
 	}
 	return nil

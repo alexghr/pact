@@ -134,7 +134,7 @@ func TestWriteInboxShowJSONPreservesRawFields(t *testing.T) {
 	item := state.InboxItem{
 		ID:          20,
 		ParentID:    19,
-		Target:      "worker",
+		Target:      "sam",
 		Source:      "chief",
 		CreatedAt:   1765096200000,
 		Status:      "completed",

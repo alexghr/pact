@@ -106,11 +106,9 @@ func Serve(ctx context.Context, cfg config.HostConfig, logger *slog.Logger) erro
 		sessions:   sessions,
 		workers:    &workers,
 		wakeChief:  make(chan struct{}, 1),
-		wakeWorker: make(chan struct{}, 1),
 		wakeStaff:  make(chan struct{}, 1),
 	}
 	workers.Go(func() { scheduler.runChief(ctx) })
-	workers.Go(func() { scheduler.runWorker(ctx) })
 	workers.Go(func() { scheduler.runStaff(ctx) })
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
@@ -385,7 +383,7 @@ func sessionLogger(base *slog.Logger, rec state.Session, inboxID int64, target s
 	}
 	if target != "" {
 		attrs = append(attrs, "target", target)
-		if target != state.InboxTargetChief && target != state.InboxTargetWorker && target != state.InboxTargetHuman {
+		if target != state.InboxTargetChief && target != state.InboxTargetHuman {
 			attrs = append(attrs, "staff", target)
 		}
 	}

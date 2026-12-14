@@ -86,14 +86,14 @@ func TestNativeDetachedIdleLifecycle(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	const original = "Remember the codename cobalt-otter."
 	signal, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
-		Target: state.InboxTargetWorker,
+		Target: "bob",
 		Source: state.InboxSourceManual,
 		Text:   original,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim, ok, err := store.ClaimInbox(ctx, state.InboxTargetWorker)
+	claim, ok, err := store.ClaimInbox(ctx, "bob")
 	if err != nil || !ok || claim.ID != signal {
 		t.Fatalf("claim: %+v, %v, %v", claim, ok, err)
 	}
