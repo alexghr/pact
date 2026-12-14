@@ -166,7 +166,7 @@ const inboxQuery = `
 	SELECT i.id, COALESCE(i.parent_id, 0), i.target, i.source, i.text,
 	       i.harness, i.model, i.effort, i.status, i.detail, i.report,
 	       COALESCE(x.session_id, 0), COALESCE(i.execution_id, 0), i.wakeup_hop,
-	       i.event_kind, COALESCE(i.event_at, 0), i.event_payload, i.trigger_ref,
+	       i.event_kind, COALESCE(i.event_at, 0), i.event_payload, i.trigger_ref, i.event_source, i.event_key,
 	       i.created_at, COALESCE(x.created_at, 0), COALESCE(x.started_at, 0), COALESCE(i.delivered_at, 0),
 	       COALESCE(x.finished_at, 0)
 	FROM inbox_items i
@@ -504,7 +504,7 @@ func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool,
 		RETURNING id, COALESCE(parent_id, 0), target, source, text,
 		          harness, model, effort, status, detail, report,
 		          0, COALESCE(execution_id, 0), wakeup_hop,
-		          event_kind, COALESCE(event_at, 0), event_payload, trigger_ref,
+		          event_kind, COALESCE(event_at, 0), event_payload, trigger_ref, event_source, event_key,
 		          created_at, 0, 0, COALESCE(delivered_at, 0), 0
 	`, target, target))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -607,7 +607,7 @@ func scanInboxItem(row interface{ Scan(...any) error }) (InboxItem, error) {
 		&item.ID, &item.ParentID, &item.Target, &item.Source, &item.Text,
 		&item.Harness, &item.Model, &item.Effort, &item.Status, &item.Detail, &item.Report,
 		&item.SessionID, &item.ExecutionID, &item.WakeupHop,
-		&event.Kind, &event.OccurredAt, &payload, &event.TriggerRef,
+		&event.Kind, &event.OccurredAt, &payload, &event.TriggerRef, &event.Source, &event.Key,
 		&item.CreatedAt, &item.AcceptedAt, &item.LaunchedAt, &item.DeliveredAt,
 		&item.FinishedAt,
 	)

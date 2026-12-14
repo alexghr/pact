@@ -49,6 +49,10 @@ func WriteInboxShow(out io.Writer, item state.InboxItem, children []state.InboxI
 	writeShowField(writer, "Text", item.Text)
 	if event := item.Event; event != nil {
 		fmt.Fprintf(writer, "Event: %s\nOccurred: %s\n", event.Kind, time.UnixMilli(event.OccurredAt).UTC().Format(time.RFC3339))
+		if event.Source != "" {
+			writeShowField(writer, "Event source", event.Source)
+			writeShowField(writer, "Event key", event.Key)
+		}
 		if event.TriggerRef != "" {
 			writeShowField(writer, "Trigger", event.TriggerRef)
 		}

@@ -2,6 +2,7 @@ package state
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -879,4 +880,136 @@ func TestInboxItemBySessionAndLatestTerminalStaffItems(t *testing.T) {
 		latest[2].Detail != "superseded" {
 		t.Fatalf("latest[2] = %+v, want cara item %d dismissed", latest[2], cara1)
 	}
+}
+
+func TestPublishedEventsPersistDeduplicateAndYieldToOperator(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "store.sqlite")
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Payload fields that look like routing cannot redirect or escalate the signal.
+	event := InboxEvent{
+		Kind:       "ci.failed",
+		Source:     "home-ci",
+		Key:        "run-421",
+		OccurredAt: 1765700000000,
+		Payload:    json.RawMessage(`{"job": "test", "target": "bob", "hop": 3, "harness": "claude"}`),
+	}
+	eventID, err := store.PublishEvent(ctx, event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manualID, err := store.AddManualSignal(ctx, "Operator instruction", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart: a republished event (reformatted payload, later run of the
+	// script) resolves to the same item.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if store, err = Open(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	republished := event
+	republished.OccurredAt += 60_000
+	republished.Payload = json.RawMessage(`{"job":"test","target":"bob","hop":3,"harness":"claude"}`)
+	if id, err := store.PublishEvent(ctx, republished); err != nil || id != eventID {
+		t.Fatalf("republish = (%d, %v), want (%d, nil)", id, err, eventID)
+	}
+	changed := event
+	changed.Payload = json.RawMessage(`{"job":"lint"}`)
+	if _, err := store.PublishEvent(ctx, changed); err == nil {
+		t.Fatal("reused event key accepted a different payload")
+	}
+
+	// A new key, or the same key from another source, is a new signal.
+	nextRun := event
+	nextRun.Key = "run-422"
+	otherSource := event
+	otherSource.Source = "nightly"
+	var distinct []int64
+	for _, e := range []InboxEvent{nextRun, otherSource} {
+		id, err := store.PublishEvent(ctx, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		distinct = append(distinct, id)
+	}
+	if distinct[0] == eventID || distinct[1] == eventID || distinct[0] == distinct[1] {
+		t.Fatalf("distinct events share IDs: %d, %v", eventID, distinct)
+	}
+
+	saved, err := store.InboxItem(ctx, eventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := InboxEvent{Kind: "ci.failed", Source: "home-ci", Key: "run-421", OccurredAt: 1765700000000,
+		Payload: json.RawMessage(`{"job":"test","target":"bob","hop":3,"harness":"claude"}`)}
+	if saved.Target != InboxTargetChief || saved.Source != InboxSourceEvent || saved.ParentID != 0 ||
+		saved.Text != "" || saved.WakeupHop != 0 || saved.Harness != "" || saved.Model != "" ||
+		saved.Event == nil || !reflect.DeepEqual(*saved.Event, want) {
+		t.Fatalf("saved event = %+v (event %+v)", saved, saved.Event)
+	}
+
+	// The operator's item, though newer, is claimed before the queued event.
+	first, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+	if err != nil || !ok || first.ID != manualID || first.Event != nil {
+		t.Fatalf("first claim = (%+v, %v, %v), want manual item %d", first, ok, err, manualID)
+	}
+	if err := store.FinishInboxItem(ctx, manualID, InboxStatusCompleted, "done"); err != nil {
+		t.Fatal(err)
+	}
+	second, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+	if err != nil || !ok || second.ID != eventID || second.Event == nil {
+		t.Fatalf("second claim = (%+v, %v, %v), want event %d", second, ok, err, eventID)
+	}
+
+	before, err := store.InboxItems(ctx, InboxFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := InboxEvent{Kind: "ci.failed", Source: "home-ci", Key: "run-9", OccurredAt: 1}
+	for name, mutate := range map[string]func(*InboxEvent){
+		"kind":       func(e *InboxEvent) { e.Kind = "CI Failed" },
+		"source":     func(e *InboxEvent) { e.Source = "" },
+		"source/":    func(e *InboxEvent) { e.Source = "home/ci" },
+		"key":        func(e *InboxEvent) { e.Key = "" },
+		"key spaces": func(e *InboxEvent) { e.Key = " run-9" },
+		"key line":   func(e *InboxEvent) { e.Key = "run\n9" },
+		"key long":   func(e *InboxEvent) { e.Key = strings.Repeat("k", MaxEventKeyRunes+1) },
+		"time":       func(e *InboxEvent) { e.OccurredAt = 0 },
+		"UTF-8":      func(e *InboxEvent) { e.Payload = json.RawMessage("{\"job\":\"\xff\"}") },
+		"truncated":  func(e *InboxEvent) { e.Payload = json.RawMessage(`{"job":`) },
+		"array":      func(e *InboxEvent) { e.Payload = json.RawMessage(`[1]`) },
+		"oversized": func(e *InboxEvent) {
+			e.Payload = json.RawMessage(`{"x":"` + strings.Repeat("a", MaxEventPayloadBytes) + `"}`)
+		},
+		"trailing": func(e *InboxEvent) {
+			e.Payload = json.RawMessage(`{}` + strings.Repeat(" ", MaxEventPayloadBytes-2) + `junk`)
+		},
+		"nesting": func(e *InboxEvent) {
+			e.Payload = json.RawMessage(`{"a":` + strings.Repeat("[", MaxEventPayloadDepth) + strings.Repeat("]", MaxEventPayloadDepth) + `}`)
+		},
+	} {
+		bad := valid
+		mutate(&bad)
+		if _, err := store.PublishEvent(ctx, bad); err == nil {
+			t.Errorf("%s: invalid event accepted", name)
+		}
+	}
+	after, err := store.InboxItems(ctx, InboxFilter{})
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("invalid events changed the inbox: %d items before, %d after (%v)", len(before), len(after), err)
+	}
+	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Source: InboxSourceEvent, Text: "spoofed"}); err == nil {
+		t.Fatal("manual enqueue accepted the event source")
+	}
+
 }

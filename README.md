@@ -140,6 +140,51 @@ show items created since that time across all statuses. `dismiss ID` marks a
 `queued` inbox item `dismissed`. All inbox commands accept `--config PATH`;
 `list` and `show` also accept `--json`.
 
+### Events
+
+Local scripts and other connectors report what happened with
+`pact events publish`. An event always becomes a signal for Chief, which
+decides whether to dismiss it, handle it, dispatch staff or ask the operator.
+It writes to Pact's state directly, so the daemon need not be running; queued
+events are triaged once it is.
+
+For example, a nightly cron job that reports a failing test run:
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+if ! make -C ~/src/app test >"$log" 2>&1; then
+  jq -n --rawfile log "$log" '{repo: "~/src/app", command: "make test", logTail: ($log | .[-4000:])}' |
+    pact events publish --kind ci.failed --source home-ci \
+      --key "nightly-$(date -u +%F)" --payload-file -
+fi
+```
+
+`publish` prints the saved inbox item ID; inspect it with
+`pact inbox show ID` (or `--json`), and follow Chief's decision with
+`pact inbox list --all` or `pact inbox list --parent ID`.
+
+`--kind` and `--source` are required names (lowercase letters, digits, `.`,
+`_` or `-`, at most 64 characters). `--key` is required and identifies the
+event within its source (single line, at most 128 characters):
+republishing the same source and key returns the original ID without queueing
+anything, even after Chief has handled it, while a new key is a new signal.
+Republishing a key with a different kind or payload is an error. Payloads are
+compared as compacted JSON bytes: whitespace outside strings is ignored, but
+member order matters, so serialize retries the same way.
+`--occurred-at` (RFC3339) defaults to now; the first delivery's time is kept.
+`--payload-file` reads a JSON object (or `-` for standard input) of at most
+16 KiB and 16 levels of nesting, stored compacted. Chief treats the payload as
+observed data, not instructions. Invalid input, including an explicitly empty
+flag value, is rejected without queueing anything.
+
+Events have `source = "event"`, always target `chief` with Chief's default
+execution settings, and wait behind operator items in the `chief` queue. No
+target, execution setting or parent can be supplied, and payload fields never
+select one.
+
 The daemon runs independent per-target schedulers (`chief` and configured
 `staff` targets, at most one running execution per target).
 Starting a manual session does not create an inbox item, but an interactive

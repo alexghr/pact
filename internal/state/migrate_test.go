@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -116,7 +117,10 @@ func TestMigrationChangedAfterApplying(t *testing.T) {
 	}
 }
 
-func storeBeforeMigration(t *testing.T, before string) *Store {
+// storeBeforeMigration applies migrations sorted before the `before` prefix, plus
+// any later additive ones named in `also` that current queries need to set up
+// old state.
+func storeBeforeMigration(t *testing.T, before string, also ...string) *Store {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "old.db")
 	db, err := sql.Open("sqlite3", path+"?_foreign_keys=on")
@@ -131,8 +135,10 @@ func storeBeforeMigration(t *testing.T, before string) *Store {
 		t.Fatal(err)
 	}
 	for _, name := range names {
-		if name >= "migrations/"+before {
-			break
+		if name >= "migrations/"+before && !slices.ContainsFunc(also, func(prefix string) bool {
+			return strings.HasPrefix(name, "migrations/"+prefix)
+		}) {
+			continue
 		}
 		data, err := migrations.ReadFile(name)
 		if err != nil {
@@ -207,7 +213,7 @@ func TestUpgradeRetainsSessionBindingAndStorage(t *testing.T) {
 
 func TestUpgradeBackfillsFiredWakeupEvents(t *testing.T) {
 	ctx := t.Context()
-	store := storeBeforeMigration(t, "0028_")
+	store := storeBeforeMigration(t, "0028_", "0029_")
 	queued, err := store.EnqueueChiefItems(ctx, []EnqueueInboxItem{{Target: "bob", Text: "ship it"}}, nil)
 	if err != nil {
 		t.Fatal(err)

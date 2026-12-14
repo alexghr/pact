@@ -37,6 +37,8 @@ func run(ctx context.Context, args []string) error {
 			return manageSessions(ctx, args[1:])
 		case "inbox":
 			return manageInbox(ctx, args[1:])
+		case "events":
+			return manageEvents(ctx, args[1:])
 		case "resume":
 			return resumeSession(ctx, args[1:])
 		case "daemon":
@@ -62,6 +64,7 @@ func run(ctx context.Context, args []string) error {
 				listInboxUsage,
 				showInboxUsage,
 				dismissInboxUsage,
+				publishEventUsage,
 				mcpLoginUsage,
 				mcpLogoutUsage,
 				mcpStatusUsage,

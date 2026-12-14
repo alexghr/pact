@@ -925,6 +925,8 @@ type inboxItemDetailView struct {
 // JSON as text so even large IDs and exponents survive inspection.
 type eventView struct {
 	Kind        string `json:"kind"`
+	Source      string `json:"source,omitempty"`
+	Key         string `json:"key,omitempty"`
 	OccurredAt  string `json:"occurredAt"`
 	PayloadJSON string `json:"payloadJson,omitempty" jsonschema:"Observed event data as a JSON object encoded in text."`
 	TriggerRef  string `json:"triggerRef,omitempty"`
@@ -936,6 +938,8 @@ func toEventView(event *state.InboxEvent) *eventView {
 	}
 	return &eventView{
 		Kind:        event.Kind,
+		Source:      event.Source,
+		Key:         event.Key,
 		OccurredAt:  formatTimestamp(event.OccurredAt),
 		PayloadJSON: string(event.Payload),
 		TriggerRef:  event.TriggerRef,
@@ -1446,6 +1450,9 @@ func UserPrompt(signal Signal, staff []StaffMember, recent []state.InboxItem) st
 	}
 	if event := signal.Event; event != nil {
 		fmt.Fprintf(&b, "Event: %s\n", event.Kind)
+		if event.Source != "" {
+			fmt.Fprintf(&b, "Published by: %s (key %q)\n", event.Source, event.Key)
+		}
 		fmt.Fprintf(&b, "Occurred: %s\n", time.UnixMilli(event.OccurredAt).UTC().Format(time.RFC3339))
 		if event.TriggerRef != "" {
 			fmt.Fprintf(&b, "Trigger: %s\n", event.TriggerRef)

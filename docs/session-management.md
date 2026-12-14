@@ -274,9 +274,18 @@ settles so containers are removed and per-target queues advance promptly:
 parent item via `parent_id`. `pact inbox show --json ID` exposes `id`,
 `parentId`, `target`, `source`, `harness`, `model`, `effort`, `status`,
 `detail`, `sessionId`, `createdAt`, `acceptedAt`, `launchedAt`, `deliveredAt`,
-`event` (`kind`, `occurredAt`, `payload`, `triggerRef`) for fired wakeups,
-and additive `children` when child items exist. `get_inbox_item` exposes the
-payload as JSON text (`event.payloadJson`) to preserve numbers exactly.
+`event` (`kind`, `source`, `key`, `occurredAt`, `payload`, `triggerRef`) for fired
+wakeups and events from `pact events publish`, and additive `children` when child items exist.
+`get_inbox_item` exposes the payload as JSON text (`event.payloadJson`) to
+preserve numbers exactly.
+
+Automated chief items (published events and fired wakeups) share one
+insertion path that fixes `target = "chief"`, default execution settings and,
+for published events, hop 0. Optional event metadata lives in `inbox_items`
+columns `event_kind`, `event_at`, `event_payload` and `trigger_ref`;
+`event_kind = ''` means no event. A published event's identity is
+`(event_source, event_key)`, unique when `event_source` is nonempty and kept
+apart from the manual `request_key`; Pact's own events leave both empty.
 
 A firing wakeup records its event in the same transaction, with
 `triggerRef = "wakeup #<id>"`. A timer yields `timer.due` occurring at
