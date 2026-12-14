@@ -132,8 +132,8 @@ settles so containers are removed and per-target queues advance promptly:
    `config.yaml` (reloaded only when a due wakeup or claimable `chief` item
    exists), atomically fires ready `time` and `inbox_end` wakeups from `chief_wakeups`
    into `queued` `chief` inbox items (`source = "wakeup"`, `wakeup_hop = hop`),
-   claims the next `queued` `chief` item—prioritizing non-`wakeup` items ahead
-   of `wakeup` items, oldest first within each tier—resolves `chief` defaults
+   claims the next `queued` `chief` item—`manual`, `chief` and `retry` items
+   ahead of `wakeup` and `event` items, oldest first within each tier—resolves `chief` defaults
    (`cfg.Chief` with `defaultHarness` fallback) and item overrides, and launches
    a fresh Chief session on the persistent Chief workspace
    (`<workspaceRoot>/chief` by default, or `chief.workspace`). Each run receives
@@ -273,7 +273,12 @@ settles so containers are removed and per-target queues advance promptly:
 parent item via `parent_id`. `pact inbox show --json ID` exposes `id`,
 `parentId`, `target`, `source`, `harness`, `model`, `effort`, `status`,
 `detail`, `sessionId`, `createdAt`, `acceptedAt`, `launchedAt`, `deliveredAt`,
-and additive `children` when child items exist.
+`event` (`kind`, `occurredAt`, `payload`, `triggerRef`) for automated signals,
+and additive `children` when child items exist. `get_inbox_item` exposes the
+payload as JSON text (`event.payloadJson`) to preserve numbers exactly.
+
+The chief queue claims `manual`, `chief` and `retry` items
+before `wakeup` and `event` items, oldest first within each group.
 
 ## Detached idle shutdown
 

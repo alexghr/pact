@@ -30,7 +30,7 @@ func WriteInboxList(out io.Writer, items []state.InboxItem, asJSON bool) error {
 			sess = strconv.FormatInt(item.SessionID, 10)
 		}
 		if _, err := fmt.Fprintf(writer, "%d\t%s\t%s\t%s\t%s\t%s\t%q\n",
-			item.ID, parent, item.Target, item.Source, item.Status, sess, PreviewText(item.Text, previewMaxRunes)); err != nil {
+			item.ID, parent, item.Target, item.Source, item.Status, sess, PreviewText(item.DisplayText(), previewMaxRunes)); err != nil {
 			return err
 		}
 	}

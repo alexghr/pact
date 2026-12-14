@@ -97,6 +97,71 @@ func TestWriteInboxShowSingleAndMultiline(t *testing.T) {
 		}
 	})
 
+	t.Run("event metadata renders apart from the note with an indented payload", func(t *testing.T) {
+		item := state.InboxItem{
+			ID:        30,
+			Target:    "chief",
+			Source:    state.InboxSourceEvent,
+			CreatedAt: created.UnixMilli(),
+			Status:    "queued",
+			Text:      "Review API changes only",
+			Event: &state.InboxEvent{
+				Kind:       "pr.opened",
+				OccurredAt: created.Add(-time.Hour).UnixMilli(),
+				Payload:    json.RawMessage(`{"repo":"acme/app","labels":["api"]}`),
+				TriggerRef: "pr-watch\u202e",
+			},
+		}
+
+		var buf bytes.Buffer
+		if err := WriteInboxShow(&buf, item, nil, false); err != nil {
+			t.Fatalf("WriteInboxShow: %v", err)
+		}
+
+		want := strings.Join([]string{
+			"Item: 30",
+			"Target: chief",
+			"Source: event",
+			"Created: 2026-12-07T08:30:00Z",
+			"Status: queued",
+			"Text: Review API changes only",
+			"Event: pr.opened",
+			"Occurred: 2026-12-07T07:30:00Z",
+			`Trigger: pr-watch\u202e`,
+			"Payload:",
+			"  {",
+			`    "repo": "acme/app",`,
+			`    "labels": [`,
+			`      "api"`,
+			"    ]",
+			"  }",
+		}, "\n") + "\n"
+		if got := buf.String(); got != want {
+			t.Fatalf("WriteInboxShow mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+
+		buf.Reset()
+		if err := WriteInboxShow(&buf, item, nil, true); err != nil {
+			t.Fatalf("WriteInboxShow JSON: %v", err)
+		}
+		var decoded struct {
+			Text  string `json:"text"`
+			Event struct {
+				Kind       string         `json:"kind"`
+				OccurredAt int64          `json:"occurredAt"`
+				Payload    map[string]any `json:"payload"`
+				TriggerRef string         `json:"triggerRef"`
+			} `json:"event"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if decoded.Text != item.Text || decoded.Event.Kind != "pr.opened" || decoded.Event.OccurredAt != item.Event.OccurredAt ||
+			decoded.Event.Payload["repo"] != "acme/app" || decoded.Event.TriggerRef != item.Event.TriggerRef {
+			t.Fatalf("JSON event = %+v", decoded)
+		}
+	})
+
 	t.Run("control characters and invalid UTF-8 are escaped for terminal safety", func(t *testing.T) {
 		item := state.InboxItem{
 			ID:        15,

@@ -420,7 +420,8 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 			},
 			GetInboxItem: func(_ context.Context, id int64) (state.InboxItem, []state.InboxItem, error) {
 				getItemCalls++
-				return state.InboxItem{ID: id, Target: "chief", Source: "manual", Status: "completed", Text: "Parent", Detail: "Split"},
+				event := &state.InboxEvent{Kind: "pr.opened", OccurredAt: 1, Payload: json.RawMessage(`{"id":9007199254740993,"size":1e400}`)}
+				return state.InboxItem{ID: id, Target: "chief", Source: "event", Status: "completed", Text: "Parent", Detail: "Split", Event: event},
 					[]state.InboxItem{{ID: 11, ParentID: id, Target: "bob", Source: "chief", Status: "queued", Text: "Child"}}, nil
 			},
 			Dispatch: func(_ context.Context, _ DispatchRequest) ([]CreatedItem, error) {
@@ -466,7 +467,8 @@ func TestHandlerProtocolAndDecisions(t *testing.T) {
 		}
 
 		resp = decodeToolResponse(t, postMCP(t, h, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_inbox_item","arguments":{"id":7}}}`))
-		if resp.Result.IsError || !strings.Contains(resp.Result.Content[0].Text, `"children":[`) {
+		if resp.Result.IsError || !strings.Contains(resp.Result.Content[0].Text, `"children":[`) ||
+			!strings.Contains(resp.Result.Content[0].Text, `"payloadJson":"{\"id\":9007199254740993,\"size\":1e400}"`) {
 			t.Fatalf("get_inbox_item after commit = %+v", resp)
 		}
 		assertStructuredContentParity(t, resp)

@@ -331,6 +331,7 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			ClaimedAt: time.Now().UnixMilli(),
 			Wakeup:    wakeupPtr,
 			Watched:   watched,
+			Event:     item.Event,
 		}, roster, recent),
 		ExtraMCP:    map[string]http.Handler{chief.MCPServerName: handler},
 		Permissions: new(cfg.ChiefPermissions()),

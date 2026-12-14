@@ -130,8 +130,8 @@ pact inbox dismiss 1
 `source = "manual"` (optional `--target chief|human|<staff>`, `--parent ID`
 or `--reply ID` to link to a parent item, `--harness`, `--model`, and `--effort`
 override the target and execution settings). To retry a submission idempotently,
-pass `--request-key KEY` before the text: the same key and text return the
-original ID; changing the text for that key is an error. `list` shows active
+pass `--request-key KEY` before the text. The same key, target and text return
+the original ID; changing the target or text is an error. `list` shows active
 (`queued`, `running`) items by default; pass `-a`/`--all` for all statuses,
 `--parent ID` to list all direct children of an inbox item, `--status STATUS`
 (repeatable or comma-separated) to filter by status, or `-s`/`--since TIME`
@@ -160,8 +160,9 @@ chief:
     dismiss noisy alerts.
 ```
 
-When `chief` is configured, the `chief` scheduler claims the oldest queued
-`chief` item and runs a fresh Chief session in a persistent workspace
+When `chief` is configured, the `chief` scheduler claims the next queued
+`chief` item (operator items first, then signals and wakeups, oldest first
+within each group) and runs a fresh Chief session in a persistent workspace
 (`<workspaceRoot>/chief` by default, or `chief.workspace`) with a private
 `pact_chief` MCP server (`mcp.pact_chief` is reserved). On each turn, Chief may
 inspect live staff and inbox state and records one outcome:

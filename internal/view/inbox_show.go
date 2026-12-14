@@ -2,6 +2,7 @@ package view
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -46,6 +47,19 @@ func WriteInboxShow(out io.Writer, item state.InboxItem, children []state.InboxI
 		fmt.Fprintf(writer, "Effort: %s\n", item.Effort)
 	}
 	writeShowField(writer, "Text", item.Text)
+	if event := item.Event; event != nil {
+		fmt.Fprintf(writer, "Event: %s\nOccurred: %s\n", event.Kind, time.UnixMilli(event.OccurredAt).UTC().Format(time.RFC3339))
+		if event.TriggerRef != "" {
+			writeShowField(writer, "Trigger", event.TriggerRef)
+		}
+		if len(event.Payload) > 0 {
+			var payload bytes.Buffer
+			if err := json.Indent(&payload, event.Payload, "", "  "); err != nil {
+				return fmt.Errorf("format event payload: %w", err)
+			}
+			writeShowField(writer, "Payload", payload.String())
+		}
+	}
 	if item.SessionID != 0 {
 		fmt.Fprintf(writer, "Session: %d\nLaunch confirmed: %t\nDelivery confirmed: %t\n",
 			item.SessionID, item.LaunchedAt != 0, item.DeliveredAt != 0)
@@ -66,7 +80,7 @@ func WriteInboxShow(out io.Writer, item state.InboxItem, children []state.InboxI
 				sess = strconv.FormatInt(child.SessionID, 10)
 			}
 			fmt.Fprintf(tw, "  %d\t%s\t%s\t%s\t%s\t%q\n",
-				child.ID, child.Target, child.Source, child.Status, sess, PreviewText(child.Text, previewMaxRunes))
+				child.ID, child.Target, child.Source, child.Status, sess, PreviewText(child.DisplayText(), previewMaxRunes))
 		}
 		if err := tw.Flush(); err != nil {
 			return err

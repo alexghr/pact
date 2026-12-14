@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -27,6 +28,7 @@ const (
 	InboxSourceChief  InboxSource = "chief"
 	InboxSourceRetry  InboxSource = "retry"
 	InboxSourceWakeup InboxSource = "wakeup"
+	InboxSourceEvent  InboxSource = "event"
 
 	InboxStatusQueued      InboxStatus = "queued"
 	InboxStatusRunning     InboxStatus = "running"
@@ -38,13 +40,13 @@ const (
 
 // InboxSources returns all valid inbox item sources in canonical order.
 func InboxSources() []InboxSource {
-	return []InboxSource{InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceWakeup}
+	return []InboxSource{InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceWakeup, InboxSourceEvent}
 }
 
 // Valid reports whether s is a valid inbox item source.
 func (s InboxSource) Valid() bool {
 	switch s {
-	case InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceWakeup:
+	case InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceWakeup, InboxSourceEvent:
 		return true
 	default:
 		return false
@@ -62,6 +64,8 @@ func ParseInboxSource(raw string) (InboxSource, error) {
 		return InboxSourceRetry, nil
 	case InboxSourceWakeup:
 		return InboxSourceWakeup, nil
+	case InboxSourceEvent:
+		return InboxSourceEvent, nil
 	default:
 		return "", fmt.Errorf("invalid inbox source %q (expected one of: %s)", raw, joinEnumValues(InboxSources()))
 	}
@@ -134,6 +138,7 @@ type InboxItem struct {
 	SessionID   int64        `json:"sessionId,omitempty"`
 	ExecutionID int64        `json:"-"`
 	WakeupHop   int          `json:"wakeupHop,omitempty"`
+	Event       *InboxEvent  `json:"event,omitempty"`
 	CreatedAt   int64        `json:"createdAt"`
 	AcceptedAt  int64        `json:"acceptedAt,omitempty"`
 	LaunchedAt  int64        `json:"launchedAt,omitempty"`
@@ -164,6 +169,7 @@ const inboxQuery = `
 	SELECT i.id, COALESCE(i.parent_id, 0), i.target, i.source, i.text,
 	       i.harness, i.model, i.effort, i.status, i.detail, i.report,
 	       COALESCE(x.session_id, 0), COALESCE(i.execution_id, 0), i.wakeup_hop,
+	       i.event_kind, COALESCE(i.event_at, 0), i.event_payload, i.trigger_ref,
 	       i.created_at, COALESCE(x.created_at, 0), COALESCE(x.started_at, 0), COALESCE(i.delivered_at, 0),
 	       COALESCE(x.finished_at, 0)
 	FROM inbox_items i
@@ -177,7 +183,7 @@ const nextInboxForTarget = `
 	    SELECT 1 FROM inbox_items r
 	    WHERE r.target = ? AND r.status = 'running'
 	  )
-	ORDER BY CASE WHEN i.source = 'wakeup' THEN 1 ELSE 0 END, i.id LIMIT 1`
+	ORDER BY CASE WHEN i.source IN ('wakeup', 'event') THEN 1 ELSE 0 END, i.id LIMIT 1`
 
 // AddManualSignal commits a manual signal for the chief queue. An empty request
 // key creates a new submission even if identical text already exists.
@@ -191,7 +197,7 @@ func (s *Store) AddManualSignal(ctx context.Context, text, requestKey string) (i
 }
 
 // EnqueueInbox inserts a queued inbox item for target. When RequestKey is
-// nonempty, repeating the same key with the same text returns the original ID.
+// nonempty, retries with the same target, source and text return the original ID.
 func (s *Store) EnqueueInbox(ctx context.Context, item EnqueueInboxItem) (int64, error) {
 	item, err := normalizeEnqueueItem(item)
 	if err != nil {
@@ -217,14 +223,17 @@ func (s *Store) EnqueueInbox(ctx context.Context, item EnqueueInboxItem) (int64,
 		return 0, fmt.Errorf("enqueue inbox item: %w", err)
 	}
 
-	// Request key already exists; confirm idempotency against the original text.
-	var original string
-	err = s.db.QueryRowContext(ctx, "SELECT id, text FROM inbox_items WHERE request_key = ?", item.RequestKey).Scan(&id, &original)
+	// A retry must not silently redirect a submission to another recipient.
+	var same bool
+	err = s.db.QueryRowContext(ctx, `
+		SELECT id, target = ? AND source = ? AND text = ?
+		FROM inbox_items WHERE request_key = ?
+	`, item.Target, item.Source, item.Text, item.RequestKey).Scan(&id, &same)
 	if err != nil {
 		return 0, fmt.Errorf("read inbox submission: %w", err)
 	}
-	if original != item.Text {
-		return 0, errors.New("request key already used for different text")
+	if !same {
+		return 0, errors.New("request key already used for a different submission")
 	}
 	return id, nil
 }
@@ -264,8 +273,9 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 		if err != nil {
 			return EnqueueInboxItem{}, err
 		}
-		if source == InboxSourceWakeup {
-			return EnqueueInboxItem{}, fmt.Errorf("inbox source %q is reserved for fired wakeups", InboxSourceWakeup)
+		switch source {
+		case InboxSourceWakeup, InboxSourceEvent:
+			return EnqueueInboxItem{}, fmt.Errorf("inbox source %q is reserved for automated signals", source)
 		}
 		item.Source = source
 	}
@@ -497,7 +507,9 @@ func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool,
 		WHERE id = (`+nextInboxForTarget+`)
 		RETURNING id, COALESCE(parent_id, 0), target, source, text,
 		          harness, model, effort, status, detail, report,
-		          0, COALESCE(execution_id, 0), wakeup_hop, created_at, 0, 0, COALESCE(delivered_at, 0), 0
+		          0, COALESCE(execution_id, 0), wakeup_hop,
+		          event_kind, COALESCE(event_at, 0), event_payload, trigger_ref,
+		          created_at, 0, 0, COALESCE(delivered_at, 0), 0
 	`, target, target))
 	if errors.Is(err, sql.ErrNoRows) {
 		return InboxItem{}, false, nil
@@ -593,15 +605,24 @@ func (s *Store) DismissInboxItem(ctx context.Context, id int64) error {
 
 func scanInboxItem(row interface{ Scan(...any) error }) (InboxItem, error) {
 	var item InboxItem
+	var event InboxEvent
+	var payload string
 	err := row.Scan(
 		&item.ID, &item.ParentID, &item.Target, &item.Source, &item.Text,
 		&item.Harness, &item.Model, &item.Effort, &item.Status, &item.Detail, &item.Report,
 		&item.SessionID, &item.ExecutionID, &item.WakeupHop,
+		&event.Kind, &event.OccurredAt, &payload, &event.TriggerRef,
 		&item.CreatedAt, &item.AcceptedAt, &item.LaunchedAt, &item.DeliveredAt,
 		&item.FinishedAt,
 	)
 	if err != nil {
 		return InboxItem{}, fmt.Errorf("read inbox item: %w", err)
+	}
+	if event.Kind != "" {
+		if payload != "" {
+			event.Payload = json.RawMessage(payload)
+		}
+		item.Event = &event
 	}
 	return item, nil
 }

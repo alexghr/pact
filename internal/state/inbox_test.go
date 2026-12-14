@@ -91,6 +91,11 @@ func TestManualInboxPersistsAndRetriesByKey(t *testing.T) {
 	if _, err := store.AddManualSignal(ctx, "A different content", "build-request"); err == nil {
 		t.Fatal("reused key accepted different input")
 	}
+	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
+		Target: InboxTargetHuman, Source: InboxSourceManual, Text: content, RequestKey: "build-request",
+	}); err == nil {
+		t.Fatal("reused key accepted a different recipient")
+	}
 	items, err := store.InboxItems(ctx, InboxFilter{})
 	if err != nil {
 		t.Fatal(err)
