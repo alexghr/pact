@@ -1772,7 +1772,7 @@ func TestInteractiveChiefTools(t *testing.T) {
 		t.Fatalf("fired wakeups = %+v, %v", fired, err)
 	}
 	if item, err := store.InboxItem(ctx, fired[0].FiredInboxID); err != nil ||
-		item.ParentID != 0 || item.Source != state.InboxSourceWakeup || item.Text != "follow up on release" {
+		item.ParentID != 0 || item.Source != state.InboxSourceEvent || item.Text != "follow up on release" {
 		t.Fatalf("interactive wakeup inbox item = %+v, %v", item, err)
 	}
 }
@@ -1925,16 +1925,6 @@ func TestChiefScheduledWakeupLifecycle(t *testing.T) {
 	if !foundDue {
 		t.Fatalf("due wakeup #%d fired while Chief was unconfigured (pending=%+v)", dueRes.ScheduledWakeup.ID, stillPending)
 	}
-
-	// 4. prepareTriage fails when a source=wakeup item has no matching wakeup row.
-	if _, _, err := scheduler.prepareTriage(ctx, cfg, state.InboxItem{
-		ID:     99999,
-		Target: state.InboxTargetChief,
-		Source: state.InboxSourceWakeup,
-		Text:   "orphan wakeup",
-	}); err == nil {
-		t.Fatal("expected prepareTriage to fail on missing wakeup row")
-	}
 }
 
 func TestInteractiveWatchWhenStaffRemovedBeforeLaunch(t *testing.T) {
@@ -1970,7 +1960,7 @@ func TestInteractiveWatchWhenStaffRemovedBeforeLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer triage.Close()
-	if !strings.Contains(opts.Prompt, "status=failed") || !strings.Contains(opts.Prompt, "not configured") {
+	if !strings.Contains(opts.Prompt, "Event: staff.ended") || !strings.Contains(opts.Prompt, `"status":"failed"`) || !strings.Contains(opts.Prompt, "not configured") {
 		t.Fatalf("missing failure details:\n%s", opts.Prompt)
 	}
 }
@@ -2039,12 +2029,12 @@ func TestChiefDispatchWatchAndStaffReport(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{"verify outcome", fmt.Sprintf("inbox #%d, target=bob, status=completed, session #%d", task.ID, run.ID), report} {
+		for _, want := range []string{"verify outcome", "Event: staff.ended", fmt.Sprintf(`"inboxId":%d`, task.ID), `"status":"completed"`, fmt.Sprintf(`"sessionId":%d`, run.ID), report} {
 			if !strings.Contains(opts.Prompt, want) {
 				t.Fatalf("missing %q in wakeup:\n%s", want, opts.Prompt)
 			}
 		}
-		if report == "" && strings.Contains(opts.Prompt, "Supplementary staff report") {
+		if report == "" && strings.Contains(opts.Prompt, `"report"`) {
 			t.Fatalf("unexpected report:\n%s", opts.Prompt)
 		}
 		item = next
@@ -2092,7 +2082,7 @@ func TestChiefPrepareTriageHopLimitAndLateWakeup(t *testing.T) {
 	}
 	defer handler.Close()
 
-	for _, want := range []string{"Source: wakeup", "hop 3/3, final hop", "late wakeup", "stale", "hop 3 check"} {
+	for _, want := range []string{"Source: event", "hop 3/3, final hop", "late wakeup", "stale", "hop 3 check"} {
 		if !strings.Contains(opts.Prompt, want) {
 			t.Fatalf("hop-3 prompt missing %q:\n%s", want, opts.Prompt)
 		}

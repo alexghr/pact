@@ -204,3 +204,110 @@ func TestUpgradeRetainsSessionBindingAndStorage(t *testing.T) {
 		t.Fatalf("upgrade lost resume resources: %+v, %v", resumed, err)
 	}
 }
+
+func TestUpgradeBackfillsFiredWakeupEvents(t *testing.T) {
+	ctx := t.Context()
+	store := storeBeforeMigration(t, "0028_")
+	queued, err := store.EnqueueChiefItems(ctx, []EnqueueInboxItem{{Target: "bob", Text: "ship it"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, ok, err := store.ClaimInbox(ctx, "bob")
+	if err != nil || !ok || task.ID != queued.ChildIDs[0] {
+		t.Fatalf("claim: %+v, %v, %v", task, ok, err)
+	}
+	run, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "pi"}, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartExecution(ctx, run.ExecutionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetStaffReport(ctx, task.ID, "Picked the stable API."); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, run.ExecutionID, Succeeded, 0, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	longDetail := strings.Repeat("é", maxStaffEndedDetailRunes+5)
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE inbox_items SET detail = ? WHERE id = ?;
+		INSERT INTO inbox_items(id, target, source, text, status, wakeup_hop, created_at)
+		VALUES (50, 'chief', 'wakeup', 'check in', 'completed', 1, 3),
+		       (51, 'chief', 'wakeup', 'review result', 'queued', 1, 4);
+		INSERT INTO chief_wakeups(id, kind, note, wake_at, watch_inbox_id, hop, status, fired_inbox_id, created_at, fired_at, cancelled_at)
+		VALUES (7, 'time', 'check in', 2000, NULL, 1, 'fired', 50, 1, 2001, NULL),
+		       (8, 'inbox_end', 'review result', NULL, ?, 1, 'fired', 51, 1, 9999999999999, NULL),
+		       (9, 'time', 'later', 5000, NULL, 1, 'pending', NULL, 1, NULL, NULL),
+		       (10, 'time', 'dropped', 6000, NULL, 1, 'cancelled', NULL, 1, NULL, 2);
+	`, longDetail, task.ID, task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.migrate(ctx, migrations); err != nil {
+		t.Fatal(err)
+	}
+
+	timer, err := store.InboxItem(ctx, 50)
+	if err != nil || timer.Event == nil || timer.Event.Kind != EventKindTimerDue || timer.Event.OccurredAt != 2000 ||
+		timer.Event.TriggerRef != "wakeup #7" || timer.Event.Payload != nil {
+		t.Fatalf("backfilled timer = %+v, %v", timer.Event, err)
+	}
+	finished, err := store.InboxItem(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch, err := store.InboxItem(ctx, 51)
+	if err != nil || watch.Event == nil || watch.Event.Kind != EventKindStaffEnded ||
+		watch.Event.OccurredAt != finished.FinishedAt || watch.Event.TriggerRef != "wakeup #8" {
+		t.Fatalf("backfilled watch = %+v, %v", watch.Event, err)
+	}
+	assertPayload(t, watch.Event.Payload, map[string]any{
+		"inboxId": float64(task.ID), "target": "bob", "status": "completed", "sessionId": float64(run.ID),
+		"detail": longDetail[:2*maxStaffEndedDetailRunes], "report": "Picked the stable API.",
+	})
+
+	wakeups, err := store.ChiefWakeups(ctx, WakeupFilter{})
+	if err != nil || len(wakeups) != 4 || wakeups[0].ID != 9 || wakeups[0].Status != WakeupStatusPending {
+		t.Fatalf("wakeups after upgrade = %+v, %v", wakeups, err)
+	}
+	for _, w := range wakeups[1:] {
+		switch w.ID {
+		case 7, 8:
+			if w.Status != WakeupStatusFired || w.FiredInboxID != map[int64]int64{7: 50, 8: 51}[w.ID] {
+				t.Fatalf("fired wakeup lost link: %+v", w)
+			}
+		case 10:
+			if w.Status != WakeupStatusCancelled {
+				t.Fatalf("cancelled wakeup changed: %+v", w)
+			}
+		}
+	}
+	fired, err := store.FireReadyWakeups(ctx, time.UnixMilli(5000))
+	if err != nil || len(fired) != 1 || fired[0].ID != 9 {
+		t.Fatalf("pending wakeup after upgrade = %+v, %v", fired, err)
+	}
+
+	// Upgraded and newly fired deliveries are events that keep their wakeup
+	// context and wait behind a newer operator item.
+	operator, err := store.AddManualSignal(ctx, "operator", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ item, wakeup int64 }{{operator, 0}, {51, 8}, {fired[0].FiredInboxID, 9}} {
+		claimed, ok, err := store.ClaimInbox(ctx, InboxTargetChief)
+		if err != nil || !ok || claimed.ID != want.item {
+			t.Fatalf("claim = (%+v, %v, %v), want item %d", claimed, ok, err, want.item)
+		}
+		w, linked, err := store.WakeupByFiredInboxID(ctx, claimed.ID)
+		if err != nil || linked != (want.wakeup != 0) || w.ID != want.wakeup {
+			t.Fatalf("wakeup for item %d = (%+v, %v, %v), want #%d", claimed.ID, w, linked, err, want.wakeup)
+		}
+		if want.wakeup != 0 && claimed.Source != InboxSourceEvent {
+			t.Fatalf("wakeup item %d source = %q, want event", claimed.ID, claimed.Source)
+		}
+		if err := store.FinishInboxItem(ctx, claimed.ID, InboxStatusCompleted, "done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

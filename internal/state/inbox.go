@@ -27,7 +27,6 @@ const (
 	InboxSourceManual InboxSource = "manual"
 	InboxSourceChief  InboxSource = "chief"
 	InboxSourceRetry  InboxSource = "retry"
-	InboxSourceWakeup InboxSource = "wakeup"
 	InboxSourceEvent  InboxSource = "event"
 
 	InboxStatusQueued      InboxStatus = "queued"
@@ -40,13 +39,13 @@ const (
 
 // InboxSources returns all valid inbox item sources in canonical order.
 func InboxSources() []InboxSource {
-	return []InboxSource{InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceWakeup, InboxSourceEvent}
+	return []InboxSource{InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceEvent}
 }
 
 // Valid reports whether s is a valid inbox item source.
 func (s InboxSource) Valid() bool {
 	switch s {
-	case InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceWakeup, InboxSourceEvent:
+	case InboxSourceManual, InboxSourceChief, InboxSourceRetry, InboxSourceEvent:
 		return true
 	default:
 		return false
@@ -62,8 +61,6 @@ func ParseInboxSource(raw string) (InboxSource, error) {
 		return InboxSourceChief, nil
 	case InboxSourceRetry:
 		return InboxSourceRetry, nil
-	case InboxSourceWakeup:
-		return InboxSourceWakeup, nil
 	case InboxSourceEvent:
 		return InboxSourceEvent, nil
 	default:
@@ -183,7 +180,7 @@ const nextInboxForTarget = `
 	    SELECT 1 FROM inbox_items r
 	    WHERE r.target = ? AND r.status = 'running'
 	  )
-	ORDER BY CASE WHEN i.source IN ('wakeup', 'event') THEN 1 ELSE 0 END, i.id LIMIT 1`
+	ORDER BY CASE WHEN i.source = 'event' THEN 1 ELSE 0 END, i.id LIMIT 1`
 
 // AddManualSignal commits a manual signal for the chief queue. An empty request
 // key creates a new submission even if identical text already exists.
@@ -273,8 +270,7 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 		if err != nil {
 			return EnqueueInboxItem{}, err
 		}
-		switch source {
-		case InboxSourceWakeup, InboxSourceEvent:
+		if source == InboxSourceEvent {
 			return EnqueueInboxItem{}, fmt.Errorf("inbox source %q is reserved for automated signals", source)
 		}
 		item.Source = source

@@ -1,8 +1,12 @@
 package state
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -89,7 +93,7 @@ func TestWakeupHopLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Chain hop 0 -> 1 -> 2 -> 3.
+	// Chain hop 0 -> 1 -> 2 -> 3, mixing timers with a staff watch.
 	var current InboxItem
 	for wantHop := 1; wantHop <= MaxWakeupHops; wantHop++ {
 		var ok bool
@@ -98,7 +102,7 @@ func TestWakeupHopLimit(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("hop %d ClaimInbox = (%+v, %v, %v)", wantHop, current, ok, err)
 		}
-		res, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		decision := ChiefDecision{
 			InboxID: current.ID,
 			Status:  InboxStatusCompleted,
 			Detail:  "scheduled follow-up",
@@ -107,14 +111,30 @@ func TestWakeupHopLimit(t *testing.T) {
 				Note:   "check progress",
 			},
 			Now: now,
-		})
+		}
+		watch := wantHop == 2
+		if watch {
+			decision.Children = []EnqueueInboxItem{{Target: "bob", Text: "check release"}}
+			decision.ScheduleWakeup = &WakeupSchedule{WatchChild: 1, Note: "review release"}
+		}
+		res, err := store.CommitChiefDecision(ctx, decision)
 		if err != nil || res.ScheduledWakeup == nil {
 			t.Fatalf("hop %d CommitChiefDecision = (%+v, %v)", wantHop, res, err)
 		}
 		if res.ScheduledWakeup.Hop != wantHop {
 			t.Fatalf("wakeup hop = %d, want %d", res.ScheduledWakeup.Hop, wantHop)
 		}
-		now = now.Add(5 * time.Minute)
+		if watch {
+			task, ok, err := store.ClaimInbox(ctx, "bob")
+			if err != nil || !ok {
+				t.Fatalf("claim watched task: %v, %v", ok, err)
+			}
+			if err := store.FinishInboxItem(ctx, task.ID, InboxStatusCompleted, "released"); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			now = now.Add(5 * time.Minute)
+		}
 		fired, err := store.FireReadyWakeups(ctx, now)
 		if err != nil || len(fired) != 1 {
 			t.Fatalf("hop %d FireReadyWakeups = (%+v, %v), want 1 fired", wantHop, fired, err)
@@ -123,8 +143,12 @@ func TestWakeupHopLimit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if item.Source != InboxSourceWakeup || item.WakeupHop != wantHop || item.ParentID != current.ID {
-			t.Fatalf("fired item = %+v, want source=wakeup hop=%d parent=%d", item, wantHop, current.ID)
+		wantKind := EventKindTimerDue
+		if watch {
+			wantKind = EventKindStaffEnded
+		}
+		if item.Source != InboxSourceEvent || item.WakeupHop != wantHop || item.ParentID != current.ID || item.Event == nil || item.Event.Kind != wantKind {
+			t.Fatalf("fired item = %+v, want source=event hop=%d parent=%d kind=%s", item, wantHop, current.ID, wantKind)
 		}
 	}
 
@@ -206,13 +230,13 @@ func TestWakeupFiringPriorityCancelAndCap(t *testing.T) {
 	store := openStore(t)
 	ctx := t.Context()
 
-	// Direct EnqueueInbox callers cannot spoof source=wakeup.
+	// Direct EnqueueInbox callers cannot spoof a wakeup's event source.
 	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
 		Target: InboxTargetChief,
-		Source: InboxSourceWakeup,
+		Source: InboxSourceEvent,
 		Text:   "spoofed wakeup",
 	}); err == nil {
-		t.Fatal("expected EnqueueInbox with source=wakeup to be rejected")
+		t.Fatal("expected EnqueueInbox with source=event to be rejected")
 	}
 
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
@@ -443,5 +467,119 @@ func TestChiefWakeupsOrderingAndLimit(t *testing.T) {
 	}
 	if len(firedList) != 1 || firedList[0].ID != firedNew.ID {
 		t.Fatalf("ChiefWakeups(fired, limit=1) = %+v, want only #%d", firedList, firedNew.ID)
+	}
+}
+
+func TestFiredWakeupsCarryEvents(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	store := openStore(t)
+	ctx := t.Context()
+	now := time.Now()
+
+	timer, err := store.ScheduleChiefWakeup(ctx, WakeupSchedule{Delay: 5 * time.Minute, Note: "check in"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watched, err := store.EnqueueChiefItems(ctx, []EnqueueInboxItem{{Target: "bob", Text: "ship it"}},
+		&WakeupSchedule{WatchChild: 1, Note: "review result"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dismissed, err := store.EnqueueChiefItems(ctx, []EnqueueInboxItem{{Target: "amy", Text: "obsolete"}},
+		&WakeupSchedule{WatchChild: 1, Note: "never launched"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	task, ok, err := store.ClaimInbox(ctx, "bob")
+	if err != nil || !ok {
+		t.Fatalf("claim: %v, %v", ok, err)
+	}
+	run, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "pi"}, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartExecution(ctx, run.ExecutionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetStaffReport(ctx, task.ID, "Picked the stable API."); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, run.ExecutionID, Succeeded, 0, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DismissInboxItem(ctx, dismissed.ChildIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	fireAt := now.Add(10 * time.Minute)
+	fired, err := store.FireReadyWakeups(ctx, fireAt)
+	if err != nil || len(fired) != 3 {
+		t.Fatalf("FireReadyWakeups = %+v, %v", fired, err)
+	}
+	events := map[int64]*InboxEvent{}
+	firedItems := map[int64]int64{}
+	for _, w := range fired {
+		firedItems[w.ID] = w.FiredInboxID
+		item, err := store.InboxItem(ctx, w.FiredInboxID)
+		if err != nil || item.Event == nil {
+			t.Fatalf("fired item #%d = %+v, %v", w.FiredInboxID, item, err)
+		}
+		if item.Event.TriggerRef != fmt.Sprintf("wakeup #%d", w.ID) {
+			t.Fatalf("trigger = %q for wakeup #%d", item.Event.TriggerRef, w.ID)
+		}
+		events[w.ID] = item.Event
+	}
+
+	if e := events[timer.ID]; e.Kind != EventKindTimerDue || e.OccurredAt != timer.WakeAt || e.Payload != nil {
+		t.Fatalf("timer event = %+v", e)
+	}
+
+	finished, err := store.InboxItem(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := events[watched.ScheduledWakeup.ID]
+	if e.Kind != EventKindStaffEnded || e.OccurredAt != finished.FinishedAt {
+		t.Fatalf("watch event = %+v, want finished at %d", e, finished.FinishedAt)
+	}
+	assertPayload(t, e.Payload, map[string]any{
+		"inboxId": float64(task.ID), "target": "bob", "status": "completed",
+		"sessionId": float64(run.ID), "report": "Picked the stable API.",
+	})
+
+	e = events[dismissed.ScheduledWakeup.ID]
+	if e.Kind != EventKindStaffEnded || e.OccurredAt != fireAt.UnixMilli() {
+		t.Fatalf("dismissed watch event = %+v", e)
+	}
+	assertPayload(t, e.Payload, map[string]any{
+		"inboxId": float64(dismissed.ChildIDs[0]), "target": "amy", "status": "dismissed",
+	})
+
+	// Resuming the watched session neither fires again nor rewrites the signal.
+	resumed, err := store.CreateExecution(ctx, run.ID, run.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartExecution(ctx, resumed); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishExecution(ctx, resumed, Failed, 1, "crashed", ""); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := store.FireReadyWakeups(ctx, fireAt.Add(time.Hour)); err != nil || len(again) != 0 {
+		t.Fatalf("fired again after resume: %+v, %v", again, err)
+	}
+	signal, err := store.InboxItem(ctx, firedItems[watched.ScheduledWakeup.ID])
+	if err != nil || !bytes.Equal(signal.Event.Payload, events[watched.ScheduledWakeup.ID].Payload) {
+		t.Fatalf("signal after resume = %+v, %v", signal.Event, err)
+	}
+}
+
+func assertPayload(t *testing.T, raw json.RawMessage, want map[string]any) {
+	t.Helper()
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil || !maps.Equal(got, want) {
+		t.Fatalf("payload = %s (%v), want %v", raw, err, want)
 	}
 }

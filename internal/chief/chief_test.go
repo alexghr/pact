@@ -1173,7 +1173,7 @@ func TestHandlerWakeupToolsAndPrompts(t *testing.T) {
 	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
 	onTime := UserPrompt(Signal{
 		ID:        9,
-		Source:    state.InboxSourceWakeup,
+		Source:    state.InboxSourceEvent,
 		Text:      "verify deploy",
 		CreatedAt: now.UnixMilli(),
 		ClaimedAt: now.Add(time.Minute).UnixMilli(),

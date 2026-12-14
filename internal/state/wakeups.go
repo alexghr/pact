@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -23,6 +24,10 @@ const (
 	WakeupStatusPending   WakeupStatus = "pending"
 	WakeupStatusFired     WakeupStatus = "fired"
 	WakeupStatusCancelled WakeupStatus = "cancelled"
+
+	// Event kinds recorded on the Chief item when a wakeup fires.
+	EventKindTimerDue   = "timer.due"
+	EventKindStaffEnded = "staff.ended"
 
 	MaxWakeupHops            = 3
 	MinWakeupDelay           = 5 * time.Minute
@@ -506,14 +511,17 @@ func (s *Store) FireReadyWakeups(ctx context.Context, now time.Time) ([]ChiefWak
 
 	fired := make([]ChiefWakeup, 0, len(due))
 	for _, w := range due {
-		var inboxID int64
-		err := tx.QueryRowContext(ctx, `
-			INSERT INTO inbox_items(
-				parent_id, target, source, text, request_key,
-				harness, model, effort, status, wakeup_hop, created_at
-			) VALUES (NULLIF(?, 0), ?, 'wakeup', ?, NULL, '', '', '', 'queued', ?, ?)
-			RETURNING id
-		`, w.SourceInboxID, InboxTargetChief, w.Note, w.Hop, nowMs).Scan(&inboxID)
+		event, err := wakeupEvent(ctx, tx, w, nowMs)
+		if err != nil {
+			return nil, err
+		}
+		inboxID, err := insertChiefSignal(ctx, tx, chiefSignalRow{
+			ParentID:  w.SourceInboxID,
+			Text:      w.Note,
+			Hop:       w.Hop,
+			Event:     event,
+			CreatedAt: nowMs,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("enqueue wakeup #%d inbox item: %w", w.ID, err)
 		}
@@ -535,6 +543,57 @@ func (s *Store) FireReadyWakeups(ctx context.Context, now time.Time) ([]ChiefWak
 		return nil, fmt.Errorf("commit fired chief wakeups: %w", err)
 	}
 	return fired, nil
+}
+
+// maxStaffEndedDetailRunes bounds the outcome detail copied into a
+// staff.ended payload. Migration 0028 applies the same bound.
+const maxStaffEndedDetailRunes = 1000
+
+// staffEndedPayload snapshots a watched task's outcome when its wakeup fires,
+// so a later resume or retry of the task cannot change what Chief receives.
+type staffEndedPayload struct {
+	InboxID   int64       `json:"inboxId"`
+	Target    string      `json:"target"`
+	Status    InboxStatus `json:"status"`
+	SessionID int64       `json:"sessionId,omitempty"`
+	Detail    string      `json:"detail,omitempty"`
+	Report    string      `json:"report,omitempty"`
+}
+
+// wakeupEvent describes why w fired. A timer occurs at its scheduled time; a
+// watch occurs when the watched run finished, or at firing for a task that
+// ended without a run.
+func wakeupEvent(ctx context.Context, tx *sql.Tx, w ChiefWakeup, nowMs int64) (InboxEvent, error) {
+	ref := fmt.Sprintf("wakeup #%d", w.ID)
+	switch w.Kind {
+	case WakeupKindTime:
+		return InboxEvent{Kind: EventKindTimerDue, OccurredAt: w.WakeAt, TriggerRef: ref}, nil
+	case WakeupKindInboxEnd:
+		var p staffEndedPayload
+		var finishedAt int64
+		err := tx.QueryRowContext(ctx, `
+			SELECT i.id, i.target, i.status, i.detail, i.report,
+			       COALESCE(x.session_id, 0), COALESCE(x.finished_at, 0)
+			FROM inbox_items i LEFT JOIN executions x ON x.id = i.execution_id
+			WHERE i.id = ?
+		`, w.WatchInboxID).Scan(&p.InboxID, &p.Target, &p.Status, &p.Detail, &p.Report, &p.SessionID, &finishedAt)
+		if err != nil {
+			return InboxEvent{}, fmt.Errorf("read watched inbox item %d: %w", w.WatchInboxID, err)
+		}
+		if runes := []rune(p.Detail); len(runes) > maxStaffEndedDetailRunes {
+			p.Detail = string(runes[:maxStaffEndedDetailRunes])
+		}
+		payload, err := json.Marshal(p)
+		if err != nil {
+			return InboxEvent{}, err
+		}
+		if finishedAt == 0 {
+			finishedAt = nowMs
+		}
+		return InboxEvent{Kind: EventKindStaffEnded, OccurredAt: finishedAt, Payload: payload, TriggerRef: ref}, nil
+	default:
+		return InboxEvent{}, fmt.Errorf("wakeup #%d has unknown kind %q", w.ID, w.Kind)
+	}
 }
 
 func scanChiefWakeup(row interface{ Scan(...any) error }) (ChiefWakeup, error) {

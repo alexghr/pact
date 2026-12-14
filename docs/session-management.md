@@ -131,15 +131,16 @@ settles so containers are removed and per-target queues advance promptly:
 1. **Chief scheduler (`target = "chief"`)**: When `chief` is configured in
    `config.yaml` (reloaded only when a due wakeup or claimable `chief` item
    exists), atomically fires ready `time` and `inbox_end` wakeups from `chief_wakeups`
-   into `queued` `chief` inbox items (`source = "wakeup"`, `wakeup_hop = hop`),
+   into `queued` `chief` inbox items (`source = "event"`, `wakeup_hop = hop`)
+   carrying a typed event (see below),
    claims the next `queued` `chief` item—`manual`, `chief` and `retry` items
-   ahead of `wakeup` and `event` items, oldest first within each tier—resolves `chief` defaults
+   ahead of `event` items, oldest first within each tier—resolves `chief` defaults
    (`cfg.Chief` with `defaultHarness` fallback) and item overrides, and launches
    a fresh Chief session on the persistent Chief workspace
    (`<workspaceRoot>/chief` by default, or `chief.workspace`). Each run receives
    the appended Chief system prompt (`--append-system-prompt` for Pi or combined
    `GEMINI.md` for Antigravity), the item text plus wakeup metadata (when
-   `source = "wakeup"`, flagging late wakeups claimed more than 1 minute after
+   `chief_wakeups.fired_inbox_id` links the item to a wakeup, flagging late wakeups claimed more than 1 minute after
    `wake_at`), live staff roster (when `staff` is configured), and recent inbox
    context, and a private `pact_chief` MCP server on `/harness/pact_chief`. The
    Chief may call read-only inspection tools any number of times before or after
@@ -273,12 +274,24 @@ settles so containers are removed and per-target queues advance promptly:
 parent item via `parent_id`. `pact inbox show --json ID` exposes `id`,
 `parentId`, `target`, `source`, `harness`, `model`, `effort`, `status`,
 `detail`, `sessionId`, `createdAt`, `acceptedAt`, `launchedAt`, `deliveredAt`,
-`event` (`kind`, `occurredAt`, `payload`, `triggerRef`) for automated signals,
+`event` (`kind`, `occurredAt`, `payload`, `triggerRef`) for fired wakeups,
 and additive `children` when child items exist. `get_inbox_item` exposes the
 payload as JSON text (`event.payloadJson`) to preserve numbers exactly.
 
+A firing wakeup records its event in the same transaction, with
+`triggerRef = "wakeup #<id>"`. A timer yields `timer.due` occurring at
+`wake_at`, without a payload. A watch yields `staff.ended` occurring when the
+watched run finished (or at firing, for a task that never launched) and a
+payload snapshot of the task outcome: `inboxId`, `target`, terminal `status`,
+plus `sessionId`, `detail` (first 1000 characters) and staff `report` when
+present. Resuming or retrying the task later does not change that snapshot.
+Migration `0028` backfills events for wakeups fired before it from the
+watched task's current outcome and moves their items from the retired
+`wakeup` source to `event`. Triage finds an item's wakeup through
+`chief_wakeups.fired_inbox_id`, not its source.
+
 The chief queue claims `manual`, `chief` and `retry` items
-before `wakeup` and `event` items, oldest first within each group.
+before `event` items, oldest first within each group.
 
 ## Detached idle shutdown
 

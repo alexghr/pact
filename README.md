@@ -161,7 +161,7 @@ chief:
 ```
 
 When `chief` is configured, the `chief` scheduler claims the next queued
-`chief` item (operator items first, then signals and wakeups, oldest first
+`chief` item (operator items first, then signals such as fired wakeups, oldest first
 within each group) and runs a fresh Chief session in a persistent workspace
 (`<workspaceRoot>/chief` by default, or `chief.workspace`) with a private
 `pact_chief` MCP server (`mcp.pact_chief` is reserved). On each turn, Chief may

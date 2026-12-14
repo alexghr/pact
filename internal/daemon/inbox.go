@@ -289,23 +289,12 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 	recent := recentInboxContext(ctx, s.store, s.log(), item.ID, recentInboxLimit)
 
 	var wakeupPtr *state.ChiefWakeup
-	var watched *state.InboxItem
-	if item.Source == state.InboxSourceWakeup {
-		wakeup, ok, err := s.store.WakeupByFiredInboxID(ctx, item.ID)
-		if err != nil {
-			return nil, session.Options{}, err
-		}
-		if !ok {
-			return nil, session.Options{}, fmt.Errorf("wakeup record for inbox item #%d not found", item.ID)
-		}
+	wakeup, ok, err := s.store.WakeupByFiredInboxID(ctx, item.ID)
+	if err != nil {
+		return nil, session.Options{}, err
+	}
+	if ok {
 		wakeupPtr = &wakeup
-		if wakeup.WatchInboxID != 0 {
-			task, err := s.store.InboxItem(ctx, wakeup.WatchInboxID)
-			if err != nil {
-				return nil, session.Options{}, err
-			}
-			watched = &task
-		}
 	}
 
 	maxDispatches := cfg.Chief.EffectiveMaxDispatchesPerTurn()
@@ -330,7 +319,6 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			CreatedAt: item.CreatedAt,
 			ClaimedAt: time.Now().UnixMilli(),
 			Wakeup:    wakeupPtr,
-			Watched:   watched,
 			Event:     item.Event,
 		}, roster, recent),
 		ExtraMCP:    map[string]http.Handler{chief.MCPServerName: handler},
