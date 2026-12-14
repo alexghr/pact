@@ -84,8 +84,12 @@ func manageEvents(ctx context.Context, args []string) (runErr error) {
 		Key:        key,
 		OccurredAt: occurred.UnixMilli(),
 		Payload:    json.RawMessage(payload),
-	})
+	}, cfg.Triggers)
 	if err != nil {
+		return err
+	}
+	if id == 0 {
+		_, err = fmt.Fprintf(os.Stderr, "ignored: no trigger for source %q matches this event\n", source)
 		return err
 	}
 	_, err = fmt.Fprintln(os.Stdout, id)

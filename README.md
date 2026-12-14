@@ -143,8 +143,9 @@ show items created since that time across all statuses. `dismiss ID` marks a
 ### Events
 
 Local scripts and other connectors report what happened with
-`pact events publish`. An event always becomes a signal for Chief, which
-decides whether to dismiss it, handle it, dispatch staff or ask the operator.
+`pact events publish`. An event becomes a signal for Chief, unless
+[triggers](#triggers) filter its source, and Chief decides whether to dismiss
+it, handle it, dispatch staff or ask the operator.
 It writes to Pact's state directly, so the daemon need not be running; queued
 events are triaged once it is.
 
@@ -184,6 +185,39 @@ Events have `source = "event"`, always target `chief` with Chief's default
 execution settings, and wait behind operator items in the `chief` queue. No
 target, execution setting or parent can be supplied, and payload fields never
 select one.
+
+#### Triggers
+
+To hear only about selected events from a noisy source, name them under
+`triggers` in `config.yaml`:
+
+```yaml
+triggers:
+  pactReviews:
+    source: private-forge
+    kind: review.changes_requested
+    match:
+      repository: ag/pact
+    note: Decide whether the review needs follow-up.
+```
+
+Once any trigger names a source, that source's events are queued for Chief only
+when a trigger matches. `publish` prints the item ID for a match; for a miss it
+prints nothing on stdout and reports the event as ignored on stderr. Events from
+sources without triggers are delivered as above. An event matches when its
+source and kind are equal and every `match` field equals the payload's
+top-level field of that name (string, integer or boolean; exact match, so
+`12` matches the number `12` but not the string `"12"` or `12.0`). Use strings
+for IDs beyond 64-bit integers. The signal text lists each matching trigger with its `note`, so
+overlapping triggers still yield one item. Trigger names use ASCII letters,
+digits, `-` or `_` (at most 32 characters); notes are at most 500 characters.
+Unknown fields and invalid values are rejected when the config loads.
+
+`publish` reads the config each time, so trigger edits apply to the next
+publish, whatever the event's `--occurred-at`. Already queued items are
+unaffected, and republishing a delivered event returns its original ID whatever
+the triggers are now. An ignored event leaves no record, so republishing it
+after a trigger change can deliver it.
 
 The daemon runs independent per-target schedulers (`chief` and configured
 `staff` targets, at most one running execution per target).

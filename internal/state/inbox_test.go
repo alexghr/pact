@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/alexghr/pact/internal/config"
 )
 
 func TestConcurrentFirstSubmissions(t *testing.T) {
@@ -882,6 +884,84 @@ func TestInboxItemBySessionAndLatestTerminalStaffItems(t *testing.T) {
 	}
 }
 
+func TestEventTriggersSelectEventsFromSubscribedSources(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "store.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	triggers := map[string]config.Trigger{
+		"pactReviews": {Source: "forge", Kind: "review.submitted", Match: map[string]any{"repository": "ag/pact"}},
+		"rejections": {Source: "forge", Kind: "review.submitted", Match: map[string]any{"approved": false},
+			Note: "Decide whether the review needs follow-up."},
+		"bigPull": {Source: "forge", Kind: "pull.opened", Match: map[string]any{"number": int64(9007199254740992)}},
+	}
+	var keys int
+	publish := func(kind, payload string, triggers map[string]config.Trigger) InboxItem {
+		t.Helper()
+		keys++
+		source := "forge"
+		if kind == "ci.failed" {
+			source = "home-ci"
+		}
+		id, err := store.PublishEvent(ctx, InboxEvent{
+			Kind: kind, Source: source, Key: fmt.Sprint("event-", keys), OccurredAt: 1765700000000, Payload: json.RawMessage(payload),
+		}, triggers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == 0 {
+			return InboxItem{}
+		}
+		item, err := store.InboxItem(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+
+	// Overlapping triggers yield one item that keeps each trigger's intent.
+	both := publish("review.submitted", `{"repository":"ag/pact","approved":false}`, triggers)
+	if both.ID == 0 || both.Text != "Trigger pactReviews\nTrigger rejections: Decide whether the review needs follow-up." ||
+		both.Event.TriggerRef != "trigger pactReviews (+1 more)" || both.WakeupHop != 0 || both.ParentID != 0 {
+		t.Fatalf("event matched by both triggers = %+v (event %+v)", both, both.Event)
+	}
+	one := publish("review.submitted", `{"repository":"ag/other","approved":false}`, triggers)
+	if one.Text != "Trigger rejections: Decide whether the review needs follow-up." || one.Event.TriggerRef != "trigger rejections" {
+		t.Fatalf("event matched by one trigger = %+v (event %+v)", one, one.Event)
+	}
+	// Integers compare exactly, beyond float64 precision.
+	if pull := publish("pull.opened", `{"number":9007199254740992}`, triggers); pull.ID == 0 {
+		t.Fatal("exact integer did not match")
+	}
+
+	// Other events from the subscribed source are ignored.
+	for _, ignored := range []InboxItem{
+		publish("review.submitted", `{"repository":"ag/other","approved":true}`, triggers),
+		publish("review.submitted", `{"repository":"ag/other"}`, triggers),
+		publish("review.submitted", `{"repo":"ag/pact"}`, triggers),
+		publish("pull.opened", `{"repository":"ag/pact"}`, triggers),
+		publish("pull.opened", `{"number":9007199254740993}`, triggers),
+		publish("pull.opened", `{"number":"9007199254740992"}`, triggers),
+	} {
+		if ignored.ID != 0 {
+			t.Fatalf("ignored event queued: %+v", ignored)
+		}
+	}
+	// A source without triggers keeps explicit delivery, whatever its numbers.
+	if explicit := publish("ci.failed", `{"job":"test","size":1e400}`, triggers); explicit.ID == 0 || explicit.Text != "" || explicit.Event.TriggerRef != "" {
+		t.Fatalf("explicit event = %+v", explicit)
+	}
+
+	// Triggers are read from config on each publish: once removed, the
+	// source's events are delivered explicitly.
+	if explicit := publish("review.submitted", `{"repository":"ag/other"}`, nil); explicit.ID == 0 || explicit.Text != "" {
+		t.Fatalf("event after removing triggers = %+v", explicit)
+	}
+}
+
 func TestPublishedEventsPersistDeduplicateAndYieldToOperator(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "store.sqlite")
@@ -899,7 +979,7 @@ func TestPublishedEventsPersistDeduplicateAndYieldToOperator(t *testing.T) {
 		OccurredAt: 1765700000000,
 		Payload:    json.RawMessage(`{"job": "test", "target": "bob", "hop": 3, "harness": "claude"}`),
 	}
-	eventID, err := store.PublishEvent(ctx, event)
+	eventID, err := store.PublishEvent(ctx, event, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -920,12 +1000,12 @@ func TestPublishedEventsPersistDeduplicateAndYieldToOperator(t *testing.T) {
 	republished := event
 	republished.OccurredAt += 60_000
 	republished.Payload = json.RawMessage(`{"job":"test","target":"bob","hop":3,"harness":"claude"}`)
-	if id, err := store.PublishEvent(ctx, republished); err != nil || id != eventID {
+	if id, err := store.PublishEvent(ctx, republished, nil); err != nil || id != eventID {
 		t.Fatalf("republish = (%d, %v), want (%d, nil)", id, err, eventID)
 	}
 	changed := event
 	changed.Payload = json.RawMessage(`{"job":"lint"}`)
-	if _, err := store.PublishEvent(ctx, changed); err == nil {
+	if _, err := store.PublishEvent(ctx, changed, nil); err == nil {
 		t.Fatal("reused event key accepted a different payload")
 	}
 
@@ -936,7 +1016,7 @@ func TestPublishedEventsPersistDeduplicateAndYieldToOperator(t *testing.T) {
 	otherSource.Source = "nightly"
 	var distinct []int64
 	for _, e := range []InboxEvent{nextRun, otherSource} {
-		id, err := store.PublishEvent(ctx, e)
+		id, err := store.PublishEvent(ctx, e, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1000,7 +1080,7 @@ func TestPublishedEventsPersistDeduplicateAndYieldToOperator(t *testing.T) {
 	} {
 		bad := valid
 		mutate(&bad)
-		if _, err := store.PublishEvent(ctx, bad); err == nil {
+		if _, err := store.PublishEvent(ctx, bad, nil); err == nil {
 			t.Errorf("%s: invalid event accepted", name)
 		}
 	}

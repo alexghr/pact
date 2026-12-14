@@ -3,15 +3,19 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/alexghr/pact/internal/harness"
 	"go.yaml.in/yaml/v4"
@@ -23,6 +27,7 @@ type HostConfig struct {
 	Permissions      harness.Permissions  `yaml:"permissions,omitempty"`
 	Chief            *Chief               `yaml:"chief,omitempty"`
 	Staff            map[string]Staff     `yaml:"staff,omitempty"`
+	Triggers         map[string]Trigger   `yaml:"triggers,omitempty"`
 	DatabasePath     string               `yaml:"databasePath,omitempty"`
 	WorkspaceRoot    string               `yaml:"workspaceRoot,omitempty"`
 	HarnessStateRoot string               `yaml:"harnessStateRoot,omitempty"`
@@ -71,6 +76,29 @@ type Staff struct {
 	Prompt      string              `yaml:"prompt,omitempty"`
 	Workspace   string              `yaml:"workspace,omitempty"`
 }
+
+// Trigger subscribes Chief to selected events published by one source. An
+// event matches when its source and kind are equal and each match field equals
+// the payload's top-level field of that name:
+//
+//	pactReviews:
+//	  source: private-forge
+//	  kind: review.changes_requested
+//	  match: {repository: ag/pact}
+//	  note: Decide whether the review needs follow-up.
+type Trigger struct {
+	Source string         `yaml:"source"`
+	Kind   string         `yaml:"kind"`
+	Match  map[string]any `yaml:"match,omitempty"`
+	Note   string         `yaml:"note,omitempty"`
+}
+
+const (
+	MaxTriggerNameLen   = 32
+	MaxTriggerNoteRunes = 500
+	// MaxEventNameLen bounds event kind and source names.
+	MaxEventNameLen = 64
+)
 
 type MCPServer struct {
 	URL       string            `yaml:"url"`
@@ -249,6 +277,14 @@ func Load(path string) (HostConfig, error) {
 		if member.Harness != "" && !member.Harness.Valid() {
 			return HostConfig{}, fmt.Errorf("invalid staff.%s.harness %q (expected agy or pi)", name, member.Harness)
 		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(cfg.Triggers)) {
+		trigger, err := validateTrigger(name, cfg.Triggers[name])
+		if err != nil {
+			return HostConfig{}, err
+		}
+		cfg.Triggers[name] = trigger
 	}
 
 	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" || cfg.HarnessStateRoot == "" || cfg.OAuthDir == "" {
@@ -475,6 +511,122 @@ func ValidateStaffName(name string) error {
 		return fmt.Errorf("staff name %q is reserved", name)
 	}
 	return nil
+}
+
+// validateTrigger checks a trigger and normalizes its match values.
+func validateTrigger(name string, trigger Trigger) (Trigger, error) {
+	if len(name) > MaxTriggerNameLen || !validTriggerName(name) {
+		return Trigger{}, fmt.Errorf("invalid trigger name %q (expected 1-%d ASCII letters, digits, '-' or '_', starting with letter or digit)", name, MaxTriggerNameLen)
+	}
+	if !ValidEventName(trigger.Source) {
+		return Trigger{}, fmt.Errorf("invalid triggers.%s.source %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", name, trigger.Source, MaxEventNameLen)
+	}
+	if !ValidEventName(trigger.Kind) {
+		return Trigger{}, fmt.Errorf("invalid triggers.%s.kind %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", name, trigger.Kind, MaxEventNameLen)
+	}
+
+	match, err := NormalizeMatch(trigger.Match)
+	if err != nil {
+		return Trigger{}, fmt.Errorf("triggers.%s.match: %w", name, err)
+	}
+	trigger.Match = match
+
+	trigger.Note = strings.TrimSpace(trigger.Note)
+	if !utf8.ValidString(trigger.Note) || utf8.RuneCountInString(trigger.Note) > MaxTriggerNoteRunes {
+		return Trigger{}, fmt.Errorf("triggers.%s.note must be UTF-8 of at most %d characters", name, MaxTriggerNoteRunes)
+	}
+	return trigger, nil
+}
+
+// NormalizeMatch checks payload match values and returns them as strings,
+// booleans or int64 integers. Integers compare exactly, so large IDs never
+// collide; fractional and non-finite numbers are rejected.
+func NormalizeMatch(match map[string]any) (map[string]any, error) {
+	out := make(map[string]any, len(match))
+	for field, value := range match {
+		if strings.TrimSpace(field) == "" {
+			return nil, errors.New("empty field name")
+		}
+		switch v := value.(type) {
+		case string, bool, int64:
+			out[field] = v
+		case int:
+			out[field] = int64(v)
+		case uint64:
+			if v > math.MaxInt64 {
+				return nil, fmt.Errorf("%s: integer out of range; use a string", field)
+			}
+			out[field] = int64(v)
+		case json.Number:
+			n, err := strconv.ParseInt(string(v), 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %s is not an integer in range; use a string", field, v)
+			}
+			out[field] = n
+		default:
+			return nil, fmt.Errorf("%s: must be a string, integer or boolean", field)
+		}
+	}
+	return out, nil
+}
+
+// MatchFields reports whether every normalized match value equals the payload
+// field of that name. Payload numbers must be decoded as json.Number; an
+// integer matches only a number written as that exact integer.
+func MatchFields(match, payload map[string]any) bool {
+	for field, want := range match {
+		got, ok := payload[field]
+		if !ok {
+			return false
+		}
+		switch want := want.(type) {
+		case int64:
+			number, isNumber := got.(json.Number)
+			if !isNumber {
+				return false
+			}
+			n, err := strconv.ParseInt(string(number), 10, 64)
+			if err != nil || n != want {
+				return false
+			}
+		default:
+			if got != want {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validTriggerName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && (i == 0 || (c != '-' && c != '_')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidEventName accepts event kind and source names such as "ci.failed" or
+// "home-ci".
+func ValidEventName(name string) bool {
+	if name == "" || len(name) > MaxEventNameLen {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case 'a' <= r && r <= 'z', '0' <= r && r <= '9':
+		case i > 0 && (r == '.' || r == '_' || r == '-'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func resolvePath(path, key string) (string, error) {

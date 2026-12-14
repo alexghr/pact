@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -694,6 +695,48 @@ permissions:
 			}
 			if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "invalid mcp server name") {
 				t.Fatalf("Load() for %q error = %v, want invalid mcp server name", bad, err)
+			}
+		}
+	})
+
+	t.Run("trigger match keeps integers exact", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		yaml := "triggers:\n  pulls:\n    source: forge\n    kind: pull.opened\n    match: {number: 9007199254740993, repository: ag/pact, draft: false}\n"
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		match := cfg.Triggers["pulls"].Match
+		if !MatchFields(match, map[string]any{"number": json.Number("9007199254740993"), "repository": "ag/pact", "draft": false}) ||
+			MatchFields(match, map[string]any{"number": json.Number("9007199254740992"), "repository": "ag/pact", "draft": false}) {
+			t.Fatalf("match = %#v", match)
+		}
+	})
+
+	t.Run("triggers reject unsupported definitions", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		for name, trigger := range map[string]string{
+			"unknown field": "source: forge\n    kind: review.submitted\n    target: bob",
+			"missing kind":  "source: forge",
+			"bad source":    "source: Forge\n    kind: review.submitted",
+			"nested match":  "source: forge\n    kind: review.submitted\n    match: {pull: {number: 1}}",
+			"list match":    "source: forge\n    kind: review.submitted\n    match: {labels: [bug]}",
+			"null match":    "source: forge\n    kind: review.submitted\n    match: {repository: null}",
+			"float match":   "source: forge\n    kind: review.submitted\n    match: {number: 1.5}",
+			"inf match":     "source: forge\n    kind: review.submitted\n    match: {number: .inf}",
+			"huge match":    "source: forge\n    kind: review.submitted\n    match: {number: 9223372036854775808}",
+			"long note":     "source: forge\n    kind: review.submitted\n    note: " + strings.Repeat("x", MaxTriggerNoteRunes+1),
+		} {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte("triggers:\n  reviews:\n    "+trigger+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Errorf("%s: Load() accepted the trigger", name)
 			}
 		}
 	})

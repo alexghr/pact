@@ -7,15 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/alexghr/pact/internal/config"
 )
 
 const (
-	MaxEventKindLen      = 64
-	MaxEventSourceLen    = 64
 	MaxEventKeyRunes     = 128
 	MaxEventPayloadBytes = 16 << 10
 	// MaxEventPayloadDepth bounds nesting so that indenting a payload for
@@ -42,8 +44,8 @@ type InboxEvent struct {
 // normalizeEvent validates event metadata and compacts its payload, which must
 // be a JSON object so connectors deliver named fields rather than free text.
 func normalizeEvent(event InboxEvent) (InboxEvent, error) {
-	if !validEventName(event.Kind, MaxEventKindLen) {
-		return InboxEvent{}, fmt.Errorf("invalid event kind %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", event.Kind, MaxEventKindLen)
+	if !config.ValidEventName(event.Kind) {
+		return InboxEvent{}, fmt.Errorf("invalid event kind %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", event.Kind, config.MaxEventNameLen)
 	}
 	if event.OccurredAt <= 0 {
 		return InboxEvent{}, errors.New("event occurrence time is required")
@@ -108,34 +110,24 @@ func (item InboxItem) DisplayText() string {
 	return item.Text
 }
 
-// validEventName accepts kind and source names such as "ci.failed" or "home-ci".
-func validEventName(name string, maxLen int) bool {
-	if name == "" || len(name) > maxLen {
-		return false
-	}
-	for i, r := range name {
-		switch {
-		case 'a' <= r && r <= 'z', '0' <= r && r <= '9':
-		case i > 0 && (r == '.' || r == '_' || r == '-'):
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 func validSingleLine(s string, maxRunes int) bool {
 	return utf8.ValidString(s) && utf8.RuneCountInString(s) <= maxRunes && !strings.ContainsFunc(s, unicode.IsControl)
 }
 
 // PublishEvent commits an event from an external connector as a signal for
-// Chief. The event's source and key identify it: publishing the same source
-// and key again returns the original ID, and reusing them for a different kind
-// or payload is an error. Nothing in the event selects a target, execution
-// settings or hop count.
-func (s *Store) PublishEvent(ctx context.Context, event InboxEvent) (int64, error) {
-	if !validEventName(event.Source, MaxEventSourceLen) {
-		return 0, fmt.Errorf("invalid event source %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", event.Source, MaxEventSourceLen)
+// Chief and returns its inbox ID. The event's source and key identify it:
+// publishing the same source and key again returns the original ID, whatever
+// the triggers are now, and reusing them for a different kind or payload is an
+// error. Nothing in the event selects a target, execution settings or hop
+// count.
+//
+// When any trigger names the event's source, the event is delivered only if
+// at least one trigger matches it, and PublishEvent returns 0 otherwise. The
+// signal's text lists every matching trigger with its note. Events from other
+// sources are explicit submissions and always delivered.
+func (s *Store) PublishEvent(ctx context.Context, event InboxEvent, triggers map[string]config.Trigger) (int64, error) {
+	if !config.ValidEventName(event.Source) {
+		return 0, fmt.Errorf("invalid event source %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", event.Source, config.MaxEventNameLen)
 	}
 	if event.Key == "" || strings.TrimSpace(event.Key) != event.Key || !validSingleLine(event.Key, MaxEventKeyRunes) {
 		return 0, fmt.Errorf("event key must be nonempty single-line UTF-8 of at most %d characters without surrounding spaces", MaxEventKeyRunes)
@@ -151,10 +143,36 @@ func (s *Store) PublishEvent(ctx context.Context, event InboxEvent) (int64, erro
 	}
 	defer tx.Rollback()
 
-	id, err := insertChiefSignal(ctx, tx, chiefSignalRow{
-		Event:     event,
-		CreatedAt: time.Now().UnixMilli(),
-	})
+	id, err := publishedEventID(ctx, tx, event)
+	if err != nil || id != 0 {
+		return id, err
+	}
+
+	matched, subscribed, err := matchTriggers(event, triggers)
+	if err != nil {
+		return 0, err
+	}
+	if subscribed && len(matched) == 0 {
+		return 0, nil
+	}
+	var text string
+	if len(matched) > 0 {
+		lines := make([]string, 0, len(matched))
+		for _, name := range matched {
+			line := "Trigger " + name
+			if note := triggers[name].Note; note != "" {
+				line += ": " + note
+			}
+			lines = append(lines, line)
+		}
+		text = strings.Join(lines, "\n")
+		event.TriggerRef = "trigger " + matched[0]
+		if len(matched) > 1 {
+			event.TriggerRef += fmt.Sprintf(" (+%d more)", len(matched)-1)
+		}
+	}
+
+	id, err = insertChiefSignal(ctx, tx, chiefSignalRow{Text: text, Event: event, CreatedAt: time.Now().UnixMilli()})
 	if err != nil {
 		return 0, err
 	}
@@ -162,6 +180,44 @@ func (s *Store) PublishEvent(ctx context.Context, event InboxEvent) (int64, erro
 		return 0, fmt.Errorf("commit event: %w", err)
 	}
 	return id, nil
+}
+
+// matchTriggers returns the sorted names of triggers that match the event, and
+// whether any trigger names its source.
+func matchTriggers(event InboxEvent, triggers map[string]config.Trigger) ([]string, bool, error) {
+	payload, err := decodePayloadFields(event.Payload)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var matched []string
+	subscribed := false
+	for _, name := range slices.Sorted(maps.Keys(triggers)) {
+		trigger := triggers[name]
+		if trigger.Source != event.Source {
+			continue
+		}
+		subscribed = true
+		if trigger.Kind == event.Kind && config.MatchFields(trigger.Match, payload) {
+			matched = append(matched, name)
+		}
+	}
+	return matched, subscribed, nil
+}
+
+// decodePayloadFields decodes a payload's top-level fields, keeping numbers
+// as json.Number so they compare exactly and never overflow.
+func decodePayloadFields(payload json.RawMessage) (map[string]any, error) {
+	var fields map[string]any
+	if len(payload) == 0 {
+		return fields, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.UseNumber()
+	if err := decoder.Decode(&fields); err != nil {
+		return nil, fmt.Errorf("decode event payload: %w", err)
+	}
+	return fields, nil
 }
 
 // chiefSignalRow is the internal form of an automated chief item. Hop is set
@@ -184,24 +240,28 @@ func insertChiefSignal(ctx context.Context, tx *sql.Tx, row chiefSignalRow) (int
 			parent_id, target, source, text, status, wakeup_hop, created_at,
 			event_kind, event_at, event_payload, trigger_ref, event_source, event_key
 		) VALUES (NULLIF(?, 0), ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(event_source, event_key) WHERE event_source != '' DO NOTHING
 		RETURNING id
 	`, row.ParentID, InboxTargetChief, InboxSourceEvent, row.Text, row.Hop, row.CreatedAt,
 		event.Kind, event.OccurredAt, string(event.Payload), event.TriggerRef, event.Source, event.Key).Scan(&id)
-	if err == nil {
-		return id, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
 		return 0, fmt.Errorf("enqueue chief signal: %w", err)
 	}
+	return id, nil
+}
 
-	// Redelivery: the identity already exists, so it must describe the same
-	// event. The first delivery's occurrence time is kept.
+// publishedEventID returns the inbox item already holding the event's source
+// and key, or 0. A redelivery must describe the same event; the first
+// delivery's occurrence time is kept.
+func publishedEventID(ctx context.Context, tx *sql.Tx, event InboxEvent) (int64, error) {
+	var id int64
 	var same bool
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT id, event_kind = ? AND event_payload = ?
 		FROM inbox_items WHERE event_source != '' AND event_source = ? AND event_key = ?
 	`, event.Kind, string(event.Payload), event.Source, event.Key).Scan(&id, &same)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
 	if err != nil {
 		return 0, fmt.Errorf("read event %s/%s: %w", event.Source, event.Key, err)
 	}

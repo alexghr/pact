@@ -287,6 +287,16 @@ columns `event_kind`, `event_at`, `event_payload` and `trigger_ref`;
 `(event_source, event_key)`, unique when `event_source` is nonempty and kept
 apart from the manual `request_key`; Pact's own events leave both empty.
 
+Operator triggers (`triggers` in `config.yaml`) live only in config; Pact
+stores no copy. `pact events publish` loads them and evaluates them in the
+same transaction as the insert. It first returns an existing item for the
+event's identity, so redelivery never depends on current triggers. Otherwise,
+if a trigger names the event's source, it inserts only when a trigger matches,
+with text `Trigger <name>[: <note>]` per match and
+`trigger_ref = "trigger <first> (+N more)"`. Ignored events leave no row. Triggers never apply to wakeup
+events, which keep their parent and hop; Chief's wakeups and watches live in
+`chief_wakeups` and cannot change triggers.
+
 A firing wakeup records its event in the same transaction, with
 `triggerRef = "wakeup #<id>"`. A timer yields `timer.due` occurring at
 `wake_at`, without a payload. A watch yields `staff.ended` occurring when the
