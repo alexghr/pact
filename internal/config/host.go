@@ -434,8 +434,8 @@ func applyProfileDefaults(overrideHarness harness.Name, model, effort string, pr
 // ValidateMCPName reports whether name is a valid, non-reserved MCP server
 // identifier (ASCII letters, digits, '-' or '_').
 func ValidateMCPName(name string) error {
-	if name == "pact_chief" {
-		return errors.New("mcp.pact_chief is reserved")
+	if name == "pact_chief" || name == "pact_staff" {
+		return fmt.Errorf("mcp.%s is reserved", name)
 	}
 	if name == "" {
 		return fmt.Errorf("invalid mcp server name %q (expected ASCII letters, digits, '-' or '_')", name)

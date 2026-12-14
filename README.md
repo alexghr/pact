@@ -237,6 +237,14 @@ Chief `dispatch` requires at least one configured staff member; when `staff` is
 omitted or empty, Chief can still handle items directly (`complete`), request
 human input (`needs_human_input`), or `dismiss` them.
 
+Chief can request a one-shot wakeup when a dispatched task ends by setting
+`watchNote` on that task. Staff inbox runs can optionally leave a short report
+about liberties taken or questions they resolved themselves. Inspect it with
+`pact inbox show ID` or filter on `report` in `pact inbox list -a --json`.
+Reports supplement PRs, issues, comments and interactive sessions. They only
+reach Chief on a requested wakeup. The private MCP name `pact_staff` is reserved.
+See [session management](docs/session-management.md) for details.
+
 Items interrupted by a daemon stop or crash become `interrupted` on restart.
 
 ## Sessions

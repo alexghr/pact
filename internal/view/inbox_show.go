@@ -50,6 +50,9 @@ func WriteInboxShow(out io.Writer, item state.InboxItem, children []state.InboxI
 		fmt.Fprintf(writer, "Session: %d\nLaunch confirmed: %t\nDelivery confirmed: %t\n",
 			item.SessionID, item.LaunchedAt != 0, item.DeliveredAt != 0)
 	}
+	if item.Report != "" {
+		writeShowField(writer, "Report", item.Report)
+	}
 	if item.Detail != "" {
 		writeShowField(writer, "Detail", item.Detail)
 	}

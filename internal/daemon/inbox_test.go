@@ -831,10 +831,10 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 		}
 
 		// Verify SystemPrompt and workspace option propagation directly.
-		optsCheck, err := staffSessionOptions(loadedCfg, state.InboxItem{ID: 7, Target: "bob", Text: "Ship fix"}, loadedCfg.Staff["bob"])
+		optsCheck, err := staffSessionOptions(loadedCfg, state.InboxItem{ID: 7, Target: "bob", Text: "Ship fix"}, loadedCfg.Staff["bob"], store)
 		if err != nil || optsCheck.Workspace != loadedCfg.Staff["bob"].Workspace ||
 			optsCheck.Backend != "pi" || optsCheck.Model != "gpt-5" || optsCheck.Effort != "high" ||
-			optsCheck.SystemPrompt != "Keep diffs minimal." || optsCheck.Prompt != "Ship fix" {
+			!strings.Contains(optsCheck.SystemPrompt, "Keep diffs minimal.") || optsCheck.Prompt != "Ship fix" {
 			t.Fatalf("staffSessionOptions = (%+v, %v)", optsCheck, err)
 		}
 
@@ -1767,7 +1767,7 @@ func TestInteractiveChiefTools(t *testing.T) {
 		t.Fatalf("immediately persisted wakeups = %+v, %v", wakeups, err)
 	}
 	call("cancel_wakeup", map[string]any{"id": wakeups[0].ID}, "Cancelled wakeup")
-	fired, err := store.FireDueTimeWakeups(ctx, time.UnixMilli(wakeups[1].WakeAt))
+	fired, err := store.FireReadyWakeups(ctx, time.UnixMilli(wakeups[1].WakeAt))
 	if err != nil || len(fired) != 1 || fired[0].ID != wakeups[1].ID {
 		t.Fatalf("fired wakeups = %+v, %v", fired, err)
 	}
@@ -1937,6 +1937,121 @@ func TestChiefScheduledWakeupLifecycle(t *testing.T) {
 	}
 }
 
+func TestInteractiveWatchWhenStaffRemovedBeforeLaunch(t *testing.T) {
+	ctx := t.Context()
+	path, cfg, store := newInboxTestEnv(t, &config.Chief{})
+	cfg.Staff = map[string]config.Staff{"bob": {}}
+	writeHostConfig(t, path, cfg)
+	scheduler := newTestInboxScheduler(cfg, store)
+	handler := chief.NewHandler(scheduler.chiefActions(ctx, cfg, state.InboxItem{}))
+	defer handler.Close()
+	body := postChiefToolDirect(handler, "dispatch", map[string]any{
+		"tasks": []map[string]any{{"staff": "bob", "brief": "review release", "watchNote": "verify release"}},
+	})
+	cfg.Staff = nil
+	writeHostConfig(t, path, cfg)
+	if !scheduler.drainQueuedStaff(ctx) {
+		t.Fatalf("no queued staff after dispatch: %s", body)
+	}
+	select {
+	case <-scheduler.wakeChief:
+	default:
+		t.Fatal("launch failure did not signal Chief")
+	}
+	if !scheduler.fireDueWakeups(ctx, time.Now()) {
+		t.Fatal("watch missed pre-launch failure")
+	}
+	item, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
+	if err != nil || !ok || item.ParentID != 0 || item.Text != "verify release" {
+		t.Fatalf("interactive wakeup = %+v, %v", item, err)
+	}
+	triage, opts, err := scheduler.prepareTriage(ctx, cfg, item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer triage.Close()
+	if !strings.Contains(opts.Prompt, "status=failed") || !strings.Contains(opts.Prompt, "not configured") {
+		t.Fatalf("missing failure details:\n%s", opts.Prompt)
+	}
+}
+
+func TestChiefDispatchWatchAndStaffReport(t *testing.T) {
+	ctx := t.Context()
+	path, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: t.TempDir()})
+	cfg.Staff = map[string]config.Staff{"bob": {Workspace: t.TempDir()}}
+	writeHostConfig(t, path, cfg)
+	scheduler := newTestInboxScheduler(cfg, store)
+	item := claimChiefInbox(t, ctx, store, "Prepare the release")
+	handler, _, err := scheduler.prepareTriage(ctx, cfg, item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for hop, report := range []string{"Chose the stable API over the beta.", ""} {
+		body := postChiefToolDirect(handler, "dispatch", map[string]any{
+			"tasks": []map[string]any{{"staff": "bob", "brief": "check release", "watchNote": "verify outcome"}},
+		})
+		handler.Close()
+		task, ok, err := store.ClaimInbox(ctx, "bob")
+		if err != nil || !ok {
+			t.Fatalf("claim after dispatch %s: %v, %v", body, ok, err)
+		}
+		run, err := store.CreateSession(ctx, state.Workspace{Path: cfg.Staff["bob"].Workspace, Status: "ready"}, state.Session{Backend: "pi"}, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.StartExecution(ctx, run.ExecutionID); err != nil {
+			t.Fatal(err)
+		}
+		opts, err := staffSessionOptions(cfg, task, cfg.Staff["bob"], store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		submit := func(text string) string {
+			return postChiefToolDirect(opts.ExtraMCP[chief.StaffMCPServerName], "submit_report", map[string]any{"report": text})
+		}
+		if report != "" {
+			for _, invalid := range []string{"  ", strings.Repeat("界", 281)} {
+				if body := submit(invalid); !strings.Contains(body, `"isError":true`) {
+					t.Fatalf("invalid report accepted: %s", body)
+				}
+			}
+			if body := submit(report); !strings.Contains(body, "Report saved") {
+				t.Fatal(body)
+			}
+		}
+		if scheduler.fireDueWakeups(ctx, time.Now()) {
+			t.Fatal("woke Chief before exit")
+		}
+		if err := store.FinishExecution(ctx, run.ExecutionID, state.Succeeded, 0, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if body := submit("late"); !strings.Contains(body, `"isError":true`) {
+			t.Fatalf("late report accepted: %s", body)
+		}
+		if !scheduler.fireDueWakeups(ctx, time.Now()) {
+			t.Fatal("no wakeup on exit")
+		}
+		next, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
+		if err != nil || !ok || next.WakeupHop != hop+1 || next.ParentID != item.ID {
+			t.Fatalf("wakeup = %+v, %v", next, err)
+		}
+		handler, opts, err = scheduler.prepareTriage(ctx, cfg, next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"verify outcome", fmt.Sprintf("inbox #%d, target=bob, status=completed, session #%d", task.ID, run.ID), report} {
+			if !strings.Contains(opts.Prompt, want) {
+				t.Fatalf("missing %q in wakeup:\n%s", want, opts.Prompt)
+			}
+		}
+		if report == "" && strings.Contains(opts.Prompt, "Supplementary staff report") {
+			t.Fatalf("unexpected report:\n%s", opts.Prompt)
+		}
+		item = next
+	}
+	handler.Close()
+}
+
 func TestChiefPrepareTriageHopLimitAndLateWakeup(t *testing.T) {
 	ctx := t.Context()
 	_, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: t.TempDir()})
@@ -1962,8 +2077,8 @@ func TestChiefPrepareTriageHopLimitAndLateWakeup(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("hop %d CommitChiefDecision: %v", hop, err)
 		}
-		if fired, err := store.FireDueTimeWakeups(ctx, wakeAt); err != nil || len(fired) != 1 {
-			t.Fatalf("hop %d FireDueTimeWakeups = (%+v, %v)", hop, fired, err)
+		if fired, err := store.FireReadyWakeups(ctx, wakeAt); err != nil || len(fired) != 1 {
+			t.Fatalf("hop %d FireReadyWakeups = (%+v, %v)", hop, fired, err)
 		}
 	}
 

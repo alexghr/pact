@@ -63,7 +63,7 @@ func (s *inboxScheduler) runChief(ctx context.Context) {
 
 func (s *inboxScheduler) chiefTick(ctx context.Context, now time.Time) bool {
 	log := s.log()
-	dueWakeup, err := s.store.HasDueTimeWakeup(ctx, now)
+	dueWakeup, err := s.store.HasReadyWakeup(ctx, now)
 	if err != nil && ctx.Err() == nil {
 		log.Error("chief wakeup query failed", "err", err)
 	}
@@ -120,7 +120,7 @@ func (s *inboxScheduler) claimChiefInbox(ctx context.Context, cfg config.HostCon
 }
 
 func (s *inboxScheduler) fireDueWakeups(ctx context.Context, now time.Time) bool {
-	fired, err := s.store.FireDueTimeWakeups(ctx, now)
+	fired, err := s.store.FireReadyWakeups(ctx, now)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.log().Error("chief wakeup fire failed", "err", err)
@@ -188,6 +188,7 @@ func (s *inboxScheduler) drainQueuedStaff(ctx context.Context) bool {
 			}
 			if ok {
 				finishStaffItem(ctx, s.store, log, target, item.ID, fmt.Errorf("staff %q is not configured", target))
+				signalWake(s.wakeChief)
 				progressed = true
 			}
 			continue
@@ -198,6 +199,7 @@ func (s *inboxScheduler) drainQueuedStaff(ctx context.Context) bool {
 			item, ok, claimErr := s.store.ClaimInbox(ctx, target)
 			if claimErr == nil && ok {
 				finishStaffItem(ctx, s.store, log, target, item.ID, fmt.Errorf("resolve staff.%s.workspace: %w", target, err))
+				signalWake(s.wakeChief)
 				progressed = true
 			}
 			continue
@@ -287,6 +289,7 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 	recent := recentInboxContext(ctx, s.store, s.log(), item.ID, recentInboxLimit)
 
 	var wakeupPtr *state.ChiefWakeup
+	var watched *state.InboxItem
 	if item.Source == state.InboxSourceWakeup {
 		wakeup, ok, err := s.store.WakeupByFiredInboxID(ctx, item.ID)
 		if err != nil {
@@ -296,6 +299,13 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			return nil, session.Options{}, fmt.Errorf("wakeup record for inbox item #%d not found", item.ID)
 		}
 		wakeupPtr = &wakeup
+		if wakeup.WatchInboxID != 0 {
+			task, err := s.store.InboxItem(ctx, wakeup.WatchInboxID)
+			if err != nil {
+				return nil, session.Options{}, err
+			}
+			watched = &task
+		}
 	}
 
 	maxDispatches := cfg.Chief.EffectiveMaxDispatchesPerTurn()
@@ -320,6 +330,7 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 			CreatedAt: item.CreatedAt,
 			ClaimedAt: time.Now().UnixMilli(),
 			Wakeup:    wakeupPtr,
+			Watched:   watched,
 		}, roster, recent),
 		ExtraMCP:    map[string]http.Handler{chief.MCPServerName: handler},
 		Permissions: new(cfg.ChiefPermissions()),
@@ -333,8 +344,7 @@ func (s *inboxScheduler) chiefActions(ctx context.Context, cfg config.HostConfig
 	interactive := item.ID == 0
 	record := func(callCtx context.Context, decision state.ChiefDecision) (state.ChiefDecisionResult, error) {
 		if interactive {
-			ids, err := s.store.EnqueueChiefItems(callCtx, decision.Children)
-			return state.ChiefDecisionResult{ChildIDs: ids}, err
+			return s.store.EnqueueChiefItems(callCtx, decision.Children, decision.ScheduleWakeup)
 		}
 		decision.InboxID = item.ID
 		decision.Now = time.Now()
@@ -582,13 +592,13 @@ func (s *inboxScheduler) chiefActions(ctx context.Context, cfg config.HostConfig
 }
 
 func logWakeupDecision(log *slog.Logger, inboxID int64, res state.ChiefDecisionResult) {
-	if res.ScheduledWakeup != nil {
-		log.Info("chief wakeup scheduled",
-			"inbox_id", inboxID,
-			"wakeup_id", res.ScheduledWakeup.ID,
-			"hop", res.ScheduledWakeup.Hop,
-			"wake_at", time.UnixMilli(res.ScheduledWakeup.WakeAt).UTC().Format(time.RFC3339),
-		)
+	if w := res.ScheduledWakeup; w != nil {
+		trigger := slog.Int64("watch_inbox_id", w.WatchInboxID)
+		if w.Kind == state.WakeupKindTime {
+			trigger = slog.String("wake_at", time.UnixMilli(w.WakeAt).UTC().Format(time.RFC3339))
+		}
+		log.Info("chief wakeup scheduled", "inbox_id", inboxID,
+			"wakeup_id", w.ID, "hop", w.Hop, "kind", w.Kind, trigger)
 	}
 	for _, cancelID := range res.CancelledWakeupIDs {
 		log.Info("chief wakeup cancelled", "inbox_id", inboxID, "wakeup_id", cancelID)
@@ -797,7 +807,8 @@ func finishUndecidedTriage(daemonCtx, triageCtx context.Context, store *state.St
 
 func (s *inboxScheduler) executeStaffItem(ctx context.Context, cfg config.HostConfig, item state.InboxItem, member config.Staff) {
 	defer signalWake(s.wakeStaff)
-	opts, err := staffSessionOptions(cfg, item, member)
+	defer signalWake(s.wakeChief)
+	opts, err := staffSessionOptions(cfg, item, member, s.store)
 	if err != nil {
 		finishStaffItem(ctx, s.store, s.log(), item.Target, item.ID, err)
 		return
@@ -815,7 +826,7 @@ func (s *inboxScheduler) executeStaffItem(ctx context.Context, cfg config.HostCo
 	finishStaffItem(ctx, s.store, s.log(), item.Target, item.ID, runErr)
 }
 
-func staffSessionOptions(cfg config.HostConfig, item state.InboxItem, member config.Staff) (session.Options, error) {
+func staffSessionOptions(cfg config.HostConfig, item state.InboxItem, member config.Staff, store *state.Store) (session.Options, error) {
 	backend, model, effort, err := cfg.ResolveTargetSettings(item.Target, item.Harness, item.Model, item.Effort)
 	if err != nil {
 		return session.Options{}, err
@@ -828,7 +839,8 @@ func staffSessionOptions(cfg config.HostConfig, item state.InboxItem, member con
 		Backend:      backend,
 		Model:        model,
 		Effort:       effort,
-		SystemPrompt: strings.TrimSpace(member.Prompt),
+		SystemPrompt: strings.TrimSpace(member.Prompt + "\n\n" + chief.StaffReportGuidance),
+		ExtraMCP:     map[string]http.Handler{chief.StaffMCPServerName: chief.NewStaffHandler(store, item.ID)},
 		Prompt:       item.Text,
 		ConfigPath:   cfg.Path,
 	}, nil

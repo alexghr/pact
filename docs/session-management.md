@@ -130,7 +130,7 @@ settles so containers are removed and per-target queues advance promptly:
 
 1. **Chief scheduler (`target = "chief"`)**: When `chief` is configured in
    `config.yaml` (reloaded only when a due wakeup or claimable `chief` item
-   exists), atomically fires due one-shot `time` wakeups from `chief_wakeups`
+   exists), atomically fires ready `time` and `inbox_end` wakeups from `chief_wakeups`
    into `queued` `chief` inbox items (`source = "wakeup"`, `wakeup_hop = hop`),
    claims the next `queued` `chief` item—prioritizing non-`wakeup` items ahead
    of `wakeup` items, oldest first within each tier—resolves `chief` defaults
@@ -144,7 +144,7 @@ settles so containers are removed and per-target queues advance promptly:
    context, and a private `pact_chief` MCP server on `/harness/pact_chief`. The
    Chief may call read-only inspection tools any number of times before or after
    committing (while the triage handler is open), may stage at most one wakeup
-   (`schedule_wakeup`, omitted at the final hop) and pending wakeup
+   (`schedule_wakeup` or dispatch `watchNote`, both omitted at the final hop) and pending wakeup
    cancellations (`cancel_wakeup`) before its triage decision, and commits at
    most one write decision (persisting staged wakeup changes in the same
    transaction and dropping them if no decision commits):
@@ -168,7 +168,7 @@ settles so containers are removed and per-target queues advance promptly:
      `detail`, metadata) and its direct `children` summaries.
    - `list_wakeups` (optional `status` in `pending|fired|cancelled`, default
      `pending`, and optional `limit` in `1..50`, default `20`): returns matching
-     `chief_wakeups` rows (pending wakeups earliest-first, non-pending wakeups
+     `chief_wakeups` rows (pending watches then timers earliest-first, non-pending wakeups
      newest-first).
    - `schedule_wakeup` (either relative `delay` in `5m..7d` or future RFC3339
      timestamp `at` in `5m..7d` from now, plus required `note` <= 140
@@ -196,12 +196,24 @@ settles so containers are removed and per-target queues advance promptly:
      optional `target = "human"` `[note]`/`[question]` items, `parent_id =
      chiefItem.ID`, `source = "chief"`) via `CommitChiefDecision`, wakes the
      staff scheduler post-commit, and returns all created child IDs so Chief can
-     record them in desk notes. Example `dispatch` arguments:
+     record them in desk notes.
+
+     To wake on completion, set `watchNote` (1–140 characters) on one task
+     instead of scheduling a timer. This also works in interactive dispatch.
+     The one-shot `inbox_end` watch is saved with the task and shares the
+     pending and hop limits with timers. Use `list_wakeups` to find its
+     `watchInboxId` and `cancel_wakeup` with the wakeup ID to cancel.
+     Chief receives the note, task ID, target, terminal status, session ID
+     if launched, bounded detail and any staff report. Failure before launch,
+     interruption and dismissal also count. An unconfirmed stop waits for
+     recovery; resuming the session cannot fire the watch again.
+
+     Example `dispatch` arguments:
 
      ```json
      {
        "tasks": [
-         {"staff": "bob", "brief": "Fix the auth token refresh race.", "effort": "high"},
+         {"staff": "bob", "brief": "Fix the auth token refresh race.", "effort": "high", "watchNote": "Check the fix before merging."},
          {"staff": "lexy", "brief": "Add regression tests for auth token refresh."}
        ],
        "humanMessages": [
@@ -247,6 +259,14 @@ settles so containers are removed and per-target queues advance promptly:
    session) continues to work and any live or `stopUnconfirmed` session pauses
    inbox dispatch (and surfaces as busy in Chief's staff roster) until stopped
    and confirmed.
+
+   Staff inbox runs expose a private `pact_staff.submit_report` tool.
+   At the end of the run, use it **only** for liberties taken during
+   development or questions you answered yourself. Keep `report` tweet-sized
+   (1–280 characters). It is optional, not a routine summary. Keep human
+   communication in PRs, issues, comments and interactive sessions.
+   The latest submission replaces any earlier one for that run. It neither
+   ends the session nor requests a wakeup.
 
 `pact inbox dismiss ID` transitions a `queued` item to `dismissed`.
 `pact inbox add --parent ID` (or `--reply ID`) links a new item to an existing

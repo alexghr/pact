@@ -130,6 +130,7 @@ type InboxItem struct {
 	Effort      string       `json:"effort,omitempty"`
 	Status      InboxStatus  `json:"status"`
 	Detail      string       `json:"detail,omitempty"`
+	Report      string       `json:"report,omitempty"`
 	SessionID   int64        `json:"sessionId,omitempty"`
 	ExecutionID int64        `json:"-"`
 	WakeupHop   int          `json:"wakeupHop,omitempty"`
@@ -161,7 +162,7 @@ type EnqueueInboxItem struct {
 
 const inboxQuery = `
 	SELECT i.id, COALESCE(i.parent_id, 0), i.target, i.source, i.text,
-	       i.harness, i.model, i.effort, i.status, i.detail,
+	       i.harness, i.model, i.effort, i.status, i.detail, i.report,
 	       COALESCE(x.session_id, 0), COALESCE(i.execution_id, 0), i.wakeup_hop,
 	       i.created_at, COALESCE(x.created_at, 0), COALESCE(x.started_at, 0), COALESCE(i.delivered_at, 0),
 	       COALESCE(x.finished_at, 0)
@@ -495,7 +496,7 @@ func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool,
 		UPDATE inbox_items SET status = 'running'
 		WHERE id = (`+nextInboxForTarget+`)
 		RETURNING id, COALESCE(parent_id, 0), target, source, text,
-		          harness, model, effort, status, detail,
+		          harness, model, effort, status, detail, report,
 		          0, COALESCE(execution_id, 0), wakeup_hop, created_at, 0, 0, COALESCE(delivered_at, 0), 0
 	`, target, target))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -505,6 +506,23 @@ func (s *Store) ClaimInbox(ctx context.Context, target string) (InboxItem, bool,
 		return InboxItem{}, false, fmt.Errorf("claim inbox item for %s: %w", target, err)
 	}
 	return item, true, nil
+}
+
+// SetStaffReport saves a supplementary note without completing the run.
+func (s *Store) SetStaffReport(ctx context.Context, id int64, report string) error {
+	report = strings.TrimSpace(report)
+	if report == "" || !utf8.ValidString(report) || utf8.RuneCountInString(report) > 280 {
+		return errors.New("report must contain 1 to 280 characters")
+	}
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE inbox_items SET report = ?
+		WHERE id = ? AND target NOT IN ('chief', 'human') AND status = 'running'
+		  AND EXISTS (
+		    SELECT 1 FROM executions x
+		    WHERE x.id = inbox_items.execution_id AND x.status = 'running'
+		  )
+	`, report, id)
+	return recordUpdate(result, err)
 }
 
 // FinishInboxItem transitions a running inbox item to a terminal status.
@@ -577,7 +595,7 @@ func scanInboxItem(row interface{ Scan(...any) error }) (InboxItem, error) {
 	var item InboxItem
 	err := row.Scan(
 		&item.ID, &item.ParentID, &item.Target, &item.Source, &item.Text,
-		&item.Harness, &item.Model, &item.Effort, &item.Status, &item.Detail,
+		&item.Harness, &item.Model, &item.Effort, &item.Status, &item.Detail, &item.Report,
 		&item.SessionID, &item.ExecutionID, &item.WakeupHop,
 		&item.CreatedAt, &item.AcceptedAt, &item.LaunchedAt, &item.DeliveredAt,
 		&item.FinishedAt,

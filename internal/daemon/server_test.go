@@ -169,7 +169,7 @@ staff:
 				t.Fatal(err)
 			}
 			check(manual.Permissions)
-			inbox, err := staffSessionOptions(profiles, state.InboxItem{Target: tc.name}, profiles.Staff[tc.name])
+			inbox, err := staffSessionOptions(profiles, state.InboxItem{Target: tc.name}, profiles.Staff[tc.name], store)
 			if err != nil {
 				t.Fatal(err)
 			}

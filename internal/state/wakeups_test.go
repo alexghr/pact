@@ -115,9 +115,9 @@ func TestWakeupHopLimit(t *testing.T) {
 			t.Fatalf("wakeup hop = %d, want %d", res.ScheduledWakeup.Hop, wantHop)
 		}
 		now = now.Add(5 * time.Minute)
-		fired, err := store.FireDueTimeWakeups(ctx, now)
+		fired, err := store.FireReadyWakeups(ctx, now)
 		if err != nil || len(fired) != 1 {
-			t.Fatalf("hop %d FireDueTimeWakeups = (%+v, %v), want 1 fired", wantHop, fired, err)
+			t.Fatalf("hop %d FireReadyWakeups = (%+v, %v), want 1 fired", wantHop, fired, err)
 		}
 		item, err := store.InboxItem(ctx, fired[0].FiredInboxID)
 		if err != nil {
@@ -145,9 +145,59 @@ func TestWakeupHopLimit(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected hop 3 wakeup scheduling to be rejected")
 	}
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: hop3.ID, Status: InboxStatusCompleted, Now: now,
+		Children:       []EnqueueInboxItem{{Target: "bob", Text: "check release"}},
+		ScheduleWakeup: &WakeupSchedule{WatchChild: 1, Note: "watch hop 4"},
+	}); err == nil {
+		t.Fatal("staff watch bypassed hop limit")
+	}
+	if children, err := store.InboxChildren(ctx, hop3.ID); err != nil || len(children) != 0 {
+		t.Fatalf("rejected watch dispatched children: %+v, %v", children, err)
+	}
 	stillRunning, err := store.InboxItem(ctx, hop3.ID)
 	if err != nil || stillRunning.Status != InboxStatusRunning {
 		t.Fatalf("hop 3 item after rejected commit = (%+v, %v), want running", stillRunning, err)
+	}
+}
+
+func TestInteractiveWatchWaitsForConfirmedStop(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	store := openStore(t)
+	ctx := t.Context()
+	res, err := store.EnqueueChiefItems(ctx, []EnqueueInboxItem{
+		{Target: "amy", Text: "unwatched"},
+		{Target: "bob", Text: "watched"},
+	}, &WakeupSchedule{WatchChild: 2, Note: "review result"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DismissInboxItem(ctx, res.ChildIDs[0]); err != nil {
+		t.Fatal(err)
+	}
+	task, ok, err := store.ClaimInbox(ctx, "bob")
+	if err != nil || !ok {
+		t.Fatalf("claim: %v, %v", ok, err)
+	}
+	run, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Status: "ready"}, Session{Backend: "pi"}, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecoverExecution(ctx, run.ExecutionID, false, "possibly running"); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := store.HasReadyWakeup(ctx, time.Now()); err != nil || ready {
+		t.Fatalf("ready before confirmed stop: %v, %v", ready, err)
+	}
+	if err := store.RecoverExecution(ctx, run.ExecutionID, true, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	fired, err := store.FireReadyWakeups(ctx, time.Now())
+	if err != nil || len(fired) != 1 || fired[0].WatchInboxID != task.ID || fired[0].Hop != 1 || fired[0].SourceInboxID != 0 {
+		t.Fatalf("recovered watch: %+v, %v", fired, err)
+	}
+	if again, err := store.FireReadyWakeups(ctx, time.Now()); err != nil || len(again) != 0 {
+		t.Fatalf("repeated fire: %+v, %v", again, err)
 	}
 }
 
@@ -238,17 +288,17 @@ func TestWakeupFiringPriorityCancelAndCap(t *testing.T) {
 	}
 
 	// Not due yet.
-	if fired, err := store.FireDueTimeWakeups(ctx, now.Add(4*time.Minute)); err != nil || len(fired) != 0 {
-		t.Fatalf("early FireDueTimeWakeups = (%+v, %v), want none", fired, err)
+	if fired, err := store.FireReadyWakeups(ctx, now.Add(4*time.Minute)); err != nil || len(fired) != 0 {
+		t.Fatalf("early FireReadyWakeups = (%+v, %v), want none", fired, err)
 	}
 
 	// Due wakeup fires once; cancelled w2 never fires.
-	fired, err := store.FireDueTimeWakeups(ctx, now.Add(15*time.Minute))
+	fired, err := store.FireReadyWakeups(ctx, now.Add(15*time.Minute))
 	if err != nil || len(fired) != 1 || fired[0].ID != w1.ID {
-		t.Fatalf("FireDueTimeWakeups = (%+v, %v), want only wakeup #%d", fired, err, w1.ID)
+		t.Fatalf("FireReadyWakeups = (%+v, %v), want only wakeup #%d", fired, err, w1.ID)
 	}
-	if again, err := store.FireDueTimeWakeups(ctx, now.Add(20*time.Minute)); err != nil || len(again) != 0 {
-		t.Fatalf("repeat FireDueTimeWakeups = (%+v, %v), want none", again, err)
+	if again, err := store.FireReadyWakeups(ctx, now.Add(20*time.Minute)); err != nil || len(again) != 0 {
+		t.Fatalf("repeat FireReadyWakeups = (%+v, %v), want none", again, err)
 	}
 
 	// Manual chief signal queued after a fired wakeup is claimed first.
@@ -347,7 +397,7 @@ func TestChiefWakeupsOrderingAndLimit(t *testing.T) {
 	pendingLate := schedule(now.Add(2*time.Hour), "pending late")
 	pendingEarly := schedule(now.Add(time.Hour), "pending early")
 
-	if _, err := store.FireDueTimeWakeups(ctx, now.Add(6*time.Minute)); err != nil {
+	if _, err := store.FireReadyWakeups(ctx, now.Add(6*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	// Cancel cancelledMid via a committed decision at now+10m.
@@ -367,7 +417,7 @@ func TestChiefWakeupsOrderingAndLimit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.FireDueTimeWakeups(ctx, now.Add(16*time.Minute)); err != nil {
+	if _, err := store.FireReadyWakeups(ctx, now.Add(16*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 

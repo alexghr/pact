@@ -4,14 +4,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
-	"testing/fstest"
 	"time"
 )
 
@@ -273,34 +271,8 @@ func TestInboxTargetQueuesAndCompetingClaims(t *testing.T) {
 
 func TestUpgradeMigratesInboxToTargetModel(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "upgrade.sqlite")
-	db, err := sql.Open("sqlite3", path+"?_foreign_keys=on")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	store := &Store{db: db, path: path}
-	old := fstest.MapFS{}
-	names, err := fs.Glob(migrations, "migrations/[0-9]*.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range names {
-		if name >= "migrations/0021_" {
-			continue
-		}
-		data, err := fs.ReadFile(migrations, name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		old[name] = &fstest.MapFile{Data: data}
-	}
-	if err := store.migrate(ctx, old); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = db.ExecContext(ctx, `
+	store := storeBeforeMigration(t, "0021_")
+	_, err := store.db.ExecContext(ctx, `
 		INSERT INTO workspaces(id, path, owner, created_at, managed, status) VALUES(1, ?, 'operator', 1, 1, 'ready');
 		INSERT INTO sessions(id, workspace_id, storage_key, state_volume, owner, backend, created_at, title)
 			VALUES(7, 1, 'k', 'v', 'operator', 'pi', 1, 'Worker');

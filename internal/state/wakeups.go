@@ -17,7 +17,8 @@ type WakeupKind string
 type WakeupStatus string
 
 const (
-	WakeupKindTime WakeupKind = "time"
+	WakeupKindTime     WakeupKind = "time"
+	WakeupKindInboxEnd WakeupKind = "inbox_end"
 
 	WakeupStatusPending   WakeupStatus = "pending"
 	WakeupStatusFired     WakeupStatus = "fired"
@@ -55,7 +56,8 @@ type ChiefWakeup struct {
 	SourceInboxID int64        `json:"sourceInboxId,omitempty"`
 	Kind          WakeupKind   `json:"kind"`
 	Note          string       `json:"note"`
-	WakeAt        int64        `json:"wakeAt"`
+	WakeAt        int64        `json:"wakeAt,omitempty"`
+	WatchInboxID  int64        `json:"watchInboxId,omitempty"`
 	Hop           int          `json:"hop"`
 	Status        WakeupStatus `json:"status"`
 	FiredInboxID  int64        `json:"firedInboxId,omitempty"`
@@ -70,13 +72,13 @@ type WakeupFilter struct {
 	Limit  int
 }
 
-// WakeupSchedule describes a validated one-shot time wakeup to persist when a
-// Chief triage decision commits. Exactly one of Delay or WakeAt must be set:
-// Delay is anchored to commit time; WakeAt is checked against commit time.
+// WakeupSchedule selects one trigger: a delay from commit, an absolute time,
+// or the end of a staff task in this dispatch.
 type WakeupSchedule struct {
-	Delay  time.Duration
-	WakeAt time.Time
-	Note   string
+	WatchChild int // one-based index in ChiefDecision.Children
+	Delay      time.Duration
+	WakeAt     time.Time
+	Note       string
 }
 
 // ChiefDecision describes the atomic state transition for a Chief triage turn:
@@ -192,13 +194,13 @@ func ValidateWakeupNote(raw string) (string, error) {
 }
 
 const wakeupSelectColumns = `
-	id, COALESCE(source_inbox_id, 0), kind, note, wake_at,
+	id, COALESCE(source_inbox_id, 0), kind, note, COALESCE(wake_at, 0), COALESCE(watch_inbox_id, 0),
 	hop, status, COALESCE(fired_inbox_id, 0),
 	created_at, COALESCE(fired_at, 0), COALESCE(cancelled_at, 0)`
 
 // CommitChiefDecision atomically finishes a running Chief inbox item, enqueues
 // any child items, cancels any staged pending wakeups, and persists an optional
-// one-shot time wakeup in a single transaction.
+// one-shot wakeup in a single transaction.
 func (s *Store) CommitChiefDecision(ctx context.Context, decision ChiefDecision) (ChiefDecisionResult, error) {
 	if decision.InboxID < 1 {
 		return ChiefDecisionResult{}, errors.New("inbox item ID must be positive")
@@ -212,9 +214,8 @@ func (s *Store) CommitChiefDecision(ctx context.Context, decision ChiefDecision)
 }
 
 // EnqueueChiefItems atomically queues a batch from an interactive Chief, with no parent.
-func (s *Store) EnqueueChiefItems(ctx context.Context, items []EnqueueInboxItem) ([]int64, error) {
-	res, err := s.applyChiefActions(ctx, ChiefDecision{Children: items, Now: time.Now()})
-	return res.ChildIDs, err
+func (s *Store) EnqueueChiefItems(ctx context.Context, items []EnqueueInboxItem, schedule *WakeupSchedule) (ChiefDecisionResult, error) {
+	return s.applyChiefActions(ctx, ChiefDecision{Children: items, ScheduleWakeup: schedule, Now: time.Now()})
 }
 
 func (s *Store) ScheduleChiefWakeup(ctx context.Context, schedule WakeupSchedule, now time.Time) (ChiefWakeup, error) {
@@ -252,24 +253,33 @@ func (s *Store) applyChiefActions(ctx context.Context, decision ChiefDecision) (
 			return ChiefDecisionResult{}, errors.New("wakeup ID must be positive")
 		}
 	}
-	var scheduledWakeAt time.Time
-	if decision.ScheduleWakeup != nil {
-		if decision.ScheduleWakeup.Note == "" {
-			return ChiefDecisionResult{}, errors.New("wakeup note must not be empty")
+	var wakeAt *int64
+	kind := WakeupKindTime
+	if sched := decision.ScheduleWakeup; sched != nil {
+		if _, err := ValidateWakeupNote(sched.Note); err != nil {
+			return ChiefDecisionResult{}, err
 		}
 		switch {
-		case decision.ScheduleWakeup.Delay > 0:
-			if err := ValidateWakeupDelay(decision.ScheduleWakeup.Delay); err != nil {
+		case sched.WatchChild != 0:
+			if sched.WatchChild < 1 || sched.WatchChild > len(normalized) || normalized[sched.WatchChild-1].Target == InboxTargetHuman {
+				return ChiefDecisionResult{}, errors.New("watch must select a dispatched staff task")
+			}
+			if sched.Delay != 0 || !sched.WakeAt.IsZero() {
+				return ChiefDecisionResult{}, errors.New("cannot combine a staff watch with a time wakeup")
+			}
+			kind = WakeupKindInboxEnd
+		case sched.Delay != 0 && sched.WakeAt.IsZero():
+			if err := ValidateWakeupDelay(sched.Delay); err != nil {
 				return ChiefDecisionResult{}, err
 			}
-			scheduledWakeAt = decision.Now.Add(decision.ScheduleWakeup.Delay).UTC()
-		case !decision.ScheduleWakeup.WakeAt.IsZero():
-			if err := ValidateWakeupDelay(decision.ScheduleWakeup.WakeAt.Sub(decision.Now)); err != nil {
+			wakeAt = new(decision.Now.Add(sched.Delay).UnixMilli())
+		case sched.Delay == 0 && !sched.WakeAt.IsZero():
+			if err := ValidateWakeupDelay(sched.WakeAt.Sub(decision.Now)); err != nil {
 				return ChiefDecisionResult{}, err
 			}
-			scheduledWakeAt = decision.ScheduleWakeup.WakeAt.UTC()
+			wakeAt = new(sched.WakeAt.UnixMilli())
 		default:
-			return ChiefDecisionResult{}, errors.New("wakeup delay or time must be set")
+			return ChiefDecisionResult{}, errors.New("specify a wakeup delay or time")
 		}
 	}
 
@@ -355,12 +365,16 @@ func (s *Store) applyChiefActions(ctx context.Context, decision ChiefDecision) (
 			return ChiefDecisionResult{}, fmt.Errorf("pending wakeup limit reached (%d); cancel an existing wakeup before scheduling another", DefaultMaxPendingWakeups)
 		}
 
+		var watchID *int64
+		if kind == WakeupKindInboxEnd {
+			watchID = &out.ChildIDs[decision.ScheduleWakeup.WatchChild-1]
+		}
 		w, err := scanChiefWakeup(tx.QueryRowContext(ctx, `
 			INSERT INTO chief_wakeups(
-				source_inbox_id, kind, note, wake_at, hop, status, created_at
-			) VALUES (NULLIF(?, 0), 'time', ?, ?, ?, 'pending', ?)
+				source_inbox_id, kind, note, wake_at, watch_inbox_id, hop, status, created_at
+			) VALUES (NULLIF(?, 0), ?, ?, ?, ?, ?, 'pending', ?)
 			RETURNING `+wakeupSelectColumns,
-			decision.InboxID, decision.ScheduleWakeup.Note, scheduledWakeAt.UnixMilli(), sourceHop+1, nowMs,
+			decision.InboxID, kind, strings.TrimSpace(decision.ScheduleWakeup.Note), wakeAt, watchID, sourceHop+1, nowMs,
 		))
 		if err != nil {
 			return ChiefDecisionResult{}, fmt.Errorf("insert chief wakeup: %w", err)
@@ -430,29 +444,27 @@ func (s *Store) WakeupByFiredInboxID(ctx context.Context, inboxID int64) (ChiefW
 	return w, true, nil
 }
 
-// HasDueTimeWakeup reports whether at least one pending time wakeup is due at
-// or before now.
-func (s *Store) HasDueTimeWakeup(ctx context.Context, now time.Time) (bool, error) {
-	var hasDue bool
-	err := s.db.QueryRowContext(ctx, `
-		SELECT EXISTS(
-			SELECT 1
-			FROM chief_wakeups
-			WHERE status = 'pending'
-			  AND kind = 'time'
-			  AND wake_at <= ?
-		)
-	`, now.UnixMilli()).Scan(&hasDue)
-	return hasDue, err
+// Unconfirmed stops leave the inbox item running until recovery confirms
+// the exit. A launch failure or dismissal can be terminal without a session.
+const readyWakeup = `status = 'pending' AND (
+	wake_at <= ? OR EXISTS (
+		SELECT 1 FROM inbox_items i
+		WHERE i.id = chief_wakeups.watch_inbox_id
+		  AND i.status IN ('completed', 'failed', 'interrupted', 'dismissed')
+	)
+)`
+
+func (s *Store) HasReadyWakeup(ctx context.Context, now time.Time) (bool, error) {
+	var ready bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM chief_wakeups WHERE "+readyWakeup+")", now.UnixMilli()).Scan(&ready)
+	return ready, err
 }
 
-// FireDueTimeWakeups atomically fires all pending time wakeups whose wake_at is
-// at or before now. Each fired wakeup enqueues one chief inbox item with
-// source='wakeup' and wakeup_hop=hop.
-func (s *Store) FireDueTimeWakeups(ctx context.Context, now time.Time) ([]ChiefWakeup, error) {
+// FireReadyWakeups atomically enqueues one Chief inbox item per ready wakeup.
+func (s *Store) FireReadyWakeups(ctx context.Context, now time.Time) ([]ChiefWakeup, error) {
 	// Avoid taking SQLite's writer lock on idle scheduler ticks. Eligibility is
 	// rechecked inside the transaction below.
-	hasDue, err := s.HasDueTimeWakeup(ctx, now)
+	hasDue, err := s.HasReadyWakeup(ctx, now)
 	if err != nil || !hasDue {
 		return nil, err
 	}
@@ -467,7 +479,7 @@ func (s *Store) FireDueTimeWakeups(ctx context.Context, now time.Time) ([]ChiefW
 	rows, err := tx.QueryContext(ctx, `
 		SELECT `+wakeupSelectColumns+`
 		FROM chief_wakeups
-		WHERE status = 'pending' AND kind = 'time' AND wake_at <= ?
+		WHERE `+readyWakeup+`
 		ORDER BY wake_at ASC, id ASC
 	`, nowMs)
 	if err != nil {
@@ -528,7 +540,7 @@ func (s *Store) FireDueTimeWakeups(ctx context.Context, now time.Time) ([]ChiefW
 func scanChiefWakeup(row interface{ Scan(...any) error }) (ChiefWakeup, error) {
 	var w ChiefWakeup
 	err := row.Scan(
-		&w.ID, &w.SourceInboxID, &w.Kind, &w.Note, &w.WakeAt,
+		&w.ID, &w.SourceInboxID, &w.Kind, &w.Note, &w.WakeAt, &w.WatchInboxID,
 		&w.Hop, &w.Status, &w.FiredInboxID,
 		&w.CreatedAt, &w.FiredAt, &w.CancelledAt,
 	)

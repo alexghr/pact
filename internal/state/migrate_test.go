@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func openStore(t *testing.T) *Store {
@@ -115,21 +116,25 @@ func TestMigrationChangedAfterApplying(t *testing.T) {
 	}
 }
 
-func TestUpgradeRetainsSessionBindingAndStorage(t *testing.T) {
+func storeBeforeMigration(t *testing.T, before string) *Store {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "old.db")
 	db, err := sql.Open("sqlite3", path+"?_foreign_keys=on")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	store := &Store{db: db, path: path}
 	old := fstest.MapFS{}
-	names, err := fs.Glob(migrations, "migrations/000*.sql")
+	names, err := fs.Glob(migrations, "migrations/[0-9]*.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range names {
-		data, err := fs.ReadFile(migrations, name)
+		if name >= "migrations/"+before {
+			break
+		}
+		data, err := migrations.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,8 +143,30 @@ func TestUpgradeRetainsSessionBindingAndStorage(t *testing.T) {
 	if err := store.migrate(t.Context(), old); err != nil {
 		t.Fatal(err)
 	}
+	return store
+}
+
+func TestUpgradeRetainsInteractiveTimeWakeup(t *testing.T) {
+	ctx := t.Context()
+	store := storeBeforeMigration(t, "0026_")
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO chief_wakeups(id, kind, note, wake_at, hop, created_at)
+		VALUES(42, 'time', 'review release', 1000, 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.migrate(ctx, migrations); err != nil {
+		t.Fatal(err)
+	}
+	fired, err := store.FireReadyWakeups(ctx, time.UnixMilli(1000))
+	if err != nil || len(fired) != 1 || fired[0].ID != 42 || fired[0].Note != "review release" || fired[0].SourceInboxID != 0 {
+		t.Fatalf("upgraded wakeup = %+v, %v", fired, err)
+	}
+}
+
+func TestUpgradeRetainsSessionBindingAndStorage(t *testing.T) {
+	store := storeBeforeMigration(t, "0010_")
 	workspace := t.TempDir()
-	_, err = db.Exec(`
+	_, err := store.db.Exec(`
         INSERT INTO shared_storage(singleton,volume,provisioned) VALUES(1,'pact-nix-existing',1);
         INSERT INTO workspaces(id,path,owner,created_at) VALUES(1,?,'operator',1);
         INSERT INTO environments(id,workspace_id,state_volume,nix_volume,created_at,provisioned)
