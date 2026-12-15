@@ -1,0 +1,498 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json",
+  "title": "Pact Host Configuration",
+  "description": "Host configuration for Pact (~/.config/pact/config.yaml or $XDG_CONFIG_HOME/pact/config.yaml). All top-level fields are optional.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI or file path for editor validation and autocompletion. Ignored by Pact at runtime.",
+      "examples": ["https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json"]
+    },
+    "defaultHarness": {
+      "description": "Default agent harness used when a session, Chief, or staff profile does not specify one.",
+      "default": "pi",
+      "allOf": [{ "$ref": "#/definitions/harness" }]
+    },
+    "databasePath": {
+      "type": "string",
+      "description": "Path to Pact's SQLite catalogue database. Defaults to $XDG_STATE_HOME/pact/store.sqlite (or ~/.local/state/pact/store.sqlite). Relative paths resolve against the config directory; ~/ expands to the host user's home. Must not be inside workspaceRoot. Restart the daemon to change.",
+      "examples": ["~/.local/state/pact/store.sqlite"]
+    },
+    "workspaceRoot": {
+      "type": "string",
+      "description": "Directory where Pact allocates managed session, Chief, and staff workspaces. Defaults to $XDG_STATE_HOME/pact/workspaces (or ~/.local/state/pact/workspaces). Relative paths resolve against the config directory; ~/ expands to the host user's home. Must not contain databasePath, harnessStateRoot, oauthDir, or the config file/directory. Restart the daemon to change.",
+      "examples": ["~/.local/state/pact/workspaces"]
+    },
+    "harnessStateRoot": {
+      "type": "string",
+      "description": "Host-only root directory for harness credentials and onboarding state (such as <harnessStateRoot>/agy and <harnessStateRoot>/claude). Defaults to $XDG_STATE_HOME/pact/harness (or ~/.local/state/pact/harness). Relative paths resolve against the config directory; ~/ expands to the host user's home. Must not be inside workspaceRoot. Restart the daemon to change.",
+      "examples": ["~/.local/state/pact/harness"]
+    },
+    "oauthDir": {
+      "type": "string",
+      "description": "Host-only directory storing OAuth grants (<name>.json) for OAuth-authenticated MCP servers. Defaults to $XDG_STATE_HOME/pact/mcp-oauth (or ~/.local/state/pact/mcp-oauth). Relative paths resolve against the config directory; ~/ expands to the host user's home. Must not be inside workspaceRoot or any mounted workspace.",
+      "examples": ["~/.local/state/pact/mcp-oauth"]
+    },
+    "git": { "$ref": "#/definitions/git" },
+    "mcp": {
+      "type": "object",
+      "description": "Named Streamable HTTP MCP servers bridged from the host to containers. Keys must use ASCII letters, digits, '-' or '_'; 'pact_chief' and 'pact_staff' are reserved. Connection and auth settings live here; tool access is controlled under permissions.mcp.allow.",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+$",
+        "not": { "enum": ["pact_chief", "pact_staff"] }
+      },
+      "additionalProperties": { "$ref": "#/definitions/mcpServer" }
+    },
+    "permissions": {
+      "description": "Top-level MCP tool access and interactive confirmation rules. Applies to ephemeral sessions and acts as the default inherited by chief and staff profiles.",
+      "allOf": [{ "$ref": "#/definitions/permissions" }]
+    },
+    "chief": { "$ref": "#/definitions/chief" },
+    "staff": {
+      "type": "object",
+      "description": "Named persistent staff profiles that Chief can dispatch tasks to and operators can target with --staff NAME or pact inbox add --target NAME. Names must start with an ASCII letter or digit, contain only ASCII letters, digits, '-' or '_', be unique case-insensitively, and not be 'chief' or 'human'.",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+        "not": { "pattern": "^([Cc][Hh][Ii][Ee][Ff]|[Hh][Uu][Mm][Aa][Nn])$" }
+      },
+      "additionalProperties": { "$ref": "#/definitions/staff" }
+    },
+    "triggers": {
+      "type": "object",
+      "description": "Operator triggers that route selected published events or recurring daily schedules to Chief. Keys must be 1–32 ASCII letters, digits, '-' or '_', starting with a letter or digit.",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 32,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+      },
+      "additionalProperties": { "$ref": "#/definitions/trigger" }
+    }
+  },
+  "definitions": {
+    "harness": {
+      "title": "Harness",
+      "description": "Supported agent harness: \"pi\" (Pi), \"agy\" (Antigravity CLI), or \"claude\" (Claude Code).",
+      "type": "string",
+      "enum": ["pi", "agy", "claude"]
+    },
+    "effort": {
+      "title": "Reasoning effort",
+      "description": "Harness-native reasoning effort level (Pi --thinking, agy/Claude --effort). Availability depends on the harness and model; omit to use the harness default.",
+      "anyOf": [
+        { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+        { "type": "string" }
+      ],
+      "examples": ["low", "medium", "high"]
+    },
+    "regexList": {
+      "title": "Go regular expression list",
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "pattern": "\\S" }
+    },
+    "git": {
+      "title": "Git broker configuration",
+      "description": "Host-brokered Git signing identity, SSH private key, and allowed SSH remotes. Private keys stay on the host; edits take effect on the next Git operation without restarting Pact.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Git author and committer name used for commits and signed tags. Must not contain line breaks or angle brackets (< or >). Required when sshKey is configured.",
+          "examples": ["Pact Agent"]
+        },
+        "email": {
+          "type": "string",
+          "description": "Git author and committer email used for commits and signed tags. Must not contain line breaks or angle brackets (< or >). Required when sshKey is configured.",
+          "examples": ["agent@example.com"]
+        },
+        "sshKey": {
+          "type": "string",
+          "description": "Path to an unencrypted OpenSSH private key kept on the host for Git signing and SSH transport. Relative paths resolve against the config directory; ~/ expands to the host user's home.",
+          "examples": ["~/.ssh/pact_ed25519"]
+        },
+        "knownHosts": {
+          "type": "string",
+          "description": "Path to the OpenSSH known_hosts file used for strict host-key verification. Defaults to ~/.ssh/known_hosts. Relative paths resolve against the config directory; ~/ expands to the host user's home.",
+          "examples": ["~/.ssh/known_hosts"]
+        },
+        "allowedRemotes": {
+          "type": "array",
+          "description": "Deny-by-default list of SSH Git remote URLs (ssh://user@host[:port]/repo or user@host:repo) the broker may fetch from and push to. Use the exact spelling Git uses, including user, optional port, and leading slash (a single trailing .git is optional when matching). An empty list permits signing only.",
+          "items": {
+            "type": "string",
+            "pattern": "^(ssh://[^@\\s]+@[^/\\s]+/.+|[^@:\\s]+@[^:\\s]+:.+)$"
+          },
+          "examples": [
+            ["ssh://forgejo@forge.example.com/team/project", "git@github.com:team/library.git"]
+          ]
+        }
+      },
+      "if": {
+        "required": ["sshKey"],
+        "properties": { "sshKey": { "type": "string", "minLength": 1 } }
+      },
+      "then": {
+        "required": ["name", "email"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "email": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "mcpServer": {
+      "title": "MCP server",
+      "description": "Streamable HTTP MCP server bridged through the host. Authentication selects oauth, token, or tokenFile in that order; omitting all three sends requests without an Authorization header.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https?://.+",
+          "description": "Complete Streamable HTTP MCP endpoint URL (http:// or https://). OAuth requires HTTPS (except on loopback).",
+          "examples": ["http://127.0.0.1:3000/mcp", "https://mcp.linear.app/mcp"]
+        },
+        "token": {
+          "type": "string",
+          "description": "Literal bearer token sent in the Authorization header when oauth is not set. Takes precedence over tokenFile. Surrounding whitespace is trimmed and line breaks are rejected."
+        },
+        "tokenFile": {
+          "type": "string",
+          "description": "Path to a host file containing a bearer token, reread on every request to support token rotation. Used when oauth and token are unset. Relative paths resolve against the config directory; ~/ expands to the host user's home.",
+          "examples": ["forgejo-token"]
+        },
+        "oauth": { "$ref": "#/definitions/mcpOAuth" },
+        "headers": {
+          "type": "object",
+          "description": "Static HTTP headers added to every upstream request. Keys must be valid header names without whitespace or colons and cannot set Authorization. Values must not contain line breaks.",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^:\\r\\n \\t]+$",
+            "not": { "pattern": "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$" }
+          },
+          "additionalProperties": { "type": "string", "pattern": "^[^\\r\\n]*$" },
+          "examples": [{ "X-MCP-Toolsets": "default,actions" }]
+        }
+      }
+    },
+    "mcpOAuth": {
+      "title": "MCP OAuth configuration",
+      "description": "Host-side OAuth 2.1 (authorization code + PKCE) settings for an MCP server. Use {} for Dynamic Client Registration with default settings, then run 'pact mcp login <name>' on the host.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "clientId": {
+          "type": "string",
+          "description": "Pre-registered OAuth client ID. Omit to use Dynamic Client Registration (RFC 7591). Changing this requires running 'pact mcp login' again."
+        },
+        "clientSecret": {
+          "type": "string",
+          "description": "Literal OAuth client secret. Requires clientId and is mutually exclusive with clientSecretFile."
+        },
+        "clientSecretFile": {
+          "type": "string",
+          "description": "Path to a host file containing the OAuth client secret, read dynamically on login and refresh. Requires clientId and is mutually exclusive with clientSecret. Relative paths resolve against the config directory; ~/ expands to the host user's home.",
+          "examples": ["example-secret"]
+        },
+        "callbackPort": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 8766,
+          "description": "Port used in the http://127.0.0.1:<port>/callback redirect URI during 'pact mcp login' (0 uses default 8766). No local HTTP listener is opened."
+        },
+        "scopes": {
+          "type": "array",
+          "description": "OAuth scopes to request, overriding scopes discovered from the server. Changing this requires running 'pact mcp login' again.",
+          "items": { "type": "string", "minLength": 1 },
+          "examples": [["read"]]
+        },
+        "clientInfo": { "$ref": "#/definitions/mcpClientInfo" }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": ["clientSecret", "clientSecretFile"],
+            "properties": {
+              "clientSecret": { "type": "string", "minLength": 1 },
+              "clientSecretFile": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
+              { "required": ["clientSecret"], "properties": { "clientSecret": { "type": "string", "minLength": 1 } } },
+              { "required": ["clientSecretFile"], "properties": { "clientSecretFile": { "type": "string", "minLength": 1 } } }
+            ]
+          },
+          "then": {
+            "required": ["clientId"],
+            "properties": { "clientId": { "type": "string", "minLength": 1 } }
+          }
+        }
+      ]
+    },
+    "mcpClientInfo": {
+      "title": "MCP client info",
+      "description": "Client identity metadata sent during OAuth Dynamic Client Registration and MCP initialize discovery probes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "pact",
+          "description": "Client name sent to the MCP server and OAuth registration endpoint."
+        },
+        "version": {
+          "type": "string",
+          "description": "Client version sent during MCP initialize discovery probes. Defaults to the Pact launcher version (or \"1\" when unset).",
+          "examples": ["1.0.0"]
+        }
+      }
+    },
+    "permissions": {
+      "title": "Permissions",
+      "description": "MCP tool allowlists (host-enforced, deny-by-default) and interactive confirmation prompts (harness-enforced, best-effort).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mcp": { "$ref": "#/definitions/mcpPermissions" },
+        "commands": { "$ref": "#/definitions/commandPermissions" }
+      }
+    },
+    "mcpPermissions": {
+      "title": "MCP permissions",
+      "description": "Per-server Go regular expression rules for MCP tools.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "object",
+          "description": "Host-enforced, deny-by-default map of MCP server names to Go regular expressions matched case-sensitively against upstream tool names (anchor with ^ and $ to match whole names). Omitted servers or [] are not exposed to the agent. In chief or staff overrides, omit to inherit or set {} to deny all MCP servers.",
+          "propertyNames": { "type": "string", "minLength": 1, "pattern": "^[^/ \\t\\r\\n]+$" },
+          "additionalProperties": { "$ref": "#/definitions/regexList" },
+          "examples": [{ "forgejo": ["^(get|list)_.*$"] }]
+        },
+        "ask": {
+          "type": "object",
+          "description": "Best-effort harness-enforced confirmation prompts mapping MCP server names to Go regular expressions matched against upstream tool names. In chief or staff overrides, omit to inherit or set {} to clear.",
+          "propertyNames": { "type": "string", "minLength": 1, "pattern": "^[^/ \\t\\r\\n]+$" },
+          "additionalProperties": { "$ref": "#/definitions/regexList" },
+          "examples": [{ "linear": ["^create_"] }]
+        }
+      }
+    },
+    "commandPermissions": {
+      "title": "Command permissions",
+      "description": "Best-effort interactive confirmation rules for agent shell commands.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ask": {
+          "description": "Go regular expressions matched against raw agent shell command lines to prompt for confirmation. In chief or staff overrides, omit to inherit or set [] to clear.",
+          "allOf": [{ "$ref": "#/definitions/regexList" }],
+          "examples": [["\\bgit\\b.*\\bpush\\b"]]
+        }
+      }
+    },
+    "chief": {
+      "title": "Chief of Staff profile",
+      "description": "Enables Chief of Staff inbox triage and configures the persistent Chief profile. Set to {} to enable with default settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "harness": {
+          "description": "Agent harness used for Chief sessions. Defaults to defaultHarness (or \"pi\" if unset).",
+          "allOf": [{ "$ref": "#/definitions/harness" }]
+        },
+        "model": {
+          "type": "string",
+          "description": "Harness-native model name or alias for Chief sessions. Omit to use the harness default.",
+          "examples": ["gemini-fast", "sonnet", "gpt-5"]
+        },
+        "effort": {
+          "description": "Harness-native reasoning effort level for Chief sessions. Omit to use the harness default.",
+          "allOf": [{ "$ref": "#/definitions/effort" }]
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Additional instructions appended to Chief's system prompt.",
+          "examples": ["Prefer drafting a design doc or draft PR for actionable tasks; dismiss noisy alerts."]
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Persistent workspace directory for Chief. Defaults to <workspaceRoot>/chief. Relative paths resolve against the config directory; ~/ expands to the host user's home. Must not match any staff workspace.",
+          "examples": ["~/workspaces/chief"]
+        },
+        "permissions": {
+          "description": "Role-specific permission overrides for Chief. Omitted fields (mcp.allow, mcp.ask, commands.ask) inherit top-level permissions; {} or [] clears them. Does not restrict private pact_chief tools.",
+          "allOf": [{ "$ref": "#/definitions/permissions" }]
+        },
+        "maxDispatchesPerTurn": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3,
+          "description": "Maximum number of staff tasks Chief may dispatch in a single triage turn (at least 1)."
+        },
+        "maxHumanMessagesPerTurn": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Maximum number of notes or questions Chief may queue in the human inbox in a single dispatch call (at least 1)."
+        }
+      }
+    },
+    "staff": {
+      "title": "Staff profile",
+      "description": "Named persistent staff profile. Set to {} to use default settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string",
+          "description": "Short summary of this staff member's responsibilities, shown in Chief's roster to guide task routing.",
+          "examples": ["Owns project backend and API changes"]
+        },
+        "harness": {
+          "description": "Agent harness used for this staff member. Defaults to defaultHarness (or \"pi\" if unset).",
+          "allOf": [{ "$ref": "#/definitions/harness" }]
+        },
+        "model": {
+          "type": "string",
+          "description": "Harness-native model name or alias for this staff member. Omit to use the harness default.",
+          "examples": ["gpt-5", "sonnet", "gemini-pro"]
+        },
+        "effort": {
+          "description": "Harness-native reasoning effort level for this staff member. Omit to use the harness default.",
+          "allOf": [{ "$ref": "#/definitions/effort" }]
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Additional instructions appended to this staff member's system prompt.",
+          "examples": ["Keep changes small and include targeted tests."]
+        },
+        "workspace": {
+          "type": "string",
+          "description": "Persistent workspace directory for this staff member. Defaults to <workspaceRoot>/staff/<name>. Relative paths resolve against the config directory; ~/ expands to the host user's home. Must be distinct from chief.workspace and other staff workspaces.",
+          "examples": ["~/workspaces/bob"]
+        },
+        "permissions": {
+          "description": "Role-specific permission overrides for this staff member. Omitted fields (mcp.allow, mcp.ask, commands.ask) inherit top-level permissions; {} or [] clears them.",
+          "allOf": [{ "$ref": "#/definitions/permissions" }]
+        }
+      }
+    },
+    "trigger": {
+      "title": "Trigger",
+      "description": "Either an event trigger (selecting published events with source and kind) or a cron schedule (queueing a Chief instruction with cron, timezone, and note).",
+      "oneOf": [
+        { "$ref": "#/definitions/eventTrigger" },
+        { "$ref": "#/definitions/scheduleTrigger" }
+      ]
+    },
+    "eventTrigger": {
+      "title": "Event trigger",
+      "description": "Subscribes Chief to published events matching source, kind, and optional top-level payload fields. Event triggers cannot set timezone, harness, model, or effort.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "kind"],
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$",
+          "description": "Event source name matching 'pact events publish --source' (1–64 lowercase letters, digits, '.', '_' or '-', starting with a letter or digit). Once any trigger names a source, only matching events or watches from that source are queued for Chief.",
+          "examples": ["private-forge", "home-ci"]
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$",
+          "not": { "enum": ["schedule.due", "timer.due", "staff.ended"] },
+          "description": "Event kind matching 'pact events publish --kind' (1–64 lowercase letters, digits, '.', '_' or '-', starting with a letter or digit). Reserved Pact kinds (schedule.due, timer.due, staff.ended) are rejected.",
+          "examples": ["review.changes_requested", "ci.failed", "pull.merged"]
+        },
+        "match": {
+          "type": "object",
+          "description": "Optional exact-match filter on top-level fields of the published event's JSON payload. Values must be strings, numbers, or booleans (nested objects, arrays, and null are rejected).",
+          "propertyNames": { "type": "string", "minLength": 1, "pattern": "\\S" },
+          "additionalProperties": { "type": ["string", "number", "boolean"] },
+          "examples": [{ "repository": "ag/pact" }]
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional guidance (at most 500 characters) included in Chief's signal text when this trigger matches.",
+          "examples": ["Decide whether the review needs follow-up."]
+        },
+        "disabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Set to true to stop this trigger from matching without deleting it. A disabled event trigger still filters its source; re-enabling starts fresh without replaying earlier events."
+        }
+      }
+    },
+    "scheduleTrigger": {
+      "title": "Cron schedule",
+      "description": "Queues a Chief instruction on a 5-field cron schedule in an IANA timezone. Schedules cannot set source, kind, or match.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cron", "timezone", "note"],
+      "properties": {
+        "cron": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^\\s*\\S+(?:\\s+\\S+){4}\\s*$",
+          "description": "5-field cron expression (minute hour day-of-month month day-of-week) evaluated in the configured timezone. Descriptors such as @daily and CRON_TZ prefixes are not accepted.",
+          "examples": ["30 7 * * 1-5", "0 9 * * *", "*/15 * * * *"]
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "not": { "const": "Local" },
+          "description": "Required IANA timezone name (such as Europe/London or America/New_York) or UTC. 'Local' is rejected so schedule times do not depend on host TZ.",
+          "examples": ["UTC", "Europe/London", "America/New_York"]
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "\\S",
+          "description": "Required instruction (1–500 characters) queued for Chief when this schedule fires.",
+          "examples": ["Tidy the desk notes and archive finished work."]
+        },
+        "harness": {
+          "description": "Optional harness override for Chief turns triggered by this schedule.",
+          "allOf": [{ "$ref": "#/definitions/harness" }]
+        },
+        "model": {
+          "type": "string",
+          "description": "Optional model override for Chief turns triggered by this schedule.",
+          "examples": ["gemini-fast", "sonnet"]
+        },
+        "effort": {
+          "description": "Optional reasoning effort override for Chief turns triggered by this schedule.",
+          "allOf": [{ "$ref": "#/definitions/effort" }]
+        },
+        "disabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Set to true to pause this schedule without deleting it. Re-enabling counts as a change so missed occurrences are not replayed."
+        }
+      }
+    }
+  }
+}

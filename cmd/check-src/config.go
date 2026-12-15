@@ -47,6 +47,10 @@ func (c configCamelCase) Check(src *srcFiles, out io.Writer) (bool, error) {
 				continue
 			}
 			name, _, _ := strings.Cut(yamlTag, ",")
+			if name == "$schema" {
+				// Allow top-level JSON Schema references.
+				continue
+			}
 			if !camelCase.MatchString(name) {
 				fmt.Fprintf(out, "%s: config YAML name must be camelCase: %q\n", src.Position(field.Tag.Pos()), name)
 				failed = true

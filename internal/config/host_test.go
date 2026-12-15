@@ -804,6 +804,32 @@ permissions:
 		}
 	})
 
+	t.Run("top-level $schema accepted in YAML and JSON", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		for _, tt := range []struct {
+			name, content string
+			want          harness.Name
+		}{
+			{"yaml", "$schema: https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json\ndefaultHarness: claude\n", harness.Claude},
+			{"json", `{"$schema": "./config.schema.json", "defaultHarness": "agy"}`, harness.Agy},
+			{"schema only", "$schema: ./config.schema.json\n", ""},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				if err := os.WriteFile(path, []byte(tt.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				loaded, err := Load(path)
+				if err != nil {
+					t.Fatalf("Load() error = %v", err)
+				}
+				if loaded.DefaultHarness != tt.want {
+					t.Fatalf("DefaultHarness = %q, want %q", loaded.DefaultHarness, tt.want)
+				}
+			})
+		}
+	})
+
 	for _, tt := range []struct {
 		name      string
 		content   string
@@ -873,6 +899,21 @@ permissions:
 			name:      "invalid staff permissions regex",
 			content:   "staff:\n  bob:\n    permissions:\n      mcp:\n        ask:\n          forgejo:\n            - \"[\"\n",
 			wantError: "staff.bob.permissions.mcp.ask.forgejo[0]",
+		},
+		{
+			name:      "duplicate top-level $schema rejected",
+			content:   "$schema: a\n$schema: b\n",
+			wantError: "already defined",
+		},
+		{
+			name:      "non-string $schema rejected",
+			content:   "$schema:\n  - a\n",
+			wantError: "cannot construct",
+		},
+		{
+			name:      "nested $schema rejected",
+			content:   "chief:\n  $schema: https://example.com/schema.json\n",
+			wantError: "not found",
 		},
 		{
 			name:      "unsupported permissions deny rejected",

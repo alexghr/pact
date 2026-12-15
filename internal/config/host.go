@@ -26,6 +26,9 @@ import (
 )
 
 type HostConfig struct {
+	// Schema is an optional JSON Schema reference accepted for editor tooling.
+	// Pact ignores its value.
+	Schema           string               `yaml:"$schema,omitempty"`
 	Git              Git                  `yaml:"git,omitempty"`
 	MCP              map[string]MCPServer `yaml:"mcp,omitempty"`
 	Permissions      harness.Permissions  `yaml:"permissions,omitempty"`
