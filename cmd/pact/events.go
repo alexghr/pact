@@ -10,21 +10,25 @@ import (
 	"os"
 	"time"
 
+	"github.com/alexghr/pact/internal/cli"
 	"github.com/alexghr/pact/internal/state"
 	"github.com/alexghr/pact/internal/view"
 )
 
 const (
-	publishEventUsage = "events publish [--config PATH] --kind KIND --source SOURCE --key KEY [--occurred-at TIME] [--payload-file PATH|-]"
-	listTriggersUsage = "events triggers [--config PATH] [--json]"
+	publishEventUsage = "events|e publish|p [--config PATH] --kind KIND --source SOURCE --key KEY [--occurred-at TIME] [--payload-file PATH|-]"
+	listTriggersUsage = "events|e triggers|t [--config PATH] [--json]"
 )
 
 func manageEvents(ctx context.Context, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 {
 		printUsage(os.Stderr, publishEventUsage, listTriggersUsage)
 		return flag.ErrHelp
 	}
-	switch args[0] {
+	switch cli.ResolveSubcommand("events", args[0]) {
+	case "help":
+		printUsage(os.Stderr, publishEventUsage, listTriggersUsage)
+		return flag.ErrHelp
 	case "publish":
 		return publishEvent(ctx, args[1:])
 	case "triggers":

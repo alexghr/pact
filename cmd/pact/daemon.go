@@ -17,7 +17,7 @@ type daemonOptions struct {
 	logFormat  daemon.LogFormat
 }
 
-var daemonUsage = "daemon [--config PATH] [--log-level LEVEL] [--log-format text|json]"
+var daemonUsage = "daemon|d [--config PATH] [--log-level LEVEL] [--log-format text|json]"
 
 func serveDaemon(ctx context.Context, args []string) error {
 	opts, err := parseDaemonOptions(args, os.Stderr)

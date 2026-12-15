@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexghr/pact/internal/cli"
 	"github.com/alexghr/pact/internal/state"
 	"github.com/alexghr/pact/internal/view"
 )
@@ -28,22 +29,26 @@ type showSessionOptions struct {
 	json       bool
 }
 
-var listSessionsUsage = "sessions list [--config PATH] [--workspace PATH] [--status STATUS] [--since TIME] [--all] [--json]"
-var showSessionsUsage = "sessions show ID [--config PATH] [--json]"
+var listSessionsUsage = "sessions|s list|ls [--config PATH] [--workspace PATH] [--status STATUS] [--since TIME] [--all] [--json]"
+var showSessionsUsage = "sessions|s show|sh ID [--config PATH] [--json]"
 
 func manageSessions(ctx context.Context, args []string) error {
-	if len(args) > 0 {
-		switch args[0] {
-		case "list":
-			return listSessions(ctx, args[1:])
-		case "show":
-			return showSession(ctx, args[1:])
-		default:
-			return fmt.Errorf("unknown sessions command %q", args[0])
-		}
+	if len(args) == 0 {
+		printUsage(os.Stderr, listSessionsUsage, showSessionsUsage)
+		return flag.ErrHelp
 	}
 
-	return errors.New("usage: pact sessions list|show")
+	switch cli.ResolveSubcommand("sessions", args[0]) {
+	case "help":
+		printUsage(os.Stderr, listSessionsUsage, showSessionsUsage)
+		return flag.ErrHelp
+	case "list":
+		return listSessions(ctx, args[1:])
+	case "show":
+		return showSession(ctx, args[1:])
+	default:
+		return fmt.Errorf("unknown sessions command %q", args[0])
+	}
 }
 
 func listSessions(ctx context.Context, args []string) (runErr error) {
@@ -186,16 +191,6 @@ func parseListSessionsOptions(args []string, out io.Writer) (listSessionsOptions
 func parseShowSessionOptions(args []string, out io.Writer) (showSessionOptions, error) {
 	var cfg showSessionOptions
 
-	if len(args) == 0 {
-		return cfg, errors.New("a session ID is required")
-	}
-
-	id, err := strconv.ParseInt(args[0], 10, 64)
-	if err != nil || id <= 0 {
-		return cfg, errors.New("a session ID is required")
-	}
-	cfg.sessionID = id
-
 	flags := flag.NewFlagSet("pact sessions show", flag.ContinueOnError)
 	flags.SetOutput(out)
 	flags.Usage = func() {
@@ -206,13 +201,34 @@ func parseShowSessionOptions(args []string, out io.Writer) (showSessionOptions, 
 	addConfigPathFlag(flags, &cfg.configPath)
 	flags.BoolVar(&cfg.json, "json", false, "Print machine-readable JSON")
 
-	if err := flags.Parse(args[1:]); err != nil {
+	var rawID string
+	parseArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		rawID = args[0]
+		parseArgs = args[1:]
+	}
+
+	if err := flags.Parse(parseArgs); err != nil {
 		return cfg, err
 	}
 
-	if flags.NArg() != 0 {
+	if rawID == "" {
+		if flags.NArg() == 0 {
+			return cfg, errors.New("a session ID is required")
+		}
+		if flags.NArg() > 1 {
+			return cfg, fmt.Errorf("unexpected argument: %s", flags.Arg(1))
+		}
+		rawID = flags.Arg(0)
+	} else if flags.NArg() != 0 {
 		return cfg, fmt.Errorf("unexpected argument: %s", flags.Arg(0))
 	}
+
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || id <= 0 {
+		return cfg, errors.New("a session ID is required")
+	}
+	cfg.sessionID = id
 
 	return cfg, nil
 }

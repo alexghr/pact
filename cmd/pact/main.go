@@ -12,9 +12,12 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/alexghr/pact/internal/cli"
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/version"
 )
+
+const versionUsage = "version|v"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -29,7 +32,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 {
-		switch args[0] {
+		switch cli.ResolveCommand(args[0]) {
 		case "version":
 			_, err := fmt.Fprintf(os.Stdout, "pact %s\n", version.Version)
 			return err
@@ -51,7 +54,7 @@ func run(ctx context.Context, args []string) error {
 			return setupHarness(ctx, args[1:])
 		case "mcp":
 			return manageMCP(ctx, args[1:])
-		case "help", "-help", "--help", "-h":
+		case "help":
 			printUsage(os.Stderr,
 				daemonUsage,
 				setupUsage,
@@ -69,6 +72,7 @@ func run(ctx context.Context, args []string) error {
 				mcpLoginUsage,
 				mcpLogoutUsage,
 				mcpStatusUsage,
+				versionUsage,
 			)
 			return nil
 		default:

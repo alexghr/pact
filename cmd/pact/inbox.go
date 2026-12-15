@@ -11,25 +11,31 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexghr/pact/internal/cli"
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/state"
 	"github.com/alexghr/pact/internal/view"
 )
 
 const (
-	addInboxUsage     = "inbox add [--config PATH] [--target TARGET] [--parent ID] [--reply ID] [--harness agy|claude|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
-	listInboxUsage    = "inbox list [--config PATH] [--target TARGET] [--parent ID] [--status STATUS] [--since TIME] [--all] [--json]"
-	showInboxUsage    = "inbox show [--config PATH] [--json] ID"
-	dismissInboxUsage = "inbox dismiss [--config PATH] ID"
+	addInboxUsage     = "inbox|i add|a [--config PATH] [--target TARGET] [--parent ID] [--reply ID] [--harness agy|claude|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
+	listInboxUsage    = "inbox|i list|ls [--config PATH] [--target TARGET] [--parent ID] [--status STATUS] [--since TIME] [--all] [--json]"
+	showInboxUsage    = "inbox|i show|sh [--config PATH] [--json] ID"
+	dismissInboxUsage = "inbox|i dismiss|d [--config PATH] ID"
 )
 
 func manageInbox(ctx context.Context, args []string) (runErr error) {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+	if len(args) == 0 {
 		printUsage(os.Stderr, addInboxUsage, listInboxUsage, showInboxUsage, dismissInboxUsage)
 		return flag.ErrHelp
 	}
 
-	command := args[0]
+	command := cli.ResolveSubcommand("inbox", args[0])
+	if command == "help" {
+		printUsage(os.Stderr, addInboxUsage, listInboxUsage, showInboxUsage, dismissInboxUsage)
+		return flag.ErrHelp
+	}
+
 	flags := flag.NewFlagSet("pact inbox "+command, flag.ContinueOnError)
 	var configPath, requestKey, target, rawHarness, model, effort, since, usage string
 	var harnessName harness.Name
@@ -87,7 +93,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	case "dismiss":
 		usage = dismissInboxUsage
 	default:
-		return fmt.Errorf("unknown inbox command %q", command)
+		return fmt.Errorf("unknown inbox command %q", args[0])
 	}
 	flags.Usage = func() {
 		printUsage(flags.Output(), usage)

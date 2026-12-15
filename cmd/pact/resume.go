@@ -22,8 +22,8 @@ type attachOptions struct {
 	sessionID  int64
 }
 
-var resumeUsage = "resume [--config PATH] --detach [SESSION_ID]"
-var attachUsage = "attach [--config PATH] [SESSION_ID]"
+var resumeUsage = "resume|r [--config PATH] --detach [SESSION_ID]"
+var attachUsage = "attach|a [--config PATH] [SESSION_ID]"
 
 func resumeSession(ctx context.Context, args []string) error {
 	opts, err := parseResumeOptions(args, os.Stderr)
@@ -80,7 +80,7 @@ func parseAttachOptions(args []string, out io.Writer) (attachOptions, error) {
 	flags := flag.NewFlagSet("pact attach", flag.ContinueOnError)
 	flags.SetOutput(out)
 	flags.Usage = func() {
-		printUsage(out, "pact", attachUsage)
+		printUsage(out, attachUsage)
 		flags.PrintDefaults()
 	}
 

@@ -11,14 +11,15 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/alexghr/pact/internal/cli"
 	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/mcpoauth"
 )
 
 var (
-	mcpLoginUsage  = "mcp login [--config PATH] NAME"
-	mcpLogoutUsage = "mcp logout [--config PATH] NAME"
-	mcpStatusUsage = "mcp status [--config PATH] [NAME]"
+	mcpLoginUsage  = "mcp|m login [--config PATH] NAME"
+	mcpLogoutUsage = "mcp|m logout [--config PATH] NAME"
+	mcpStatusUsage = "mcp|m status|st [--config PATH] [NAME]"
 )
 
 type mcpCommandOptions struct {
@@ -28,10 +29,14 @@ type mcpCommandOptions struct {
 
 func manageMCP(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: pact mcp login|logout|status")
+		printUsage(os.Stderr, mcpLoginUsage, mcpLogoutUsage, mcpStatusUsage)
+		return flag.ErrHelp
 	}
 
-	switch args[0] {
+	switch cli.ResolveSubcommand("mcp", args[0]) {
+	case "help":
+		printUsage(os.Stderr, mcpLoginUsage, mcpLogoutUsage, mcpStatusUsage)
+		return flag.ErrHelp
 	case "login":
 		return loginMCP(ctx, args[1:])
 	case "logout":
