@@ -109,6 +109,11 @@ in
       exec = builtins.readFile ./checks/src.sh;
     };
 
+    p-readme = {
+      packages = [ pkgs.git ];
+      exec = builtins.readFile ./checks/readme.sh;
+    };
+
     p-ci = {
       packages = [
         pkgs.jq

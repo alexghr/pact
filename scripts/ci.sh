@@ -17,7 +17,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 results='[]'
-for check in lint build test deps layout cmd src; do
+for check in lint build test deps layout cmd src readme; do
   printf 'Running %s\n' "$check"
   if "p-$check" 2>&1 | tee "$work/output"; then
     code=0
