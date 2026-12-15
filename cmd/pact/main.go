@@ -65,6 +65,7 @@ func run(ctx context.Context, args []string) error {
 				showInboxUsage,
 				dismissInboxUsage,
 				publishEventUsage,
+				listTriggersUsage,
 				mcpLoginUsage,
 				mcpLogoutUsage,
 				mcpStatusUsage,

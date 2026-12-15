@@ -108,6 +108,7 @@ func Serve(ctx context.Context, cfg config.HostConfig, logger *slog.Logger) erro
 		wakeChief:  make(chan struct{}, 1),
 		wakeStaff:  make(chan struct{}, 1),
 	}
+	workers.Go(func() { scheduler.runSchedules(ctx) })
 	workers.Go(func() { scheduler.runChief(ctx) })
 	workers.Go(func() { scheduler.runStaff(ctx) })
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })

@@ -279,9 +279,10 @@ wakeups and events from `pact events publish`, and additive `children` when chil
 `get_inbox_item` exposes the payload as JSON text (`event.payloadJson`) to
 preserve numbers exactly.
 
-Automated chief items (published events and fired wakeups) share one
-insertion path that fixes `target = "chief"`, default execution settings and,
-for published events, hop 0. Optional event metadata lives in `inbox_items`
+Automated chief items (published events, schedule occurrences and fired
+wakeups) share one insertion path that fixes `target = "chief"` and, except for
+wakeups, hop 0. Execution settings are the defaults unless a schedule sets
+them. Optional event metadata lives in `inbox_items`
 columns `event_kind`, `event_at`, `event_payload` and `trigger_ref`;
 `event_kind = ''` means no event. A published event's identity is
 `(event_source, event_key)`, unique when `event_source` is nonempty and kept
@@ -296,6 +297,22 @@ with text `Trigger <name>[: <note>]` per match and
 `trigger_ref = "trigger <first> (+N more)"`. Ignored events leave no row. Triggers never apply to wakeup
 events, which keep their parent and hop; Chief's wakeups and watches live in
 `chief_wakeups` and cannot change triggers.
+
+The daemon checks schedules (`triggers` with `cron`) independently of Chief
+triage. Every 15 seconds it reloads config and keeps the next deadline in
+memory for each enabled schedule while Chief is configured. New or changed
+cron expressions and timezones start from now, as do re-enabled schedules.
+A due run queues once during its minute; missed minutes aren't replayed.
+A restart discards deadlines, not queued items. `pact events triggers`
+computes future times from config alone.
+
+Each item has source `event`, kind `schedule.due` occurring at
+the scheduled instant, payload `trigger`, `cron` and `timezone`,
+`trigger_ref = "trigger <name>"`, no parent, hop 0 and the schedule's
+`harness`, `model` and `effort`. `pact events publish` rejects Pact's own kinds
+(`schedule.due`, `timer.due`, `staff.ended`), so their provenance is trusted;
+`config.ReservedEventKind` lists them, and config rejects event triggers that
+select them.
 
 A firing wakeup records its event in the same transaction, with
 `triggerRef = "wakeup #<id>"`. A timer yields `timer.due` occurring at

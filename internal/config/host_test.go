@@ -720,16 +720,27 @@ permissions:
 	t.Run("triggers reject unsupported definitions", func(t *testing.T) {
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		for name, trigger := range map[string]string{
-			"unknown field": "source: forge\n    kind: review.submitted\n    target: bob",
-			"missing kind":  "source: forge",
-			"bad source":    "source: Forge\n    kind: review.submitted",
-			"nested match":  "source: forge\n    kind: review.submitted\n    match: {pull: {number: 1}}",
-			"list match":    "source: forge\n    kind: review.submitted\n    match: {labels: [bug]}",
-			"null match":    "source: forge\n    kind: review.submitted\n    match: {repository: null}",
-			"float match":   "source: forge\n    kind: review.submitted\n    match: {number: 1.5}",
-			"inf match":     "source: forge\n    kind: review.submitted\n    match: {number: .inf}",
-			"huge match":    "source: forge\n    kind: review.submitted\n    match: {number: 9223372036854775808}",
-			"long note":     "source: forge\n    kind: review.submitted\n    note: " + strings.Repeat("x", MaxTriggerNoteRunes+1),
+			"unknown field":     "source: forge\n    kind: review.submitted\n    target: bob",
+			"missing kind":      "source: forge",
+			"bad source":        "source: Forge\n    kind: review.submitted",
+			"nested match":      "source: forge\n    kind: review.submitted\n    match: {pull: {number: 1}}",
+			"list match":        "source: forge\n    kind: review.submitted\n    match: {labels: [bug]}",
+			"null match":        "source: forge\n    kind: review.submitted\n    match: {repository: null}",
+			"float match":       "source: forge\n    kind: review.submitted\n    match: {number: 1.5}",
+			"inf match":         "source: forge\n    kind: review.submitted\n    match: {number: .inf}",
+			"huge match":        "source: forge\n    kind: review.submitted\n    match: {number: 9223372036854775808}",
+			"long note":         "source: forge\n    kind: review.submitted\n    note: " + strings.Repeat("x", MaxTriggerNoteRunes+1),
+			"event harness":     "source: forge\n    kind: review.submitted\n    harness: pi",
+			"reserved kind":     "source: forge\n    kind: staff.ended",
+			"bad cron":          "cron: \"0 24 * * *\"\n    timezone: UTC\n    note: Tidy.",
+			"short cron":        "cron: \"0 7 * *\"\n    timezone: UTC\n    note: Tidy.",
+			"never cron":        "cron: \"0 7 30 2 *\"\n    timezone: UTC\n    note: Tidy.",
+			"no timezone":       "cron: \"30 7 * * *\"\n    note: Tidy.",
+			"local timezone":    "cron: \"30 7 * * *\"\n    timezone: Local\n    note: Tidy.",
+			"unknown timezone":  "cron: \"30 7 * * *\"\n    timezone: Mars/Olympus\n    note: Tidy.",
+			"no instruction":    "cron: \"30 7 * * *\"\n    timezone: UTC",
+			"schedule and kind": "cron: \"30 7 * * *\"\n    timezone: UTC\n    note: Tidy.\n    source: forge\n    kind: review.submitted",
+			"bad harness":       "cron: \"30 7 * * *\"\n    timezone: UTC\n    note: Tidy.\n    harness: emacs",
 		} {
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			if err := os.WriteFile(path, []byte("triggers:\n  reviews:\n    "+trigger+"\n"), 0o600); err != nil {

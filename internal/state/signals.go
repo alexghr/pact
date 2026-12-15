@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/alexghr/pact/internal/config"
+	"github.com/alexghr/pact/internal/harness"
 )
 
 const (
@@ -132,6 +133,9 @@ func (s *Store) PublishEvent(ctx context.Context, event InboxEvent, triggers map
 	if event.Key == "" || strings.TrimSpace(event.Key) != event.Key || !validSingleLine(event.Key, MaxEventKeyRunes) {
 		return 0, fmt.Errorf("event key must be nonempty single-line UTF-8 of at most %d characters without surrounding spaces", MaxEventKeyRunes)
 	}
+	if config.ReservedEventKind(event.Kind) {
+		return 0, fmt.Errorf("event kind %q is reserved for Pact", event.Kind)
+	}
 	event, err := normalizeEvent(event)
 	if err != nil {
 		return 0, err
@@ -198,7 +202,7 @@ func matchTriggers(event InboxEvent, triggers map[string]config.Trigger) ([]stri
 			continue
 		}
 		subscribed = true
-		if trigger.Kind == event.Kind && config.MatchFields(trigger.Match, payload) {
+		if !trigger.Disabled && trigger.Kind == event.Kind && config.MatchFields(trigger.Match, payload) {
 			matched = append(matched, name)
 		}
 	}
@@ -228,20 +232,29 @@ type chiefSignalRow struct {
 	Hop       int
 	Event     InboxEvent
 	CreatedAt int64
+	// Execution settings come only from operator config (a schedule), never
+	// from event data.
+	Harness harness.Name
+	Model   string
+	Effort  string
 }
 
-// insertChiefSignal is the single insertion path for automated chief items.
-// The target is always chief with default execution settings.
-func insertChiefSignal(ctx context.Context, tx *sql.Tx, row chiefSignalRow) (int64, error) {
+// A schedule needs just the insert (*sql.DB); firing a wakeup or publishing
+// an event also updates other records in the same transaction (*sql.Tx).
+type signalWriter interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func insertChiefSignal(ctx context.Context, db signalWriter, row chiefSignalRow) (int64, error) {
 	event := row.Event
 	var id int64
-	err := tx.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		INSERT INTO inbox_items(
-			parent_id, target, source, text, status, wakeup_hop, created_at,
+			parent_id, target, source, text, status, wakeup_hop, created_at, harness, model, effort,
 			event_kind, event_at, event_payload, trigger_ref, event_source, event_key
-		) VALUES (NULLIF(?, 0), ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (NULLIF(?, 0), ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING id
-	`, row.ParentID, InboxTargetChief, InboxSourceEvent, row.Text, row.Hop, row.CreatedAt,
+	`, row.ParentID, InboxTargetChief, InboxSourceEvent, row.Text, row.Hop, row.CreatedAt, row.Harness, row.Model, row.Effort,
 		event.Kind, event.OccurredAt, string(event.Payload), event.TriggerRef, event.Source, event.Key).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("enqueue chief signal: %w", err)

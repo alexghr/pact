@@ -219,6 +219,41 @@ unaffected, and republishing a delivered event returns its original ID whatever
 the triggers are now. An ignored event leaves no record, so republishing it
 after a trigger change can deliver it.
 
+A trigger with `cron` instead of `source` and `kind` is a schedule: the daemon
+queues its `note` as Chief's instruction at the times the cron expression
+selects in `timezone`. Each occurrence is a fresh Chief turn of kind `schedule.due`, behind operator
+items like other signals. `harness`, `model` and `effort` optionally override
+the Chief settings for it, as `pact inbox add` would:
+
+```yaml
+triggers:
+  deskMaintenance:
+    cron: "30 7 * * 1-5"   # 07:30 on weekdays
+    timezone: Europe/London
+    note: Tidy the desk notes and archive finished work.
+    effort: low
+```
+
+`cron` has five fields: minute, hour, day of month, month and day of week
+(0-6 from Sunday, or `SUN`-`SAT`). Each is `*`, a number, a range `1-5`, a step
+`*/15` or `1-30/5`, or a comma-separated list of these; for example
+`0 9 * * 1,5` runs at 09:00 on Mondays and Fridays and `0 8 1 * *` on the first
+of each month. As in standard cron, when both day fields are restricted, a day
+matching either runs. `timezone` is an IANA name such as `Europe/London` or
+`UTC`; `cron`, `timezone` and `note` are required. Daylight-saving changes can
+skip a run or repeat a local time.
+
+Schedules are best-effort reminders. With Chief configured, the daemon checks
+the config about every 15 seconds. New or changed schedules start from the
+next occurrence. Pact doesn't catch up after downtime or guarantee exactly
+one run across restarts or clock changes. Once queued, the item waits for
+Chief like any other inbox item, even across a restart.
+
+Set `disabled: true` on any trigger to stop it without deleting it. A disabled
+event trigger still filters its source. `pact events triggers` lists configured
+triggers and the next scheduled times, calculated from the config without a
+running daemon. Use `--json` for scripts.
+
 The daemon runs independent per-target schedulers (`chief` and configured
 `staff` targets, at most one running execution per target).
 Starting a manual session does not create an inbox item, but an interactive

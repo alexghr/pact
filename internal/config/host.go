@@ -15,9 +15,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+	// Schedule timezones must resolve on hosts without a zoneinfo database.
+	_ "time/tzdata"
 	"unicode/utf8"
 
 	"github.com/alexghr/pact/internal/harness"
+	"github.com/robfig/cron/v3"
 	"go.yaml.in/yaml/v4"
 )
 
@@ -77,20 +81,43 @@ type Staff struct {
 	Workspace   string              `yaml:"workspace,omitempty"`
 }
 
-// Trigger subscribes Chief to selected events published by one source. An
-// event matches when its source and kind are equal and each match field equals
-// the payload's top-level field of that name:
+// Trigger brings something to Chief's attention. An event trigger selects
+// events published by one source: an event matches when its source and kind
+// are equal and each match field equals the payload's top-level field of that
+// name. A schedule queues its note for Chief at the times a cron expression
+// selects in a time zone, optionally with Chief execution settings:
 //
 //	pactReviews:
 //	  source: private-forge
 //	  kind: review.changes_requested
 //	  match: {repository: ag/pact}
 //	  note: Decide whether the review needs follow-up.
+//	deskMaintenance:
+//	  cron: "30 7 * * 1-5"
+//	  timezone: Europe/London
+//	  note: Tidy the desk notes.
+//	  effort: low
 type Trigger struct {
-	Source string         `yaml:"source"`
-	Kind   string         `yaml:"kind"`
-	Match  map[string]any `yaml:"match,omitempty"`
-	Note   string         `yaml:"note,omitempty"`
+	Source   string         `yaml:"source,omitempty"`
+	Kind     string         `yaml:"kind,omitempty"`
+	Match    map[string]any `yaml:"match,omitempty"`
+	Cron     string         `yaml:"cron,omitempty"`
+	Timezone string         `yaml:"timezone,omitempty"`
+	Harness  harness.Name   `yaml:"harness,omitempty"`
+	Model    string         `yaml:"model,omitempty"`
+	Effort   string         `yaml:"effort,omitempty"`
+	Note     string         `yaml:"note,omitempty"`
+	Disabled bool           `yaml:"disabled,omitempty"`
+	schedule cron.Schedule
+}
+
+// NextOccurrence returns the next scheduled instant after now, or zero for
+// disabled triggers and event subscriptions.
+func (t Trigger) NextOccurrence(now time.Time) time.Time {
+	if t.Disabled || t.schedule == nil {
+		return time.Time{}
+	}
+	return t.schedule.Next(now)
 }
 
 const (
@@ -518,11 +545,27 @@ func validateTrigger(name string, trigger Trigger) (Trigger, error) {
 	if len(name) > MaxTriggerNameLen || !validTriggerName(name) {
 		return Trigger{}, fmt.Errorf("invalid trigger name %q (expected 1-%d ASCII letters, digits, '-' or '_', starting with letter or digit)", name, MaxTriggerNameLen)
 	}
+
+	trigger.Note = strings.TrimSpace(trigger.Note)
+	if !utf8.ValidString(trigger.Note) || utf8.RuneCountInString(trigger.Note) > MaxTriggerNoteRunes {
+		return Trigger{}, fmt.Errorf("triggers.%s.note must be UTF-8 of at most %d characters", name, MaxTriggerNoteRunes)
+	}
+	if trigger.Cron != "" {
+		return validateSchedule(name, trigger)
+	}
+	// Event data never selects execution settings.
+	if trigger.Timezone != "" || trigger.Harness != "" || trigger.Model != "" || trigger.Effort != "" {
+		return Trigger{}, fmt.Errorf("triggers.%s: timezone, harness, model and effort apply only to schedules", name)
+	}
+
 	if !ValidEventName(trigger.Source) {
 		return Trigger{}, fmt.Errorf("invalid triggers.%s.source %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", name, trigger.Source, MaxEventNameLen)
 	}
 	if !ValidEventName(trigger.Kind) {
 		return Trigger{}, fmt.Errorf("invalid triggers.%s.kind %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", name, trigger.Kind, MaxEventNameLen)
+	}
+	if ReservedEventKind(trigger.Kind) {
+		return Trigger{}, fmt.Errorf("triggers.%s.kind %q is reserved for Pact", name, trigger.Kind)
 	}
 
 	match, err := NormalizeMatch(trigger.Match)
@@ -530,11 +573,41 @@ func validateTrigger(name string, trigger Trigger) (Trigger, error) {
 		return Trigger{}, fmt.Errorf("triggers.%s.match: %w", name, err)
 	}
 	trigger.Match = match
+	return trigger, nil
+}
 
-	trigger.Note = strings.TrimSpace(trigger.Note)
-	if !utf8.ValidString(trigger.Note) || utf8.RuneCountInString(trigger.Note) > MaxTriggerNoteRunes {
-		return Trigger{}, fmt.Errorf("triggers.%s.note must be UTF-8 of at most %d characters", name, MaxTriggerNoteRunes)
+// validateSchedule checks a schedule and normalizes the spacing of its cron
+// expression.
+func validateSchedule(name string, trigger Trigger) (Trigger, error) {
+	if trigger.Source != "" || trigger.Kind != "" || len(trigger.Match) > 0 {
+		return Trigger{}, fmt.Errorf("triggers.%s: a schedule cannot also select events (source, kind or match)", name)
 	}
+
+	// Local would make occurrences depend on the host's TZ setting.
+	if trigger.Timezone == "" || trigger.Timezone == "Local" {
+		return Trigger{}, fmt.Errorf("triggers.%s.timezone is required (an IANA name such as Europe/London, or UTC)", name)
+	}
+	loc, err := time.LoadLocation(trigger.Timezone)
+	if err != nil {
+		return Trigger{}, fmt.Errorf("invalid triggers.%s.timezone %q: %w", name, trigger.Timezone, err)
+	}
+	trigger.Cron = strings.Join(strings.Fields(trigger.Cron), " ")
+	trigger.schedule, err = parseCron(trigger.Cron, loc)
+	if err != nil {
+		return Trigger{}, fmt.Errorf("invalid triggers.%s.cron %q: %w", name, trigger.Cron, err)
+	}
+	if trigger.schedule.Next(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)).IsZero() {
+		return Trigger{}, fmt.Errorf("invalid triggers.%s.cron %q: it never runs", name, trigger.Cron)
+	}
+
+	if trigger.Note == "" {
+		return Trigger{}, fmt.Errorf("triggers.%s.note is required for a schedule; it is Chief's instruction", name)
+	}
+	if trigger.Harness != "" && !trigger.Harness.Valid() {
+		return Trigger{}, fmt.Errorf("invalid triggers.%s.harness %q (expected agy, claude, or pi)", name, trigger.Harness)
+	}
+	trigger.Model = strings.TrimSpace(trigger.Model)
+	trigger.Effort = strings.TrimSpace(trigger.Effort)
 	return trigger, nil
 }
 
@@ -610,6 +683,17 @@ func validTriggerName(name string) bool {
 		}
 	}
 	return true
+}
+
+// ReservedEventKind reports whether kind is one Pact records for its own
+// deliveries. They never come from a connector, so Chief can trust their
+// provenance, and no trigger or watch can select them.
+func ReservedEventKind(kind string) bool {
+	switch kind {
+	case "schedule.due", "timer.due", "staff.ended":
+		return true
+	}
+	return false
 }
 
 // ValidEventName accepts event kind and source names such as "ci.failed" or

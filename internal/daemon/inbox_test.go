@@ -2390,3 +2390,109 @@ func TestChiefTriagesSubscribedEventAfterRestart(t *testing.T) {
 		t.Fatalf("redelivery requeued work: queued=%v err=%v", queued, err)
 	}
 }
+
+func TestScheduleQueuesFreshChiefTurn(t *testing.T) {
+	ctx := t.Context()
+	configPath, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: t.TempDir()})
+	scheduler := newTestInboxScheduler(cfg, store)
+	at := func(day, hour, minute int) time.Time {
+		return time.Date(2026, 12, day, hour, minute, 0, 0, time.UTC)
+	}
+	queued := func() []state.InboxItem {
+		t.Helper()
+		items, err := store.InboxItems(ctx, state.InboxFilter{Target: state.InboxTargetChief, Statuses: []state.InboxStatus{state.InboxStatusQueued}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return items
+	}
+	var runs map[string]scheduledRun
+	tick := func(now time.Time) {
+		t.Helper()
+		loaded, err := loadInboxConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs = scheduler.scheduleTick(ctx, loaded, runs, now)
+	}
+	tick(at(15, 6, 0))
+
+	// Chief is busy with an operator item when the schedule is added and falls due.
+	busy := claimChiefInbox(t, ctx, store, "operator request")
+	desk := config.Trigger{Cron: "30 8 * * *", Timezone: "UTC", Note: "Tidy the desk notes.", Effort: "low"}
+	cfg.Triggers = map[string]config.Trigger{"desk": desk}
+	writeHostConfig(t, configPath, cfg)
+	tick(at(15, 7, 0))
+	// Replace the schedule with one due earlier, keeping size and mtime.
+	desk.Cron = "30 7 * * *"
+	cfg.Triggers["desk"] = desk
+	info, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeHostConfig(t, configPath, cfg)
+	if err := os.Chtimes(configPath, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	tick(at(15, 7, 15))
+	if items := queued(); len(items) != 0 {
+		t.Fatalf("schedule queued before its time: %+v", items)
+	}
+	tick(at(15, 7, 30).Add(5 * time.Second))
+	tick(at(15, 7, 30).Add(20 * time.Second))
+	// Restart after missing tomorrow's run. Only the already queued item survives.
+	runs = nil
+	tick(at(16, 7, 40))
+	items := queued()
+	if len(items) != 1 || items[0].Event == nil || items[0].Event.Kind != state.EventKindScheduleDue ||
+		items[0].Event.OccurredAt != at(15, 7, 30).UnixMilli() || items[0].ParentID != 0 || items[0].WakeupHop != 0 {
+		t.Fatalf("queued after the occurrence = %+v, want one schedule item", items)
+	}
+
+	// Once the operator item finishes, the occurrence is a fresh Chief turn
+	// with the schedule's settings, and its wakeups start a new hop chain.
+	if err := store.FinishInboxItem(ctx, busy.ID, state.InboxStatusCompleted, ""); err != nil {
+		t.Fatal(err)
+	}
+	item, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
+	if err != nil || !ok || item.ID != items[0].ID {
+		t.Fatalf("ClaimInbox = (%+v, %v, %v), want schedule item %d", item, ok, err, items[0].ID)
+	}
+	loaded, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, opts, err := scheduler.prepareTriage(ctx, loaded, item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	if opts.Effort != "low" || opts.Backend != "pi" {
+		t.Fatalf("triage settings = %s/%s, want pi/low", opts.Backend, opts.Effort)
+	}
+	for _, want := range []string{"Event: schedule.due", "Trigger: trigger desk", "Trigger desk: Tidy the desk notes."} {
+		if !strings.Contains(opts.Prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, opts.Prompt)
+		}
+	}
+	if body := postChiefToolDirect(handler, "schedule_wakeup", map[string]any{"delay": "1h", "note": "check desk tidy"}); strings.Contains(body, `"isError":true`) {
+		t.Fatalf("schedule_wakeup = %s", body)
+	}
+	if body := postChiefToolDirect(handler, "complete", map[string]any{"summary": "tidied"}); strings.Contains(body, `"isError":true`) {
+		t.Fatalf("complete = %s", body)
+	}
+	scheduler.finishTriage(ctx, ctx, handler, item.ID, nil)
+	pending, err := store.ChiefWakeups(ctx, state.WakeupFilter{Status: state.WakeupStatusPending})
+	if err != nil || len(pending) != 1 || pending[0].Hop != 1 {
+		t.Fatalf("follow-up wakeups = (%+v, %v), want one at hop 1", pending, err)
+	}
+
+	// Disabling the schedule prevents the next occurrence.
+	desk.Disabled = true
+	cfg.Triggers["desk"] = desk
+	writeHostConfig(t, configPath, cfg)
+	tick(at(17, 7, 30))
+	if items := queued(); len(items) != 0 {
+		t.Fatalf("disabled schedule queued %+v", items)
+	}
+}

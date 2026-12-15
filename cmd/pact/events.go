@@ -11,19 +11,54 @@ import (
 	"time"
 
 	"github.com/alexghr/pact/internal/state"
+	"github.com/alexghr/pact/internal/view"
 )
 
-const publishEventUsage = "events publish [--config PATH] --kind KIND --source SOURCE --key KEY [--occurred-at TIME] [--payload-file PATH|-]"
+const (
+	publishEventUsage = "events publish [--config PATH] --kind KIND --source SOURCE --key KEY [--occurred-at TIME] [--payload-file PATH|-]"
+	listTriggersUsage = "events triggers [--config PATH] [--json]"
+)
 
-func manageEvents(ctx context.Context, args []string) (runErr error) {
+func manageEvents(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		printUsage(os.Stderr, publishEventUsage)
+		printUsage(os.Stderr, publishEventUsage, listTriggersUsage)
 		return flag.ErrHelp
 	}
-	if args[0] != "publish" {
+	switch args[0] {
+	case "publish":
+		return publishEvent(ctx, args[1:])
+	case "triggers":
+		return listTriggers(args[1:])
+	default:
 		return fmt.Errorf("unknown events command %q", args[0])
 	}
+}
 
+func listTriggers(args []string) error {
+	flags := flag.NewFlagSet("pact events triggers", flag.ContinueOnError)
+	var configPath string
+	var asJSON bool
+	addConfigPathFlag(flags, &configPath)
+	flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
+	flags.Usage = func() {
+		printUsage(flags.Output(), listTriggersUsage)
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("unexpected argument: %q", flags.Arg(0))
+	}
+
+	cfg, err := loadConfig(configPath)
+	if err != nil {
+		return err
+	}
+	return view.WriteTriggerList(os.Stdout, cfg.Triggers, time.Now(), asJSON)
+}
+
+func publishEvent(ctx context.Context, args []string) (runErr error) {
 	flags := flag.NewFlagSet("pact events publish", flag.ContinueOnError)
 	var configPath, kind, source, key, payloadFile string
 	occurred := time.Now()
@@ -52,7 +87,7 @@ func manageEvents(ctx context.Context, args []string) (runErr error) {
 		printUsage(flags.Output(), publishEventUsage)
 		flags.PrintDefaults()
 	}
-	if err := flags.Parse(args[1:]); err != nil {
+	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {

@@ -922,6 +922,12 @@ func TestEventTriggersSelectEventsFromSubscribedSources(t *testing.T) {
 		return item
 	}
 
+	for _, kind := range []string{EventKindScheduleDue, EventKindTimerDue, EventKindStaffEnded} {
+		if _, err := store.PublishEvent(ctx, InboxEvent{Kind: kind, Source: "forge", Key: kind, OccurredAt: 1}, nil); err == nil {
+			t.Fatalf("published event used Pact's kind %s", kind)
+		}
+	}
+
 	// Overlapping triggers yield one item that keeps each trigger's intent.
 	both := publish("review.submitted", `{"repository":"ag/pact","approved":false}`, triggers)
 	if both.ID == 0 || both.Text != "Trigger pactReviews\nTrigger rejections: Decide whether the review needs follow-up." ||
