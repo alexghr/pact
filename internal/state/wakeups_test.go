@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alexghr/pact/internal/config"
 )
 
 func TestWakeupValidation(t *testing.T) {
@@ -176,6 +178,14 @@ func TestWakeupHopLimit(t *testing.T) {
 	}); err == nil {
 		t.Fatal("staff watch bypassed hop limit")
 	}
+	if _, err := store.CommitChiefDecision(ctx, ChiefDecision{
+		InboxID: hop3.ID, Status: InboxStatusCompleted, Now: now,
+		ScheduleWakeup: &WakeupSchedule{Note: "watch hop 4", Event: &EventWatch{
+			Source: "forge", Kind: "pull.merged", Match: map[string]any{"number": 42.0}, ExpiresIn: time.Hour,
+		}},
+	}); err == nil {
+		t.Fatal("event watch bypassed hop limit")
+	}
 	if children, err := store.InboxChildren(ctx, hop3.ID); err != nil || len(children) != 0 {
 		t.Fatalf("rejected watch dispatched children: %+v, %v", children, err)
 	}
@@ -222,6 +232,154 @@ func TestInteractiveWatchWaitsForConfirmedStop(t *testing.T) {
 	}
 	if again, err := store.FireReadyWakeups(ctx, time.Now()); err != nil || len(again) != 0 {
 		t.Fatalf("repeated fire: %+v, %v", again, err)
+	}
+}
+
+func TestEventWatchesFireOnceAndExpire(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	store := openStore(t)
+	ctx := t.Context()
+
+	triggers := map[string]config.Trigger{"pactMerges": {Source: "forge", Kind: "pull.merged", Match: map[string]any{"repository": "ag/pact"}}}
+	watch := func(repository string, number int64, expiresIn time.Duration, now time.Time) (ChiefWakeup, error) {
+		return store.ScheduleChiefWakeup(ctx, WakeupSchedule{Note: fmt.Sprintf("%s#%v merged", repository, number), Event: &EventWatch{
+			Source: "forge", Kind: "pull.merged", Match: map[string]any{"repository": repository, "number": number}, ExpiresIn: expiresIn,
+		}}, now)
+	}
+	var keys int
+	publishMerge := func(repository string, number int64) int64 {
+		t.Helper()
+		keys++
+		id, err := store.PublishEvent(ctx, InboxEvent{
+			Kind: "pull.merged", Source: "forge", Key: fmt.Sprint("merge-", keys), OccurredAt: time.Now().UnixMilli(),
+			Payload: json.RawMessage(fmt.Sprintf(`{"repository":%q,"number":%d}`, repository, number)),
+		}, triggers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	// Two watches, from different turns and hops, and a trigger matching one
+	// event yield one item that keeps every note and fires both watches. It
+	// continues the older watch's chain at the higher hop.
+	now := time.Now()
+	older, err := store.AddManualSignal(ctx, "older turn", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, err := store.AddManualSignal(ctx, "newer turn", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := watch("ag/pact", 42, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := watch("ag/pact", 42, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+		UPDATE chief_wakeups SET source_inbox_id = CASE id WHEN ? THEN ? ELSE ? END, hop = CASE id WHEN ? THEN 1 ELSE 3 END
+		WHERE id IN (?, ?)
+	`, first.ID, older, newer, first.ID, first.ID, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	id := publishMerge("ag/pact", 42)
+	item, err := store.InboxItem(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantText := fmt.Sprintf("Watch #%d: ag/pact#42 merged\nWatch #%d: ag/pact#42 merged\nTrigger pactMerges", first.ID, second.ID)
+	if item.Source != InboxSourceEvent || item.ParentID != older || item.WakeupHop != 3 || item.Text != wantText ||
+		item.Event.TriggerRef != fmt.Sprintf("wakeup #%d (+2 more)", first.ID) {
+		t.Fatalf("watched event item = %+v (event %+v)", item, item.Event)
+	}
+	fired, err := store.ChiefWakeups(ctx, WakeupFilter{Status: WakeupStatusFired})
+	if err != nil || len(fired) != 2 || fired[0].FiredInboxID != id || fired[1].FiredInboxID != id {
+		t.Fatalf("fired watches = (%+v, %v), want both on item %d", fired, err, id)
+	}
+	// Triage reports the final-hop watch, so Chief cannot chain past the limit.
+	if w, ok, err := store.WakeupByFiredInboxID(ctx, id); err != nil || !ok || w.ID != second.ID || w.Hop != 3 || w.WatchMatch["number"] != int64(42) {
+		t.Fatalf("WakeupByFiredInboxID = (%+v, %v, %v)", w, ok, err)
+	}
+
+	// Integer IDs compare exactly, beyond float64 precision.
+	big, err := watch("ag/big", 9007199254740992, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := publishMerge("ag/big", 9007199254740993); id != 0 {
+		t.Fatalf("adjacent ID fired watch #%d as item %d", big.ID, id)
+	}
+	if id := publishMerge("ag/big", 9007199254740992); id == 0 {
+		t.Fatal("exact ID did not fire the watch")
+	}
+	// Tool input arrives as float64, so integers it cannot represent exactly
+	// are rejected rather than rounded.
+	if _, err := ParseEventWatch("forge", "pull.merged", map[string]any{"number": 9007199254740992.0}, "1h", "big"); err == nil {
+		t.Fatal("ParseEventWatch accepted an inexact integer")
+	}
+	if sched, err := ParseEventWatch("forge", "pull.merged", map[string]any{"number": 42.0}, "1h", "small"); err != nil || sched.Event.Match["number"] != int64(42) {
+		t.Fatalf("ParseEventWatch(42) = (%+v, %v)", sched.Event, err)
+	}
+
+	// Neither history nor observations dated at or beyond expiry consume
+	// a pending watch. A subsequent in-window event still fires it.
+	window, err := watch("ag/docs", 6, 5*time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []int64{window.CreatedAt - 1, window.ExpiresAt, window.ExpiresAt + 1} {
+		id, err := store.PublishEvent(ctx, InboxEvent{
+			Kind: "pull.merged", Source: "forge", Key: fmt.Sprint("outside-", at), OccurredAt: at,
+			Payload: json.RawMessage(`{"repository":"ag/docs","number":6}`),
+		}, triggers)
+		if err != nil || id != 0 {
+			t.Fatalf("out-of-window event at %d = (%d, %v), want ignored", at, id, err)
+		}
+	}
+	if id := publishMerge("ag/docs", 6); id == 0 {
+		t.Fatal("in-window merge did not fire watch")
+	}
+
+	// A cancelled watch never fires.
+	cancelled, err := watch("ag/docs", 7, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CancelChiefWakeup(ctx, cancelled.ID); err != nil {
+		t.Fatal(err)
+	}
+	if id := publishMerge("ag/docs", 7); id != 0 {
+		t.Fatalf("cancelled watch fired item %d", id)
+	}
+
+	// Expired watches never fire and stop counting toward the pending limit.
+	hourAgo := now.Add(-time.Hour)
+	for range DefaultMaxPendingWakeups {
+		if _, err := watch("ag/docs", 8, 5*time.Minute, hourAgo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := watch("ag/docs", 9, 5*time.Minute, hourAgo); err == nil {
+		t.Fatal("pending limit ignored")
+	}
+	if ready, err := store.HasReadyWakeup(ctx, now); err != nil || !ready {
+		t.Fatalf("expired watches not ready for expiry: %v, %v", ready, err)
+	}
+	if fired, err := store.FireReadyWakeups(ctx, now); err != nil || len(fired) != 0 {
+		t.Fatalf("expiry fired wakeups: %+v, %v", fired, err)
+	}
+	if expired, err := store.ChiefWakeups(ctx, WakeupFilter{Status: WakeupStatusExpired}); err != nil || len(expired) != DefaultMaxPendingWakeups {
+		t.Fatalf("expired watches = (%d, %v), want %d", len(expired), err, DefaultMaxPendingWakeups)
+	}
+	if id := publishMerge("ag/docs", 8); id != 0 {
+		t.Fatalf("expired watch fired item %d", id)
+	}
+	if _, err := watch("ag/docs", 9, time.Hour, now); err != nil {
+		t.Fatalf("watch after expiry: %v", err)
 	}
 }
 

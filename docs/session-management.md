@@ -145,7 +145,7 @@ settles so containers are removed and per-target queues advance promptly:
    context, and a private `pact_chief` MCP server on `/harness/pact_chief`. The
    Chief may call read-only inspection tools any number of times before or after
    committing (while the triage handler is open), may stage at most one wakeup
-   (`schedule_wakeup` or dispatch `watchNote`, both omitted at the final hop) and pending wakeup
+   (`schedule_wakeup`, `watch_event` or dispatch `watchNote`, all omitted at the final hop) and pending wakeup
    cancellations (`cancel_wakeup`) before its triage decision, and commits at
    most one write decision (persisting staged wakeup changes in the same
    transaction and dropping them if no decision commits):
@@ -167,7 +167,7 @@ settles so containers are removed and per-target queues advance promptly:
      item summaries with truncated `textPreview` and `detail`.
    - `get_inbox_item` (required `id` >= 1): returns the full item (`text`,
      `detail`, metadata) and its direct `children` summaries.
-   - `list_wakeups` (optional `status` in `pending|fired|cancelled`, default
+   - `list_wakeups` (optional `status` in `pending|fired|cancelled|expired`, default
      `pending`, and optional `limit` in `1..50`, default `20`): returns matching
      `chief_wakeups` rows (pending watches then timers earliest-first, non-pending wakeups
      newest-first).
@@ -176,6 +176,12 @@ settles so containers are removed and per-target queues advance promptly:
      characters): stages a one-shot `time` wakeup committed atomically with the
      triage decision (at most 1 per turn, 10 pending total, and chained
      auto-wakeups limited to 3 hops; omitted from `tools/list` at hop 3).
+   - `watch_event` (required `source`, `kind`, `match` with 1–8 top-level
+     payload fields of exact string, integer or boolean values, `expiresIn` in
+     `5m..30d`, and `note` <= 140 characters): stages a one-shot `event`
+     wakeup under the same per-turn, pending and hop limits as
+     `schedule_wakeup`. Only listed when an event trigger names some source;
+     `source` must be one of them.
    - `cancel_wakeup` (required `id` >= 1): stages cancellation of a pending
      wakeup by ID, applied atomically when the triage decision commits.
    - `complete` (required `summary`, optional `humanNote`): mutually exclusive
@@ -292,11 +298,21 @@ Operator triggers (`triggers` in `config.yaml`) live only in config; Pact
 stores no copy. `pact events publish` loads them and evaluates them in the
 same transaction as the insert. It first returns an existing item for the
 event's identity, so redelivery never depends on current triggers. Otherwise,
-if a trigger names the event's source, it inserts only when a trigger matches,
-with text `Trigger <name>[: <note>]` per match and
-`trigger_ref = "trigger <first> (+N more)"`. Ignored events leave no row. Triggers never apply to wakeup
-events, which keep their parent and hop; Chief's wakeups and watches live in
-`chief_wakeups` and cannot change triggers.
+if a trigger names the source, a matching enabled subscription or pending
+watch is required. Ignored events leave no row. These filters never apply
+to Pact's own events.
+
+Chief's event watches (`chief_wakeups` rows of kind `event`) match in the same
+transaction. The source and kind must agree, and every `watch_match` field
+must equal the payload's top-level field. The tool accepts integers up to
+2^53-1 in magnitude; use strings for larger IDs. The observation must occur
+at or after creation and before expiry, and arrive while the watch is still
+pending. Expired watches free capacity without notifying Chief.
+
+A single item preserves all matches: one `Watch #<id>: <note>` line per watch,
+then `Trigger <name>[: <note>]` per subscription. `trigger_ref` names the first
+match and counts any others. The item takes the oldest watch's parent and
+the highest hop. Every matching watch becomes `fired` against that item.
 
 The daemon checks schedules (`triggers` with `cron`) independently of Chief
 triage. Every 15 seconds it reloads config and keeps the next deadline in

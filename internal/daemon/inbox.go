@@ -346,6 +346,7 @@ func (s *inboxScheduler) chiefActions(ctx context.Context, cfg config.HostConfig
 		MaxDispatchesPerTurn:    cfg.Chief.EffectiveMaxDispatchesPerTurn(),
 		MaxHumanMessagesPerTurn: cfg.Chief.EffectiveMaxHumanMessagesPerTurn(),
 		WakeupHop:               item.WakeupHop,
+		EventSources:            eventSources(cfg.Triggers),
 		Dispatch: func(callCtx context.Context, req chief.DispatchRequest) ([]chief.CreatedItem, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -580,11 +581,28 @@ func (s *inboxScheduler) chiefActions(ctx context.Context, cfg config.HostConfig
 	return actions
 }
 
+// eventSources returns the sorted sources named by event triggers.
+func eventSources(triggers map[string]config.Trigger) []string {
+	var sources []string
+	for _, trigger := range triggers {
+		if trigger.Source != "" && !slices.Contains(sources, trigger.Source) {
+			sources = append(sources, trigger.Source)
+		}
+	}
+	slices.Sort(sources)
+	return sources
+}
+
 func logWakeupDecision(log *slog.Logger, inboxID int64, res state.ChiefDecisionResult) {
 	if w := res.ScheduledWakeup; w != nil {
-		trigger := slog.Int64("watch_inbox_id", w.WatchInboxID)
-		if w.Kind == state.WakeupKindTime {
+		var trigger slog.Attr
+		switch w.Kind {
+		case state.WakeupKindTime:
 			trigger = slog.String("wake_at", time.UnixMilli(w.WakeAt).UTC().Format(time.RFC3339))
+		case state.WakeupKindInboxEnd:
+			trigger = slog.Int64("watch_inbox_id", w.WatchInboxID)
+		case state.WakeupKindEvent:
+			trigger = slog.String("watch_event", w.WatchSource+"/"+w.WatchKind)
 		}
 		log.Info("chief wakeup scheduled", "inbox_id", inboxID,
 			"wakeup_id", w.ID, "hop", w.Hop, "kind", w.Kind, trigger)

@@ -235,6 +235,9 @@ type Actions struct {
 	ListInbox               func(ctx context.Context, filter state.InboxFilter) ([]state.InboxItem, error)
 	GetInboxItem            func(ctx context.Context, id int64) (state.InboxItem, []state.InboxItem, error)
 	ListWakeups             func(ctx context.Context, status state.WakeupStatus, limit int) ([]state.ChiefWakeup, error)
+	// EventSources are the sources named by operator event triggers; Chief
+	// can watch only for their events.
+	EventSources []string
 }
 
 type decisionState int
@@ -502,6 +505,14 @@ func (h *Handler) registerTools(server *mcp.Server) {
 			description = "Schedule a one-shot time wakeup immediately. It starts a fresh Chief inbox run when the desk is free. Write fuller context to /home/pact/workspace first and distill note to <= 140 characters."
 		}
 		mcp.AddTool(server, &mcp.Tool{Name: "schedule_wakeup", Description: description}, h.handleScheduleWakeup)
+
+		if len(h.actions.EventSources) > 0 {
+			description := "Stage a one-shot watch for one future event published by a configured source (" + strings.Join(h.actions.EventSources, ", ") + "), instead of polling. It fires once, starting a fresh Chief session with the event and your note, for the first event of that kind whose payload has every match field; it expires silently after expiresIn (5m to 30d). Write fuller context to /home/pact/workspace first. Shares the one-wakeup-per-turn budget and is persisted atomically with your triage decision."
+			if h.actions.Interactive {
+				description = "Watch immediately for one future event published by a configured source (" + strings.Join(h.actions.EventSources, ", ") + "). It fires once, starting a fresh Chief inbox run with the event and your note, for the first event of that kind whose payload has every match field; it expires silently after expiresIn (5m to 30d). Leave fuller context on your desk."
+			}
+			mcp.AddTool(server, &mcp.Tool{Name: "watch_event", Description: description}, h.handleWatchEvent)
+		}
 	}
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -1009,6 +1020,15 @@ func (h *Handler) handleScheduleWakeup(ctx context.Context, _ *mcp.CallToolReque
 		})
 	}
 
+	when := "for " + formatTimestamp(sched.WakeAt.UnixMilli())
+	if sched.Delay > 0 {
+		when = "in " + sched.Delay.String()
+	}
+	return h.stageWakeup(sched, "wakeup "+when)
+}
+
+// stageWakeup holds a triage turn's one wakeup until its decision commits.
+func (h *Handler) stageWakeup(sched state.WakeupSchedule, what string) (*mcp.CallToolResult, any, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if stateErr := h.writeStateErrorLocked(); stateErr != "" {
@@ -1018,10 +1038,40 @@ func (h *Handler) handleScheduleWakeup(ctx context.Context, _ *mcp.CallToolReque
 		return nil, nil, fmt.Errorf("wakeup limit reached for this turn (%d)", MaxWakeupsPerTurn)
 	}
 	h.stagedWakeup = &sched
-	if sched.Delay > 0 {
-		return textResult(fmt.Sprintf("Staged wakeup in %s (hop %d/%d). It will be saved when you commit your triage decision.", sched.Delay, h.actions.WakeupHop+1, state.MaxWakeupHops)), nil, nil
+	return textResult(fmt.Sprintf("Staged %s (hop %d/%d). It will be saved when you commit your triage decision.", what, h.actions.WakeupHop+1, state.MaxWakeupHops)), nil, nil
+}
+
+type watchEventInput struct {
+	Source    string         `json:"source" jsonschema:"Configured event source to watch."`
+	Kind      string         `json:"kind" jsonschema:"Event kind to watch for, e.g. pull.merged."`
+	Match     map[string]any `json:"match" jsonschema:"1 to 8 top-level payload fields that identify the event, with exact string, integer or boolean values, e.g. {\"repository\": \"ag/pact\", \"number\": 42}. Pass IDs above 2^53-1 as strings."`
+	ExpiresIn string         `json:"expiresIn" jsonschema:"How long to keep watching (5m to 30d, e.g. 6h, 3d)."`
+	Note      string         `json:"note" jsonschema:"Short wakeup note (<= 140 characters) passed into the new Chief session. Write fuller context to /home/pact/workspace first."`
+}
+
+func (h *Handler) handleWatchEvent(ctx context.Context, _ *mcp.CallToolRequest, raw watchEventInput) (*mcp.CallToolResult, any, error) {
+	if h.actions.WakeupHop >= state.MaxWakeupHops {
+		return nil, nil, fmt.Errorf("cannot watch for an event: chained auto-wakeup limit reached (hop %d/%d)", h.actions.WakeupHop, state.MaxWakeupHops)
 	}
-	return textResult(fmt.Sprintf("Staged wakeup for %s (hop %d/%d). It will be saved when you commit your triage decision.", formatTimestamp(sched.WakeAt.UnixMilli()), h.actions.WakeupHop+1, state.MaxWakeupHops)), nil, nil
+	if !slices.Contains(h.actions.EventSources, raw.Source) {
+		return nil, nil, fmt.Errorf("source %q is not configured (configured: %s)", raw.Source, strings.Join(h.actions.EventSources, ", "))
+	}
+	sched, err := state.ParseEventWatch(raw.Source, raw.Kind, raw.Match, raw.ExpiresIn, raw.Note)
+	if err != nil {
+		return nil, nil, err
+	}
+	what := fmt.Sprintf("watch for %s from %s", sched.Event.Kind, sched.Event.Source)
+
+	if h.actions.Interactive {
+		return h.runWriteTool(ctx, func(ctx context.Context, _ WakeupMutations) (string, error) {
+			w, err := h.actions.ScheduleWakeup(ctx, sched, time.Now().UTC())
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Scheduled %s as wakeup #%d until %s.", what, w.ID, formatTimestamp(w.ExpiresAt)), nil
+		})
+	}
+	return h.stageWakeup(sched, fmt.Sprintf("%s for %s after commit", what, sched.Event.ExpiresIn))
 }
 
 type listWakeupsInput struct {
@@ -1036,6 +1086,10 @@ type wakeupView struct {
 	Note          string             `json:"note"`
 	WakeAt        string             `json:"wakeAt,omitempty"`
 	WatchInboxID  int64              `json:"watchInboxId,omitempty"`
+	WatchSource   string             `json:"watchSource,omitempty"`
+	WatchKind     string             `json:"watchKind,omitempty"`
+	WatchMatch    map[string]any     `json:"watchMatch,omitempty"`
+	ExpiresAt     string             `json:"expiresAt,omitempty"`
 	Hop           int                `json:"hop"`
 	Status        state.WakeupStatus `json:"status"`
 	FiredInboxID  int64              `json:"firedInboxId,omitempty"`
@@ -1056,6 +1110,10 @@ func toWakeupView(w state.ChiefWakeup) wakeupView {
 		Note:          w.Note,
 		WakeAt:        formatTimestamp(w.WakeAt),
 		WatchInboxID:  w.WatchInboxID,
+		WatchSource:   w.WatchSource,
+		WatchKind:     w.WatchKind,
+		WatchMatch:    w.WatchMatch,
+		ExpiresAt:     formatTimestamp(w.ExpiresAt),
 		Hop:           w.Hop,
 		Status:        w.Status,
 		FiredInboxID:  w.FiredInboxID,
@@ -1376,7 +1434,7 @@ func SystemPrompt(customPrompt string, defaultHarness harness.Name, hasStaff boo
 	b.WriteString("- `get_inbox_item`: Read the full text, any event metadata and payload, detail, linked session ID, and children of a specific inbox item.\n")
 	b.WriteString("- `list_wakeups`: Inspect scheduled Chief wakeups by `status` (defaults to `pending`) and `limit` (default 20, max 50).\n\n")
 	b.WriteString("## Wakeups\n\n")
-	fmt.Fprintf(&b, "Before committing your triage decision, you may stage a one-shot time wakeup (`schedule_wakeup`, with either relative `delay` `5m` to `7d` or future RFC3339 timestamp `at` `5m` to `7d` from now) or stage cancellation of pending wakeups (`cancel_wakeup`). Staged wakeup changes are persisted atomically when your decision commits and dropped if no decision commits. Instead of a time wakeup, set `watchNote` on one dispatched task to wake when it ends and receive its outcome and any optional staff report. Each wakeup starts a fresh Chief session with your `<= %d`-character `note`; write fuller context to `/home/pact/workspace` first and point to it in `note`. Chained auto-wakeups are limited to at most %d hops (neither `schedule_wakeup` nor `watchNote` is available on the final hop).\n\n", state.MaxWakeupNoteRunes, state.MaxWakeupHops)
+	fmt.Fprintf(&b, "Before committing your triage decision, you may stage a one-shot time wakeup (`schedule_wakeup`, with either relative `delay` `5m` to `7d` or future RFC3339 timestamp `at` `5m` to `7d` from now) or stage cancellation of pending wakeups (`cancel_wakeup`). Staged wakeup changes are persisted atomically when your decision commits and dropped if no decision commits. Instead of a time wakeup, set `watchNote` on one dispatched task to wake when it ends and receive its outcome and any optional staff report. Each wakeup starts a fresh Chief session with your `<= %d`-character `note`; write fuller context to `/home/pact/workspace` first and point to it in `note`. When the operator has configured event sources, you may instead stage `watch_event` to wake once for one future event from one of them (for example, a particular pull request merging), identified by `kind` and exact top-level payload `match` fields, rather than polling; it expires silently after `expiresIn` (`5m` to `30d`). Chained auto-wakeups are limited to at most %d hops (none of `schedule_wakeup`, `watch_event` or `watchNote` is available on the final hop).\n\n", state.MaxWakeupNoteRunes, state.MaxWakeupHops)
 	b.WriteString("## Decision contract\n\n")
 	if hasStaff {
 		b.WriteString("Before finishing your turn, commit **exactly one** write decision from `pact_chief` (`complete`, `dispatch`, `needs_human_input`, or `dismiss`):\n")
@@ -1416,7 +1474,7 @@ You are Pact's Chief of Staff, working directly with the operator. Help manage s
 - dispatch queues tasks for configured staff. It can also queue operator messages. Set watchNote on one task to wake Chief with its outcome and any optional staff report when it ends.
 - complete leaves a standalone note in the human inbox; needs_human_input leaves a standalone question. Prefer talking directly to the operator when no inbox follow-up is needed.
 - dismiss takes an explicit queued inbox item ID; it cannot stop running work.
-- list_wakeups shows wakeups. schedule_wakeup and cancel_wakeup take effect immediately. A one-shot wakeup starts a fresh inbox run when the desk is free; leave fuller context on your desk and point to it in the short wakeup note.
+- list_wakeups shows wakeups. schedule_wakeup, watch_event (when event sources are configured) and cancel_wakeup take effect immediately. watch_event wakes Chief once for one future matching event instead of polling. A one-shot wakeup starts a fresh inbox run when the desk is free; leave fuller context on your desk and point to it in the short wakeup note.
 
 There is no current inbox item. Use these tools as often as needed; you do not need to record a decision to reply.
 `

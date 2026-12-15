@@ -2391,6 +2391,130 @@ func TestChiefTriagesSubscribedEventAfterRestart(t *testing.T) {
 	}
 }
 
+func TestChiefWatchesForOneFutureEvent(t *testing.T) {
+	ctx := t.Context()
+	configPath, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: t.TempDir()})
+	cfg.Triggers = map[string]config.Trigger{"opened": {Source: "forge", Kind: "pull.opened"}}
+	writeHostConfig(t, configPath, cfg)
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := newTestInboxScheduler(cfg, store)
+	watchArgs := func(source string) map[string]any {
+		return map[string]any{
+			"source": source, "kind": "pull.merged", "match": map[string]any{"repository": "ag/pact", "number": 42},
+			"expiresIn": "3d", "note": "PR 42 merged; see /home/pact/workspace/pr42.md",
+		}
+	}
+
+	// A watch staged in a turn that commits no decision is dropped.
+	dropped := claimChiefInbox(t, ctx, store, "turn that fails")
+	hDrop, _, err := scheduler.prepareTriage(ctx, cfg, dropped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := postChiefToolDirect(hDrop, "watch_event", watchArgs("forge")); strings.Contains(body, `"isError":true`) {
+		t.Fatalf("stage watch = %s", body)
+	}
+	scheduler.finishTriage(ctx, ctx, hDrop, dropped.ID, errors.New("agent crashed"))
+
+	// A committed watch shares the turn's one wakeup and is limited to
+	// configured sources and kinds connectors can publish.
+	root := claimChiefInbox(t, ctx, store, "wait for PR 42 to merge")
+	handler, _, err := scheduler.prepareTriage(ctx, cfg, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := postChiefToolDirect(handler, "watch_event", watchArgs("other-forge")); !strings.Contains(body, `"isError":true`) {
+		t.Fatalf("watch on unconfigured source = %s", body)
+	}
+	blank := watchArgs("forge")
+	blank["match"] = map[string]any{" ": 42}
+	if body := postChiefToolDirect(handler, "watch_event", blank); !strings.Contains(body, `"isError":true`) {
+		t.Fatalf("watch with a blank field = %s", body)
+	}
+	reserved := watchArgs("forge")
+	reserved["kind"] = "staff.ended"
+	if body := postChiefToolDirect(handler, "watch_event", reserved); !strings.Contains(body, `"isError":true`) {
+		t.Fatalf("watch on Pact's own kind = %s", body)
+	}
+	if body := postChiefToolDirect(handler, "watch_event", watchArgs("forge")); strings.Contains(body, `"isError":true`) {
+		t.Fatalf("watch_event = %s", body)
+	}
+	if body := postChiefToolDirect(handler, "schedule_wakeup", map[string]any{"delay": "1h", "note": "second wakeup"}); !strings.Contains(body, `"isError":true`) {
+		t.Fatalf("second wakeup in one turn = %s", body)
+	}
+	if body := postChiefToolDirect(handler, "complete", map[string]any{"summary": "watching PR 42"}); strings.Contains(body, `"isError":true`) {
+		t.Fatalf("complete = %s", body)
+	}
+	scheduler.finishTriage(ctx, ctx, handler, root.ID, nil)
+	pending, err := store.ChiefWakeups(ctx, state.WakeupFilter{Status: state.WakeupStatusPending})
+	if err != nil || len(pending) != 1 || pending[0].SourceInboxID != root.ID {
+		t.Fatalf("pending wakeups = (%+v, %v), want the committed watch only", pending, err)
+	}
+
+	publish := func(kind, key string, number int, repository string) int64 {
+		t.Helper()
+		id, err := store.PublishEvent(ctx, state.InboxEvent{
+			Kind: kind, Source: "forge", Key: key, OccurredAt: time.Now().UnixMilli(),
+			Payload: json.RawMessage(fmt.Sprintf(`{"repository":%q,"number":%d}`, repository, number)),
+		}, cfg.Triggers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// Unrelated events do not fire it; one the trigger selects is delivered
+	// on its own.
+	for _, key := range []string{"other-number", "other-repository"} {
+		number, repository := 41, "ag/pact"
+		if key == "other-repository" {
+			number, repository = 42, "ag/docs"
+		}
+		if id := publish("pull.merged", key, number, repository); id != 0 {
+			t.Fatalf("unrelated merge %s queued item %d", key, id)
+		}
+	}
+	opened, err := store.InboxItem(ctx, publish("pull.opened", "opened-42", 42, "ag/pact"))
+	if err != nil || opened.Source != state.InboxSourceEvent || opened.ParentID != 0 {
+		t.Fatalf("opened event = (%+v, %v)", opened, err)
+	}
+
+	// The watch survives a restart and fires once for a matching event.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = state.Open(ctx, cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	scheduler = newTestInboxScheduler(cfg, store)
+
+	id := publish("pull.merged", "merged-42", 42, "ag/pact")
+	item, err := store.InboxItem(ctx, id)
+	if err != nil || item.Source != state.InboxSourceEvent || item.ParentID != root.ID || item.WakeupHop != 1 {
+		t.Fatalf("watched merge = (%+v, %v), want wakeup child of %d at hop 1", item, err, root.ID)
+	}
+	handler, opts, err := scheduler.prepareTriage(ctx, cfg, item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	for _, want := range []string{"kind=event, hop 1/3", "Event: pull.merged", "PR 42 merged; see /home/pact/workspace/pr42.md", `"number":42`} {
+		if !strings.Contains(opts.Prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, opts.Prompt)
+		}
+	}
+	if again := publish("pull.merged", "merged-42", 42, "ag/pact"); again != id {
+		t.Fatalf("redelivery = %d, want %d", again, id)
+	}
+	if pending, err := store.ChiefWakeups(ctx, state.WakeupFilter{Status: state.WakeupStatusPending}); err != nil || len(pending) != 0 {
+		t.Fatalf("pending after firing = (%+v, %v)", pending, err)
+	}
+}
+
 func TestScheduleQueuesFreshChiefTurn(t *testing.T) {
 	ctx := t.Context()
 	configPath, cfg, store := newInboxTestEnv(t, &config.Chief{Workspace: t.TempDir()})

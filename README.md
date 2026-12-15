@@ -202,14 +202,15 @@ triggers:
 ```
 
 Once any trigger names a source, that source's events are queued for Chief only
-when a trigger matches. `publish` prints the item ID for a match; for a miss it
+when a trigger, or a watch Chief set (see below), matches. `publish` prints the item ID for a match; for a miss it
 prints nothing on stdout and reports the event as ignored on stderr. Events from
 sources without triggers are delivered as above. An event matches when its
 source and kind are equal and every `match` field equals the payload's
 top-level field of that name (string, integer or boolean; exact match, so
-`12` matches the number `12` but not the string `"12"` or `12.0`). Use strings
-for IDs beyond 64-bit integers. The signal text lists each matching trigger with its `note`, so
-overlapping triggers still yield one item. Trigger names use ASCII letters,
+`12` matches the number `12` but not the string `"12"` or `12.0`). Publish
+numeric IDs above 2^53-1 as strings, since Chief cannot watch larger numbers
+exactly. The signal text lists each matching trigger and watch with its note,
+so overlapping matches still yield one item. Trigger names use ASCII letters,
 digits, `-` or `_` (at most 32 characters); notes are at most 500 characters.
 Unknown fields and invalid values are rejected when the config loads.
 
@@ -353,7 +354,12 @@ omitted or empty, Chief can still handle items directly (`complete`), request
 human input (`needs_human_input`), or `dismiss` them.
 
 Chief can request a one-shot wakeup when a dispatched task ends by setting
-`watchNote` on that task. Staff inbox runs can optionally leave a short report
+`watchNote` on that task. For sources named by an event trigger in
+`config.yaml`, Chief can also watch for one future event from that source, such
+as a particular pull request merging, instead of polling. A watch can select
+any kind published by such a source, not only the kinds its triggers name; the event it
+matches is delivered as a follow-up to the item that set the watch, once,
+even if triggers also match it. Staff inbox runs can optionally leave a short report
 about liberties taken or questions they resolved themselves. Inspect it with
 `pact inbox show ID` or filter on `report` in `pact inbox list -a --json`.
 Reports supplement PRs, issues, comments and interactive sessions. They only

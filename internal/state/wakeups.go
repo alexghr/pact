@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/alexghr/pact/internal/config"
 )
 
 // WakeupKind identifies what triggers a scheduled chief wakeup.
@@ -20,10 +23,12 @@ type WakeupStatus string
 const (
 	WakeupKindTime     WakeupKind = "time"
 	WakeupKindInboxEnd WakeupKind = "inbox_end"
+	WakeupKindEvent    WakeupKind = "event"
 
 	WakeupStatusPending   WakeupStatus = "pending"
 	WakeupStatusFired     WakeupStatus = "fired"
 	WakeupStatusCancelled WakeupStatus = "cancelled"
+	WakeupStatusExpired   WakeupStatus = "expired"
 
 	// Event kinds recorded on the Chief item when a wakeup fires.
 	EventKindTimerDue   = "timer.due"
@@ -34,11 +39,13 @@ const (
 	MaxWakeupDelay           = 7 * 24 * time.Hour
 	MaxWakeupNoteRunes       = 140
 	DefaultMaxPendingWakeups = 10
+	MaxWatchExpiry           = 30 * 24 * time.Hour
+	MaxWatchMatchFields      = 8
 )
 
 // WakeupStatuses returns all valid chief wakeup statuses in canonical order.
 func WakeupStatuses() []WakeupStatus {
-	return []WakeupStatus{WakeupStatusPending, WakeupStatusFired, WakeupStatusCancelled}
+	return []WakeupStatus{WakeupStatusPending, WakeupStatusFired, WakeupStatusCancelled, WakeupStatusExpired}
 }
 
 // ParseWakeupStatus trims whitespace and matches a raw wakeup status case-insensitively.
@@ -50,6 +57,8 @@ func ParseWakeupStatus(raw string) (WakeupStatus, error) {
 		return WakeupStatusFired, nil
 	case WakeupStatusCancelled:
 		return WakeupStatusCancelled, nil
+	case WakeupStatusExpired:
+		return WakeupStatusExpired, nil
 	default:
 		return "", fmt.Errorf("invalid wakeup status %q (expected one of: %s)", raw, joinEnumValues(WakeupStatuses()))
 	}
@@ -57,18 +66,22 @@ func ParseWakeupStatus(raw string) (WakeupStatus, error) {
 
 // ChiefWakeup is a persisted one-shot wakeup scheduled by the Chief of Staff.
 type ChiefWakeup struct {
-	ID            int64        `json:"id"`
-	SourceInboxID int64        `json:"sourceInboxId,omitempty"`
-	Kind          WakeupKind   `json:"kind"`
-	Note          string       `json:"note"`
-	WakeAt        int64        `json:"wakeAt,omitempty"`
-	WatchInboxID  int64        `json:"watchInboxId,omitempty"`
-	Hop           int          `json:"hop"`
-	Status        WakeupStatus `json:"status"`
-	FiredInboxID  int64        `json:"firedInboxId,omitempty"`
-	CreatedAt     int64        `json:"createdAt"`
-	FiredAt       int64        `json:"firedAt,omitempty"`
-	CancelledAt   int64        `json:"cancelledAt,omitempty"`
+	ID            int64          `json:"id"`
+	SourceInboxID int64          `json:"sourceInboxId,omitempty"`
+	Kind          WakeupKind     `json:"kind"`
+	Note          string         `json:"note"`
+	WakeAt        int64          `json:"wakeAt,omitempty"`
+	WatchInboxID  int64          `json:"watchInboxId,omitempty"`
+	WatchSource   string         `json:"watchSource,omitempty"`
+	WatchKind     string         `json:"watchKind,omitempty"`
+	WatchMatch    map[string]any `json:"watchMatch,omitempty"`
+	ExpiresAt     int64          `json:"expiresAt,omitempty"`
+	Hop           int            `json:"hop"`
+	Status        WakeupStatus   `json:"status"`
+	FiredInboxID  int64          `json:"firedInboxId,omitempty"`
+	CreatedAt     int64          `json:"createdAt"`
+	FiredAt       int64          `json:"firedAt,omitempty"`
+	CancelledAt   int64          `json:"cancelledAt,omitempty"`
 }
 
 // WakeupFilter filters ChiefWakeups queries.
@@ -78,12 +91,62 @@ type WakeupFilter struct {
 }
 
 // WakeupSchedule selects one trigger: a delay from commit, an absolute time,
-// or the end of a staff task in this dispatch.
+// the end of a staff task in this dispatch, or a future published event.
 type WakeupSchedule struct {
 	WatchChild int // one-based index in ChiefDecision.Children
 	Delay      time.Duration
 	WakeAt     time.Time
+	Event      *EventWatch
 	Note       string
+}
+
+// EventWatch selects one future event published by Source: its kind equals
+// Kind and each Match field equals the payload's top-level field of that
+// name. The watch expires unfired ExpiresIn after it is committed.
+//
+//	{source: private-forge, kind: pull.merged,
+//	 match: {repository: ag/pact, number: 42}, expiresIn: 3d}
+type EventWatch struct {
+	Source    string
+	Kind      string
+	Match     map[string]any
+	ExpiresIn time.Duration
+}
+
+// Normalize the same fields for staging and persistence. Watches add bounds
+// on top of the scalar match rules shared with operator subscriptions.
+func normalizeEventWatch(w EventWatch) (EventWatch, error) {
+	if !config.ValidEventName(w.Source) {
+		return EventWatch{}, fmt.Errorf("invalid watch source %q", w.Source)
+	}
+	if !config.ValidEventName(w.Kind) {
+		return EventWatch{}, fmt.Errorf("invalid watch kind %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", w.Kind, config.MaxEventNameLen)
+	}
+	// Pact delivers its own kinds without publishing them, so a watch for one
+	// would never fire.
+	if config.ReservedEventKind(w.Kind) {
+		return EventWatch{}, fmt.Errorf("watch kind %q is reserved for Pact; only published kinds can be watched", w.Kind)
+	}
+	if len(w.Match) == 0 || len(w.Match) > MaxWatchMatchFields {
+		return EventWatch{}, fmt.Errorf("watch match must identify the event with 1 to %d payload fields", MaxWatchMatchFields)
+	}
+	match, err := config.NormalizeMatch(w.Match)
+	if err != nil {
+		return EventWatch{}, fmt.Errorf("watch match: %w", err)
+	}
+	for field, value := range match {
+		if !validSingleLine(field, MaxEventKeyRunes) {
+			return EventWatch{}, fmt.Errorf("invalid watch match field %q", field)
+		}
+		if v, ok := value.(string); ok && !validSingleLine(v, MaxEventKeyRunes) {
+			return EventWatch{}, fmt.Errorf("watch match.%s must be single-line text of at most %d characters", field, MaxEventKeyRunes)
+		}
+	}
+	if w.ExpiresIn < MinWakeupDelay || w.ExpiresIn > MaxWatchExpiry {
+		return EventWatch{}, fmt.Errorf("watch expiry %s must be between 5m and 30d", w.ExpiresIn)
+	}
+	w.Match = match
+	return w, nil
 }
 
 // ChiefDecision describes the atomic state transition for a Chief triage turn:
@@ -175,6 +238,39 @@ func ParseWakeupSchedule(delayRaw, atRaw, noteRaw string, now time.Time) (Wakeup
 	return sched, nil
 }
 
+// maxExactFloatInteger is 2^53-1: float64 represents every integer up to it
+// exactly, so a larger value may be a rounded neighbour.
+const maxExactFloatInteger = 1<<53 - 1
+
+// ParseEventWatch checks a tool request before staging the watch.
+func ParseEventWatch(source, kind string, match map[string]any, expiresInRaw, noteRaw string) (WakeupSchedule, error) {
+	expiresIn, ok := parseSinceDuration(strings.TrimSpace(expiresInRaw))
+	if !ok {
+		return WakeupSchedule{}, fmt.Errorf("invalid watch expiry %q (expected duration between 5m and 30d, e.g. 2h, 3d)", expiresInRaw)
+	}
+	exact := make(map[string]any, len(match))
+	for field, value := range match {
+		// Tool input decodes numbers as float64, which cannot tell apart IDs
+		// beyond 2^53, so only integers it represents exactly are accepted.
+		if number, ok := value.(float64); ok {
+			if number != math.Trunc(number) || math.Abs(number) > maxExactFloatInteger {
+				return WakeupSchedule{}, fmt.Errorf("watch match.%s must be an integer of at most %d; use a string for larger or fractional values", field, maxExactFloatInteger)
+			}
+			value = int64(number)
+		}
+		exact[field] = value
+	}
+	watch, err := normalizeEventWatch(EventWatch{Source: source, Kind: kind, Match: exact, ExpiresIn: expiresIn})
+	if err != nil {
+		return WakeupSchedule{}, err
+	}
+	note, err := ValidateWakeupNote(noteRaw)
+	if err != nil {
+		return WakeupSchedule{}, err
+	}
+	return WakeupSchedule{Event: &watch, Note: note}, nil
+}
+
 // ValidateWakeupDelay enforces the 5m..7d inclusive bounds on a wakeup delay.
 func ValidateWakeupDelay(d time.Duration) error {
 	if d < MinWakeupDelay {
@@ -200,6 +296,7 @@ func ValidateWakeupNote(raw string) (string, error) {
 
 const wakeupSelectColumns = `
 	id, COALESCE(source_inbox_id, 0), kind, note, COALESCE(wake_at, 0), COALESCE(watch_inbox_id, 0),
+	COALESCE(watch_source, ''), COALESCE(watch_kind, ''), COALESCE(watch_match, ''), COALESCE(expires_at, 0),
 	hop, status, COALESCE(fired_inbox_id, 0),
 	created_at, COALESCE(fired_at, 0), COALESCE(cancelled_at, 0)`
 
@@ -258,13 +355,29 @@ func (s *Store) applyChiefActions(ctx context.Context, decision ChiefDecision) (
 			return ChiefDecisionResult{}, errors.New("wakeup ID must be positive")
 		}
 	}
-	var wakeAt *int64
+	var wakeAt, expiresAt *int64
+	var watchMatch *string
 	kind := WakeupKindTime
 	if sched := decision.ScheduleWakeup; sched != nil {
 		if _, err := ValidateWakeupNote(sched.Note); err != nil {
 			return ChiefDecisionResult{}, err
 		}
 		switch {
+		case sched.Event != nil:
+			if sched.WatchChild != 0 || sched.Delay != 0 || !sched.WakeAt.IsZero() {
+				return ChiefDecisionResult{}, errors.New("cannot combine an event watch with another wakeup")
+			}
+			watch, err := normalizeEventWatch(*sched.Event)
+			if err != nil {
+				return ChiefDecisionResult{}, err
+			}
+			encoded, err := json.Marshal(watch.Match)
+			if err != nil {
+				return ChiefDecisionResult{}, err
+			}
+			watchMatch = new(string(encoded))
+			expiresAt = new(decision.Now.Add(sched.Event.ExpiresIn).UnixMilli())
+			kind = WakeupKindEvent
 		case sched.WatchChild != 0:
 			if sched.WatchChild < 1 || sched.WatchChild > len(normalized) || normalized[sched.WatchChild-1].Target == InboxTargetHuman {
 				return ChiefDecisionResult{}, errors.New("watch must select a dispatched staff task")
@@ -352,6 +465,9 @@ func (s *Store) applyChiefActions(ctx context.Context, decision ChiefDecision) (
 	}
 
 	if decision.ScheduleWakeup != nil {
+		if err := expireWatches(ctx, tx, nowMs); err != nil {
+			return ChiefDecisionResult{}, err
+		}
 		var sourceHop int
 		if decision.InboxID != 0 {
 			if err := tx.QueryRowContext(ctx, "SELECT wakeup_hop FROM inbox_items WHERE id = ?", decision.InboxID).Scan(&sourceHop); err != nil {
@@ -371,15 +487,22 @@ func (s *Store) applyChiefActions(ctx context.Context, decision ChiefDecision) (
 		}
 
 		var watchID *int64
-		if kind == WakeupKindInboxEnd {
+		var watchSource, watchKind *string
+		switch kind {
+		case WakeupKindInboxEnd:
 			watchID = &out.ChildIDs[decision.ScheduleWakeup.WatchChild-1]
+		case WakeupKindEvent:
+			watchSource = &decision.ScheduleWakeup.Event.Source
+			watchKind = &decision.ScheduleWakeup.Event.Kind
 		}
 		w, err := scanChiefWakeup(tx.QueryRowContext(ctx, `
 			INSERT INTO chief_wakeups(
-				source_inbox_id, kind, note, wake_at, watch_inbox_id, hop, status, created_at
-			) VALUES (NULLIF(?, 0), ?, ?, ?, ?, ?, 'pending', ?)
+				source_inbox_id, kind, note, wake_at, watch_inbox_id,
+				watch_source, watch_kind, watch_match, expires_at, hop, status, created_at
+			) VALUES (NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
 			RETURNING `+wakeupSelectColumns,
-			decision.InboxID, kind, strings.TrimSpace(decision.ScheduleWakeup.Note), wakeAt, watchID, sourceHop+1, nowMs,
+			decision.InboxID, kind, strings.TrimSpace(decision.ScheduleWakeup.Note), wakeAt, watchID,
+			watchSource, watchKind, watchMatch, expiresAt, sourceHop+1, nowMs,
 		))
 		if err != nil {
 			return ChiefDecisionResult{}, fmt.Errorf("insert chief wakeup: %w", err)
@@ -409,7 +532,7 @@ func (s *Store) ChiefWakeups(ctx context.Context, filter WakeupFilter) ([]ChiefW
 	query += ` ORDER BY
 		CASE WHEN status = 'pending' THEN 0 ELSE 1 END,
 		CASE WHEN status = 'pending' THEN wake_at END ASC,
-		CASE WHEN status != 'pending' THEN COALESCE(fired_at, cancelled_at, created_at) END DESC,
+		CASE WHEN status != 'pending' THEN COALESCE(fired_at, cancelled_at, expires_at, created_at) END DESC,
 		CASE WHEN status = 'pending' THEN id END ASC,
 		id DESC`
 	if filter.Limit > 0 {
@@ -434,10 +557,11 @@ func (s *Store) ChiefWakeups(ctx context.Context, filter WakeupFilter) ([]ChiefW
 	return wakeups, rows.Err()
 }
 
-// WakeupByFiredInboxID returns the wakeup that produced inboxID, if any.
+// WakeupByFiredInboxID returns the wakeup that produced inboxID, if any. When
+// one event satisfied several watches, it returns the one with the item's hop.
 func (s *Store) WakeupByFiredInboxID(ctx context.Context, inboxID int64) (ChiefWakeup, bool, error) {
 	w, err := scanChiefWakeup(s.db.QueryRowContext(ctx,
-		"SELECT "+wakeupSelectColumns+" FROM chief_wakeups WHERE fired_inbox_id = ?",
+		"SELECT "+wakeupSelectColumns+" FROM chief_wakeups WHERE fired_inbox_id = ? ORDER BY hop DESC, id LIMIT 1",
 		inboxID,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -459,13 +583,30 @@ const readyWakeup = `status = 'pending' AND (
 	)
 )`
 
+// An event watch past its expiry no longer matches and stops counting toward
+// the pending limit. It expires without notifying Chief.
+const expiredWatch = `status = 'pending' AND expires_at <= ?`
+
+func expireWatches(ctx context.Context, tx *sql.Tx, nowMs int64) error {
+	if _, err := tx.ExecContext(ctx, "UPDATE chief_wakeups SET status = 'expired' WHERE "+expiredWatch, nowMs); err != nil {
+		return fmt.Errorf("expire event watches: %w", err)
+	}
+	return nil
+}
+
+// HasReadyWakeup reports whether a wakeup is due to fire or an event watch is
+// due to expire.
 func (s *Store) HasReadyWakeup(ctx context.Context, now time.Time) (bool, error) {
 	var ready bool
-	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM chief_wakeups WHERE "+readyWakeup+")", now.UnixMilli()).Scan(&ready)
+	err := s.db.QueryRowContext(ctx,
+		"SELECT EXISTS(SELECT 1 FROM chief_wakeups WHERE ("+readyWakeup+") OR ("+expiredWatch+"))",
+		now.UnixMilli(), now.UnixMilli()).Scan(&ready)
 	return ready, err
 }
 
-// FireReadyWakeups atomically enqueues one Chief inbox item per ready wakeup.
+// FireReadyWakeups atomically enqueues one Chief inbox item per ready wakeup
+// and expires event watches past their expiry. Event watches fire only when
+// a matching event is published.
 func (s *Store) FireReadyWakeups(ctx context.Context, now time.Time) ([]ChiefWakeup, error) {
 	// Avoid taking SQLite's writer lock on idle scheduler ticks. Eligibility is
 	// rechecked inside the transaction below.
@@ -481,6 +622,9 @@ func (s *Store) FireReadyWakeups(ctx context.Context, now time.Time) ([]ChiefWak
 	defer tx.Rollback()
 
 	nowMs := now.UnixMilli()
+	if err := expireWatches(ctx, tx, nowMs); err != nil {
+		return nil, err
+	}
 	rows, err := tx.QueryContext(ctx, `
 		SELECT `+wakeupSelectColumns+`
 		FROM chief_wakeups
@@ -506,7 +650,7 @@ func (s *Store) FireReadyWakeups(ctx context.Context, now time.Time) ([]ChiefWak
 		return nil, err
 	}
 	if len(due) == 0 {
-		return nil, nil
+		return nil, tx.Commit()
 	}
 
 	fired := make([]ChiefWakeup, 0, len(due))
@@ -526,15 +670,9 @@ func (s *Store) FireReadyWakeups(ctx context.Context, now time.Time) ([]ChiefWak
 			return nil, fmt.Errorf("enqueue wakeup #%d inbox item: %w", w.ID, err)
 		}
 
-		updated, err := scanChiefWakeup(tx.QueryRowContext(ctx, `
-			UPDATE chief_wakeups
-			SET status = 'fired', fired_inbox_id = ?, fired_at = ?
-			WHERE id = ? AND status = 'pending'
-			RETURNING `+wakeupSelectColumns,
-			inboxID, nowMs, w.ID,
-		))
+		updated, err := markWakeupFired(ctx, tx, w.ID, inboxID, nowMs)
 		if err != nil {
-			return nil, fmt.Errorf("mark wakeup #%d fired: %w", w.ID, err)
+			return nil, err
 		}
 		fired = append(fired, updated)
 	}
@@ -543,6 +681,20 @@ func (s *Store) FireReadyWakeups(ctx context.Context, now time.Time) ([]ChiefWak
 		return nil, fmt.Errorf("commit fired chief wakeups: %w", err)
 	}
 	return fired, nil
+}
+
+func markWakeupFired(ctx context.Context, tx *sql.Tx, wakeupID, inboxID, nowMs int64) (ChiefWakeup, error) {
+	w, err := scanChiefWakeup(tx.QueryRowContext(ctx, `
+		UPDATE chief_wakeups
+		SET status = 'fired', fired_inbox_id = ?, fired_at = ?
+		WHERE id = ? AND status = 'pending'
+		RETURNING `+wakeupSelectColumns,
+		inboxID, nowMs, wakeupID,
+	))
+	if err != nil {
+		return ChiefWakeup{}, fmt.Errorf("mark wakeup #%d fired: %w", wakeupID, err)
+	}
+	return w, nil
 }
 
 // maxStaffEndedDetailRunes bounds the outcome detail copied into a
@@ -598,13 +750,24 @@ func wakeupEvent(ctx context.Context, tx *sql.Tx, w ChiefWakeup, nowMs int64) (I
 
 func scanChiefWakeup(row interface{ Scan(...any) error }) (ChiefWakeup, error) {
 	var w ChiefWakeup
+	var match string
 	err := row.Scan(
 		&w.ID, &w.SourceInboxID, &w.Kind, &w.Note, &w.WakeAt, &w.WatchInboxID,
+		&w.WatchSource, &w.WatchKind, &match, &w.ExpiresAt,
 		&w.Hop, &w.Status, &w.FiredInboxID,
 		&w.CreatedAt, &w.FiredAt, &w.CancelledAt,
 	)
 	if err != nil {
 		return ChiefWakeup{}, fmt.Errorf("read chief wakeup: %w", err)
+	}
+	if match != "" {
+		fields, err := decodePayloadFields(json.RawMessage(match))
+		if err == nil {
+			w.WatchMatch, err = config.NormalizeMatch(fields)
+		}
+		if err != nil {
+			return ChiefWakeup{}, fmt.Errorf("read chief wakeup #%d match: %w", w.ID, err)
+		}
 	}
 	return w, nil
 }

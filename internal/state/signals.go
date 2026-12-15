@@ -123,9 +123,13 @@ func validSingleLine(s string, maxRunes int) bool {
 // count.
 //
 // When any trigger names the event's source, the event is delivered only if
-// at least one trigger matches it, and PublishEvent returns 0 otherwise. The
-// signal's text lists every matching trigger with its note. Events from other
-// sources are explicit submissions and always delivered.
+// at least one trigger or pending event watch matches it, and PublishEvent
+// returns 0 otherwise. The signal's text lists every matching watch and
+// trigger with its note. Events from other sources are explicit submissions
+// and always delivered.
+//
+// Matching watches fire with the delivered item, which then continues their
+// wakeup chain: it takes the oldest watch's parent and the highest hop.
 func (s *Store) PublishEvent(ctx context.Context, event InboxEvent, triggers map[string]config.Trigger) (int64, error) {
 	if !config.ValidEventName(event.Source) {
 		return 0, fmt.Errorf("invalid event source %q (expected 1-%d lowercase letters, digits, '.', '_' or '-', starting with a letter or digit)", event.Source, config.MaxEventNameLen)
@@ -147,38 +151,66 @@ func (s *Store) PublishEvent(ctx context.Context, event InboxEvent, triggers map
 	}
 	defer tx.Rollback()
 
+	now := time.Now().UnixMilli()
+	if err := expireWatches(ctx, tx, now); err != nil {
+		return 0, err
+	}
 	id, err := publishedEventID(ctx, tx, event)
-	if err != nil || id != 0 {
-		return id, err
-	}
-
-	matched, subscribed, err := matchTriggers(event, triggers)
 	if err != nil {
 		return 0, err
 	}
-	if subscribed && len(matched) == 0 {
-		return 0, nil
-	}
-	var text string
-	if len(matched) > 0 {
-		lines := make([]string, 0, len(matched))
-		for _, name := range matched {
-			line := "Trigger " + name
-			if note := triggers[name].Note; note != "" {
-				line += ": " + note
-			}
-			lines = append(lines, line)
-		}
-		text = strings.Join(lines, "\n")
-		event.TriggerRef = "trigger " + matched[0]
-		if len(matched) > 1 {
-			event.TriggerRef += fmt.Sprintf(" (+%d more)", len(matched)-1)
-		}
+	if id != 0 {
+		return id, tx.Commit()
 	}
 
-	id, err = insertChiefSignal(ctx, tx, chiefSignalRow{Text: text, Event: event, CreatedAt: time.Now().UnixMilli()})
+	payload, err := decodePayloadFields(event.Payload)
 	if err != nil {
 		return 0, err
+	}
+	matched, subscribed := matchTriggers(event, triggers, payload)
+	watches, err := matchWatches(ctx, tx, event, payload)
+	if err != nil {
+		return 0, err
+	}
+	if subscribed && len(matched) == 0 && len(watches) == 0 {
+		return 0, tx.Commit()
+	}
+
+	row := chiefSignalRow{CreatedAt: now}
+	var lines, refs []string
+	for _, w := range watches {
+		lines = append(lines, fmt.Sprintf("Watch #%d: %s", w.ID, w.Note))
+		refs = append(refs, fmt.Sprintf("wakeup #%d", w.ID))
+		row.Hop = max(row.Hop, w.Hop)
+	}
+	if len(watches) > 0 {
+		row.ParentID = watches[0].SourceInboxID
+	}
+	for _, name := range matched {
+		line := "Trigger " + name
+		if note := triggers[name].Note; note != "" {
+			line += ": " + note
+		}
+		lines = append(lines, line)
+		refs = append(refs, "trigger "+name)
+	}
+	if len(refs) > 0 {
+		row.Text = strings.Join(lines, "\n")
+		event.TriggerRef = refs[0]
+		if len(refs) > 1 {
+			event.TriggerRef += fmt.Sprintf(" (+%d more)", len(refs)-1)
+		}
+	}
+	row.Event = event
+
+	id, err = insertChiefSignal(ctx, tx, row)
+	if err != nil {
+		return 0, err
+	}
+	for _, w := range watches {
+		if _, err := markWakeupFired(ctx, tx, w.ID, id, now); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit event: %w", err)
@@ -188,12 +220,7 @@ func (s *Store) PublishEvent(ctx context.Context, event InboxEvent, triggers map
 
 // matchTriggers returns the sorted names of triggers that match the event, and
 // whether any trigger names its source.
-func matchTriggers(event InboxEvent, triggers map[string]config.Trigger) ([]string, bool, error) {
-	payload, err := decodePayloadFields(event.Payload)
-	if err != nil {
-		return nil, false, err
-	}
-
+func matchTriggers(event InboxEvent, triggers map[string]config.Trigger, payload map[string]any) ([]string, bool) {
 	var matched []string
 	subscribed := false
 	for _, name := range slices.Sorted(maps.Keys(triggers)) {
@@ -206,7 +233,34 @@ func matchTriggers(event InboxEvent, triggers map[string]config.Trigger) ([]stri
 			matched = append(matched, name)
 		}
 	}
-	return matched, subscribed, nil
+	return matched, subscribed
+}
+
+// matchWatches returns the pending event watches, oldest first, that match
+// the event. Both observation and delivery must fall within the watch lifetime.
+func matchWatches(ctx context.Context, tx *sql.Tx, event InboxEvent, payload map[string]any) ([]ChiefWakeup, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+wakeupSelectColumns+` FROM chief_wakeups
+		WHERE status = 'pending' AND kind = 'event' AND watch_source = ? AND watch_kind = ?
+		  AND created_at <= ? AND ? < expires_at
+		ORDER BY id
+	`, event.Source, event.Kind, event.OccurredAt, event.OccurredAt)
+	if err != nil {
+		return nil, fmt.Errorf("query event watches: %w", err)
+	}
+	defer rows.Close()
+
+	var matched []ChiefWakeup
+	for rows.Next() {
+		w, err := scanChiefWakeup(rows)
+		if err != nil {
+			return nil, err
+		}
+		if config.MatchFields(w.WatchMatch, payload) {
+			matched = append(matched, w)
+		}
+	}
+	return matched, rows.Err()
 }
 
 // decodePayloadFields decodes a payload's top-level fields, keeping numbers
