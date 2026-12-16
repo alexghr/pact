@@ -230,7 +230,20 @@ func (s *inboxScheduler) provision(ctx context.Context, requested config.HostCon
 		}
 		run, err = restoreSessionRun(ctx, s.store, saved.ID, req.ConfigPath, workspacePermissions(profiles, saved.Workspace))
 	default:
-		current := s.sessions[req.SessionID]
+		id := req.SessionID
+		if id == 0 {
+			// Attach defaults to the session resume would select.
+			last, lastErr := s.store.LastSession(ctx)
+			if errors.Is(lastErr, sql.ErrNoRows) {
+				return 0, nil, errors.New("no sessions to attach")
+			}
+			if lastErr != nil {
+				return 0, nil, lastErr
+			}
+			id = last.ID
+		}
+
+		current := s.sessions[id]
 		if current != nil {
 			select {
 			case <-current.done:
@@ -238,7 +251,7 @@ func (s *inboxScheduler) provision(ctx context.Context, requested config.HostCon
 			default:
 			}
 		}
-		return req.SessionID, current, nil
+		return id, current, nil
 	}
 	if err != nil {
 		return 0, nil, err

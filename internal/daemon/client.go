@@ -37,6 +37,7 @@ func Start(ctx context.Context, opts StartOptions) error {
 	return connect(ctx, req)
 }
 
+// Attach joins a live run. Zero selects the last used session, as Resume does.
 func Attach(ctx context.Context, id int64) error {
 	return connect(ctx, request{SessionID: id})
 }

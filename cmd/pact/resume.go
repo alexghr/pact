@@ -97,8 +97,6 @@ func parseAttachOptions(args []string, out io.Writer) (attachOptions, error) {
 		}
 
 		opts.sessionID = id
-	} else {
-		return opts, fmt.Errorf("missing sessionID")
 	}
 
 	return opts, nil

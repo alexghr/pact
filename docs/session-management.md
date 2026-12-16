@@ -73,8 +73,10 @@ prompts automatically.
 
 Start `pact daemon` before running sessions. `pact` or `pact start` provisions a
 managed session and attaches the terminal; `pact -d` or `pact start -d` (also
-`--detach`) only prints its ID. `pact attach ID` joins the same running native
-TUI. Ctrl-] detaches without cancelling the execution. All start, resume, and
+`--detach`) only prints its ID. `pact attach [ID]` joins the same running native
+TUI. Omitting the ID selects the session `pact resume` would choose; attach
+never restores a stopped session, so a stopped selection reports an error
+directing to `pact resume ID`. Ctrl-] detaches without cancelling the execution. All start, resume, and
 setup requests use this supervisor; setup runs are ephemeral (no catalogue
 record, workspace, or state volume) and cancel on client disconnect.
 

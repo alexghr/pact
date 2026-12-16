@@ -196,13 +196,19 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 			t.Fatalf("resume %d did not reuse active run: %+v, %p, %v", id, selected, live, err)
 		}
 	}
+	scheduler := inboxScheduler{store: store, sessions: sessions}
+	for _, id := range []int64{saved.ID, 0} {
+		selected, live, err := scheduler.provision(t.Context(), config.HostConfig{}, request{SessionID: id})
+		if err != nil || selected != saved.ID || live != current {
+			t.Fatalf("attach %d did not join active run: %d, %p, %v", id, selected, live, err)
+		}
+	}
 	close(current.done)
 	// Before FinishExecution commits, resume and attach must reject the unowned run
 	// even while the finished liveSession remains in the in-memory registry.
 	if _, _, err := resumeTarget(t.Context(), store, sessions, saved.ID); err == nil || !strings.Contains(err.Error(), "unconfirmed stop") {
 		t.Fatalf("resume with unfinished execution = %v, want unconfirmed stop", err)
 	}
-	scheduler := inboxScheduler{store: store, sessions: sessions}
 	if _, live, err := scheduler.provision(t.Context(), config.HostConfig{}, request{SessionID: saved.ID}); err != nil || live != nil {
 		t.Fatalf("attach with finished liveSession = (%p, %v), want (nil, nil)", live, err)
 	}
@@ -212,6 +218,13 @@ func TestResumeSelectsLiveOrSavedSession(t *testing.T) {
 
 	if err := store.FinishExecution(t.Context(), saved.ExecutionID, state.Succeeded, 0, "", ""); err != nil {
 		t.Fatal(err)
+	}
+	// Attach without an ID selects the stopped session and reports it instead of restoring it.
+	if selected, live, err := scheduler.provision(t.Context(), config.HostConfig{}, request{}); err != nil || selected != saved.ID || live != nil {
+		t.Fatalf("attach to stopped last session = (%d, %p, %v), want (%d, nil, nil)", selected, live, err, saved.ID)
+	}
+	if err := closedSessionError(t.Context(), store, saved.ID); err == nil || !strings.Contains(err.Error(), "is stopped") {
+		t.Fatalf("attach to stopped session = %v, want stopped", err)
 	}
 	for _, owned := range []map[int64]*liveSession{sessions, nil} {
 		selected, live, err := resumeTarget(t.Context(), store, owned, saved.ID)
@@ -296,6 +309,23 @@ func TestDaemonSocketLifecycle(t *testing.T) {
 		if !strings.Contains(result.Error, want) {
 			t.Fatalf("resume %d without a saved session: %+v", id, result)
 		}
+	}
+	attach, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = attach.SetDeadline(time.Now().Add(time.Second))
+	if err := json.NewEncoder(attach).Encode(request{}); err != nil {
+		t.Fatal(err)
+	}
+	var attached response
+	err = json.NewDecoder(attach).Decode(&attached)
+	_ = attach.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(attached.Error, "no sessions to attach") {
+		t.Fatalf("attach without a saved session: %+v", attached)
 	}
 	otherPath := filepath.Join(t.TempDir(), "config.yaml")
 	other := cfg
