@@ -9,7 +9,7 @@
 Add a modeline at the top of `config.yaml` pointing to either the repository's raw URL or a local Pact checkout:
 
 ```yaml
-# yaml-language-server: $schema=https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/alexghr/pact/main/config.schema.json
 ```
 
 ```yaml
@@ -21,7 +21,7 @@ Alternatively, associate the schema by glob in your editor settings. For VS Code
 ```json
 {
   "yaml.schemas": {
-    "https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json": "**/pact/config.yaml"
+    "https://raw.githubusercontent.com/alexghr/pact/main/config.schema.json": "**/pact/config.yaml"
   }
 }
 ```
@@ -31,17 +31,13 @@ Alternatively, associate the schema by glob in your editor settings. For VS Code
 Pact accepts and ignores a top-level `$schema` string key so JSON configs and YAML tools that read `$schema` directly work without breaking strict key checking:
 
 ```yaml
-$schema: https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json
+$schema: https://raw.githubusercontent.com/alexghr/pact/main/config.schema.json
 defaultHarness: pi
 ```
 
 ```json
 {
-  "$schema": "https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json",
+  "$schema": "https://raw.githubusercontent.com/alexghr/pact/main/config.schema.json",
   "defaultHarness": "pi"
 }
 ```
-
-## Keeping the schema in sync
-
-`internal/config/schema_test.go` resolves `config.schema.json` against the Draft-07 meta-schema and verifies that every YAML field on `config.HostConfig` (and nested config structs), all supported harness names from `harness.Names()`, and config limits/defaults match the schema. When adding or changing config fields, update `config.schema.json` and run `./shell p-ci`.

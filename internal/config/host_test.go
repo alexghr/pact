@@ -810,7 +810,7 @@ permissions:
 			name, content string
 			want          harness.Name
 		}{
-			{"yaml", "$schema: https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json\ndefaultHarness: claude\n", harness.Claude},
+			{"yaml", "$schema: https://raw.githubusercontent.com/alexghr/pact/main/config.schema.json\ndefaultHarness: claude\n", harness.Claude},
 			{"json", `{"$schema": "./config.schema.json", "defaultHarness": "agy"}`, harness.Agy},
 			{"schema only", "$schema: ./config.schema.json\n", ""},
 		} {

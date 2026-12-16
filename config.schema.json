@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json",
+  "$id": "https://raw.githubusercontent.com/alexghr/pact/main/config.schema.json",
   "title": "Pact Host Configuration",
   "description": "Host configuration for Pact (~/.config/pact/config.yaml or $XDG_CONFIG_HOME/pact/config.yaml). All top-level fields are optional.",
   "type": "object",
@@ -9,7 +9,7 @@
     "$schema": {
       "type": "string",
       "description": "Optional JSON Schema URI or file path for editor validation and autocompletion. Ignored by Pact at runtime.",
-      "examples": ["https://forge.alexghr.me/ag/pact/raw/branch/main/config.schema.json"]
+      "examples": ["https://raw.githubusercontent.com/alexghr/pact/main/config.schema.json"]
     },
     "defaultHarness": {
       "description": "Default agent harness used when a session, Chief, or staff profile does not specify one.",
