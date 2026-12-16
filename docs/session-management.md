@@ -310,7 +310,7 @@ at or after creation and before expiry, and arrive while the watch is still
 pending. Expired watches free capacity without notifying Chief.
 
 A single item preserves all matches: one `Watch #<id>: <note>` line per watch,
-then `Trigger <name>[: <note>]` per subscription. `trigger_ref` names the first
+then `Trigger <name>[: <prompt>]` per subscription. `trigger_ref` names the first
 match and counts any others. The item takes the oldest watch's parent and
 the highest hop. Every matching watch becomes `fired` against that item.
 

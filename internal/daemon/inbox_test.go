@@ -2301,7 +2301,7 @@ func TestChiefTriagesSubscribedEventAfterRestart(t *testing.T) {
 	cfg.Staff = map[string]config.Staff{"bob": {Description: "Backend"}}
 	cfg.Triggers = map[string]config.Trigger{"failingTests": {
 		Source: "home-ci", Kind: "ci.failed", Match: map[string]any{"job": "test", "attempt": 1},
-		Note: "Decide whether the failure needs a fix.",
+		Prompt: "Decide whether the failure needs a fix.",
 	}}
 	writeHostConfig(t, configPath, cfg)
 	cfg, err := config.Load(configPath)
@@ -2543,7 +2543,7 @@ func TestScheduleQueuesFreshChiefTurn(t *testing.T) {
 
 	// Chief is busy with an operator item when the schedule is added and falls due.
 	busy := claimChiefInbox(t, ctx, store, "operator request")
-	desk := config.Trigger{Cron: "30 8 * * *", Timezone: "UTC", Note: "Tidy the desk notes.", Effort: "low"}
+	desk := config.Trigger{Cron: "30 8 * * *", Timezone: "UTC", Prompt: "Tidy the desk notes.", Effort: "low"}
 	cfg.Triggers = map[string]config.Trigger{"desk": desk}
 	writeHostConfig(t, configPath, cfg)
 	tick(at(15, 7, 0))

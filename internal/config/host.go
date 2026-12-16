@@ -87,18 +87,18 @@ type Staff struct {
 // Trigger brings something to Chief's attention. An event trigger selects
 // events published by one source: an event matches when its source and kind
 // are equal and each match field equals the payload's top-level field of that
-// name. A schedule queues its note for Chief at the times a cron expression
+// name. A schedule queues its prompt for Chief at the times a cron expression
 // selects in a time zone, optionally with Chief execution settings:
 //
 //	pactReviews:
 //	  source: private-forge
 //	  kind: review.changes_requested
 //	  match: {repository: ag/pact}
-//	  note: Decide whether the review needs follow-up.
+//	  prompt: Decide whether the review needs follow-up.
 //	deskMaintenance:
 //	  cron: "30 7 * * 1-5"
 //	  timezone: Europe/London
-//	  note: Tidy the desk notes.
+//	  prompt: Tidy the desk notes.
 //	  effort: low
 type Trigger struct {
 	Source   string         `yaml:"source,omitempty"`
@@ -109,7 +109,7 @@ type Trigger struct {
 	Harness  harness.Name   `yaml:"harness,omitempty"`
 	Model    string         `yaml:"model,omitempty"`
 	Effort   string         `yaml:"effort,omitempty"`
-	Note     string         `yaml:"note,omitempty"`
+	Prompt   string         `yaml:"prompt,omitempty"`
 	Disabled bool           `yaml:"disabled,omitempty"`
 	schedule cron.Schedule
 }
@@ -124,8 +124,8 @@ func (t Trigger) NextOccurrence(now time.Time) time.Time {
 }
 
 const (
-	MaxTriggerNameLen   = 32
-	MaxTriggerNoteRunes = 500
+	MaxTriggerNameLen     = 32
+	MaxTriggerPromptRunes = 500
 	// MaxEventNameLen bounds event kind and source names.
 	MaxEventNameLen = 64
 )
@@ -549,9 +549,9 @@ func validateTrigger(name string, trigger Trigger) (Trigger, error) {
 		return Trigger{}, fmt.Errorf("invalid trigger name %q (expected 1-%d ASCII letters, digits, '-' or '_', starting with letter or digit)", name, MaxTriggerNameLen)
 	}
 
-	trigger.Note = strings.TrimSpace(trigger.Note)
-	if !utf8.ValidString(trigger.Note) || utf8.RuneCountInString(trigger.Note) > MaxTriggerNoteRunes {
-		return Trigger{}, fmt.Errorf("triggers.%s.note must be UTF-8 of at most %d characters", name, MaxTriggerNoteRunes)
+	trigger.Prompt = strings.TrimSpace(trigger.Prompt)
+	if !utf8.ValidString(trigger.Prompt) || utf8.RuneCountInString(trigger.Prompt) > MaxTriggerPromptRunes {
+		return Trigger{}, fmt.Errorf("triggers.%s.prompt must be UTF-8 of at most %d characters", name, MaxTriggerPromptRunes)
 	}
 	if trigger.Cron != "" {
 		return validateSchedule(name, trigger)
@@ -603,8 +603,8 @@ func validateSchedule(name string, trigger Trigger) (Trigger, error) {
 		return Trigger{}, fmt.Errorf("invalid triggers.%s.cron %q: it never runs", name, trigger.Cron)
 	}
 
-	if trigger.Note == "" {
-		return Trigger{}, fmt.Errorf("triggers.%s.note is required for a schedule; it is Chief's instruction", name)
+	if trigger.Prompt == "" {
+		return Trigger{}, fmt.Errorf("triggers.%s.prompt is required for a schedule; it is Chief's instruction", name)
 	}
 	if trigger.Harness != "" && !trigger.Harness.Valid() {
 		return Trigger{}, fmt.Errorf("invalid triggers.%s.harness %q (expected agy, claude, or pi)", name, trigger.Harness)

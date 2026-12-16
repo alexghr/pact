@@ -124,9 +124,9 @@ func validSingleLine(s string, maxRunes int) bool {
 //
 // When any trigger names the event's source, the event is delivered only if
 // at least one trigger or pending event watch matches it, and PublishEvent
-// returns 0 otherwise. The signal's text lists every matching watch and
-// trigger with its note. Events from other sources are explicit submissions
-// and always delivered.
+// returns 0 otherwise. The signal's text lists every matching watch (with its
+// note) and trigger (with its prompt). Events from other sources are explicit
+// submissions and always delivered.
 //
 // Matching watches fire with the delivered item, which then continues their
 // wakeup chain: it takes the oldest watch's parent and the highest hop.
@@ -188,8 +188,8 @@ func (s *Store) PublishEvent(ctx context.Context, event InboxEvent, triggers map
 	}
 	for _, name := range matched {
 		line := "Trigger " + name
-		if note := triggers[name].Note; note != "" {
-			line += ": " + note
+		if prompt := triggers[name].Prompt; prompt != "" {
+			line += ": " + prompt
 		}
 		lines = append(lines, line)
 		refs = append(refs, "trigger "+name)

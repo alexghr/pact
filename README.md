@@ -198,7 +198,7 @@ triggers:
     kind: review.changes_requested
     match:
       repository: ag/pact
-    note: Decide whether the review needs follow-up.
+    prompt: Decide whether the review needs follow-up.
 ```
 
 Once any trigger names a source, that source's events are queued for Chief only
@@ -209,9 +209,9 @@ source and kind are equal and every `match` field equals the payload's
 top-level field of that name (string, integer or boolean; exact match, so
 `12` matches the number `12` but not the string `"12"` or `12.0`). Publish
 numeric IDs above 2^53-1 as strings, since Chief cannot watch larger numbers
-exactly. The signal text lists each matching trigger and watch with its note,
+exactly. The signal text lists each matching trigger (with its prompt) and watch (with its note),
 so overlapping matches still yield one item. Trigger names use ASCII letters,
-digits, `-` or `_` (at most 32 characters); notes are at most 500 characters.
+digits, `-` or `_` (at most 32 characters); prompts are at most 500 characters.
 Unknown fields and invalid values are rejected when the config loads.
 
 `publish` reads the config each time, so trigger edits apply to the next
@@ -221,7 +221,7 @@ the triggers are now. An ignored event leaves no record, so republishing it
 after a trigger change can deliver it.
 
 A trigger with `cron` instead of `source` and `kind` is a schedule: the daemon
-queues its `note` as Chief's instruction at the times the cron expression
+queues its `prompt` as Chief's instruction at the times the cron expression
 selects in `timezone`. Each occurrence is a fresh Chief turn of kind `schedule.due`, behind operator
 items like other signals. `harness`, `model` and `effort` optionally override
 the Chief settings for it, as `pact inbox add` would:
@@ -231,7 +231,7 @@ triggers:
   deskMaintenance:
     cron: "30 7 * * 1-5"   # 07:30 on weekdays
     timezone: Europe/London
-    note: Tidy the desk notes and archive finished work.
+    prompt: Tidy the desk notes and archive finished work.
     effort: low
 ```
 
@@ -241,7 +241,7 @@ triggers:
 `0 9 * * 1,5` runs at 09:00 on Mondays and Fridays and `0 8 1 * *` on the first
 of each month. As in standard cron, when both day fields are restricted, a day
 matching either runs. `timezone` is an IANA name such as `Europe/London` or
-`UTC`; `cron`, `timezone` and `note` are required. Daylight-saving changes can
+`UTC`; `cron`, `timezone` and `prompt` are required. Daylight-saving changes can
 skip a run or repeat a local time.
 
 Schedules are best-effort reminders. With Chief configured, the daemon checks

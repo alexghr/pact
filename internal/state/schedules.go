@@ -20,7 +20,7 @@ func (s *Store) QueueSchedule(ctx context.Context, name string, trigger config.T
 		return 0, err
 	}
 	return insertChiefSignal(ctx, s.db, chiefSignalRow{
-		Text: "Trigger " + name + ": " + trigger.Note,
+		Text: "Trigger " + name + ": " + trigger.Prompt,
 		Event: InboxEvent{
 			Kind:       EventKindScheduleDue,
 			OccurredAt: due.UnixMilli(),

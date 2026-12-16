@@ -895,7 +895,7 @@ func TestEventTriggersSelectEventsFromSubscribedSources(t *testing.T) {
 	triggers := map[string]config.Trigger{
 		"pactReviews": {Source: "forge", Kind: "review.submitted", Match: map[string]any{"repository": "ag/pact"}},
 		"rejections": {Source: "forge", Kind: "review.submitted", Match: map[string]any{"approved": false},
-			Note: "Decide whether the review needs follow-up."},
+			Prompt: "Decide whether the review needs follow-up."},
 		"bigPull": {Source: "forge", Kind: "pull.opened", Match: map[string]any{"number": int64(9007199254740992)}},
 	}
 	var keys int

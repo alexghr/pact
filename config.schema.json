@@ -395,7 +395,7 @@
     },
     "trigger": {
       "title": "Trigger",
-      "description": "Either an event trigger (selecting published events with source and kind) or a cron schedule (queueing a Chief instruction with cron, timezone, and note).",
+      "description": "Either an event trigger (selecting published events with source and kind) or a cron schedule (queueing a Chief instruction with cron, timezone, and prompt).",
       "oneOf": [
         { "$ref": "#/definitions/eventTrigger" },
         { "$ref": "#/definitions/scheduleTrigger" }
@@ -432,7 +432,7 @@
           "additionalProperties": { "type": ["string", "number", "boolean"] },
           "examples": [{ "repository": "ag/pact" }]
         },
-        "note": {
+        "prompt": {
           "type": "string",
           "maxLength": 500,
           "description": "Optional guidance (at most 500 characters) included in Chief's signal text when this trigger matches.",
@@ -450,7 +450,7 @@
       "description": "Queues a Chief instruction on a 5-field cron schedule in an IANA timezone. Schedules cannot set source, kind, or match.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["cron", "timezone", "note"],
+      "required": ["cron", "timezone", "prompt"],
       "properties": {
         "cron": {
           "type": "string",
@@ -466,7 +466,7 @@
           "description": "Required IANA timezone name (such as Europe/London or America/New_York) or UTC. 'Local' is rejected so schedule times do not depend on host TZ.",
           "examples": ["UTC", "Europe/London", "America/New_York"]
         },
-        "note": {
+        "prompt": {
           "type": "string",
           "minLength": 1,
           "maxLength": 500,

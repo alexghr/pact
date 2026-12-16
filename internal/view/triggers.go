@@ -18,7 +18,7 @@ type triggerStatus struct {
 	Kind             string `json:"kind,omitempty"`
 	Cron             string `json:"cron,omitempty"`
 	Timezone         string `json:"timezone,omitempty"`
-	Note             string `json:"note,omitempty"`
+	Prompt           string `json:"prompt,omitempty"`
 	Disabled         bool   `json:"disabled"`
 	NextOccurrenceAt int64  `json:"nextOccurrenceAt,omitempty"`
 }
@@ -31,7 +31,7 @@ func WriteTriggerList(out io.Writer, configured map[string]config.Trigger, now t
 		t := configured[name]
 		status := triggerStatus{
 			Name: name, Source: t.Source, Kind: t.Kind, Cron: t.Cron,
-			Timezone: t.Timezone, Note: t.Note, Disabled: t.Disabled,
+			Timezone: t.Timezone, Prompt: t.Prompt, Disabled: t.Disabled,
 		}
 		if next := t.NextOccurrence(now); !next.IsZero() {
 			status.NextOccurrenceAt = next.UnixMilli()
@@ -43,7 +43,7 @@ func WriteTriggerList(out io.Writer, configured map[string]config.Trigger, now t
 	}
 
 	writer := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	if _, err := fmt.Fprintln(writer, "NAME\tWHEN\tSTATUS\tNEXT\tNOTE"); err != nil {
+	if _, err := fmt.Fprintln(writer, "NAME\tWHEN\tSTATUS\tNEXT\tPROMPT"); err != nil {
 		return err
 	}
 	for _, trigger := range triggers {
@@ -57,7 +57,7 @@ func WriteTriggerList(out io.Writer, configured map[string]config.Trigger, now t
 		}
 		if _, err := fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%q\n",
 			trigger.Name, when, status, formatOptionalTime(trigger.NextOccurrenceAt),
-			PreviewText(trigger.Note, previewMaxRunes)); err != nil {
+			PreviewText(trigger.Prompt, previewMaxRunes)); err != nil {
 			return err
 		}
 	}
