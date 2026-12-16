@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ type HostConfig struct {
 	Chief            *Chief               `yaml:"chief,omitempty"`
 	Staff            map[string]Staff     `yaml:"staff,omitempty"`
 	Triggers         map[string]Trigger   `yaml:"triggers,omitempty"`
+	Pkgs             []string             `yaml:"pkgs,omitempty"`
 	DatabasePath     string               `yaml:"databasePath,omitempty"`
 	WorkspaceRoot    string               `yaml:"workspaceRoot,omitempty"`
 	HarnessStateRoot string               `yaml:"harnessStateRoot,omitempty"`
@@ -317,6 +319,17 @@ func Load(path string) (HostConfig, error) {
 		cfg.Triggers[name] = trigger
 	}
 
+	seenPkgs := make(map[string]struct{}, len(cfg.Pkgs))
+	for i, pkg := range cfg.Pkgs {
+		if err := ValidatePkg(pkg); err != nil {
+			return HostConfig{}, fmt.Errorf("pkgs[%d]: %w", i, err)
+		}
+		if _, exists := seenPkgs[pkg]; exists {
+			return HostConfig{}, fmt.Errorf("duplicate pkgs[%d] %q", i, pkg)
+		}
+		seenPkgs[pkg] = struct{}{}
+	}
+
 	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" || cfg.HarnessStateRoot == "" || cfg.OAuthDir == "" {
 		dir, err := defaultStateDir()
 		if err != nil {
@@ -497,21 +510,35 @@ func applyProfileDefaults(overrideHarness harness.Name, model, effort string, pr
 	return overrideHarness, model, effort
 }
 
+var (
+	pkgNamePattern     = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_+-]*(\.[A-Za-z0-9_][A-Za-z0-9_+-]*)*$`)
+	mcpNamePattern     = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	staffNamePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+	triggerNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+	eventNamePattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+)
+
+// ValidatePkg reports whether name is a valid nixpkgs attribute path
+// (dot-separated segments of ASCII letters, digits, '_', '-', or '+', each
+// starting with a letter, digit, or '_').
+func ValidatePkg(name string) error {
+	if name == "" {
+		return errors.New("package name must not be empty")
+	}
+	if !pkgNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid nixpkgs attribute path %q (expected dot-separated segments of ASCII letters, digits, '_', '-', or '+', without flake prefixes)", name)
+	}
+	return nil
+}
+
 // ValidateMCPName reports whether name is a valid, non-reserved MCP server
 // identifier (ASCII letters, digits, '-' or '_').
 func ValidateMCPName(name string) error {
 	if name == "pact_chief" || name == "pact_staff" {
 		return fmt.Errorf("mcp.%s is reserved", name)
 	}
-	if name == "" {
+	if !mcpNamePattern.MatchString(name) {
 		return fmt.Errorf("invalid mcp server name %q (expected ASCII letters, digits, '-' or '_')", name)
-	}
-	for i := range len(name) {
-		c := name[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if !isAlphaNum && c != '-' && c != '_' {
-			return fmt.Errorf("invalid mcp server name %q (expected ASCII letters, digits, '-' or '_')", name)
-		}
 	}
 	return nil
 }
@@ -520,21 +547,8 @@ func ValidateMCPName(name string) error {
 // identifier (ASCII letters, digits, '-' or '_', starting with an ASCII letter
 // or digit, and not matching the built-in targets "chief" or "human").
 func ValidateStaffName(name string) error {
-	if name == "" {
+	if !staffNamePattern.MatchString(name) {
 		return fmt.Errorf("invalid staff name %q (expected ASCII letters, digits, '-' or '_', starting with letter or digit)", name)
-	}
-	for i := range len(name) {
-		c := name[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if i == 0 {
-			if !isAlphaNum {
-				return fmt.Errorf("invalid staff name %q (expected ASCII letters, digits, '-' or '_', starting with letter or digit)", name)
-			}
-			continue
-		}
-		if !isAlphaNum && c != '-' && c != '_' {
-			return fmt.Errorf("invalid staff name %q (expected ASCII letters, digits, '-' or '_', starting with letter or digit)", name)
-		}
 	}
 	switch strings.ToLower(name) {
 	case "chief", "human":
@@ -545,7 +559,7 @@ func ValidateStaffName(name string) error {
 
 // validateTrigger checks a trigger and normalizes its match values.
 func validateTrigger(name string, trigger Trigger) (Trigger, error) {
-	if len(name) > MaxTriggerNameLen || !validTriggerName(name) {
+	if len(name) > MaxTriggerNameLen || !triggerNamePattern.MatchString(name) {
 		return Trigger{}, fmt.Errorf("invalid trigger name %q (expected 1-%d ASCII letters, digits, '-' or '_', starting with letter or digit)", name, MaxTriggerNameLen)
 	}
 
@@ -674,20 +688,6 @@ func MatchFields(match, payload map[string]any) bool {
 	return true
 }
 
-func validTriggerName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := range len(name) {
-		c := name[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if !isAlphaNum && (i == 0 || (c != '-' && c != '_')) {
-			return false
-		}
-	}
-	return true
-}
-
 // ReservedEventKind reports whether kind is one Pact records for its own
 // deliveries. They never come from a connector, so Chief can trust their
 // provenance, and no trigger or watch can select them.
@@ -702,18 +702,7 @@ func ReservedEventKind(kind string) bool {
 // ValidEventName accepts event kind and source names such as "ci.failed" or
 // "home-ci".
 func ValidEventName(name string) bool {
-	if name == "" || len(name) > MaxEventNameLen {
-		return false
-	}
-	for i, r := range name {
-		switch {
-		case 'a' <= r && r <= 'z', '0' <= r && r <= '9':
-		case i > 0 && (r == '.' || r == '_' || r == '-'):
-		default:
-			return false
-		}
-	}
-	return true
+	return len(name) <= MaxEventNameLen && eventNamePattern.MatchString(name)
 }
 
 func resolvePath(path, key string) (string, error) {

@@ -74,6 +74,17 @@
         "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
       },
       "additionalProperties": { "$ref": "#/definitions/trigger" }
+    },
+    "pkgs": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "Global Nix package attribute paths resolved against Pact's pinned nixpkgs in every agent session (for example, \"nodejs_24\", \"corepack\", \"kubernetes-helm\", \"opentofu\", or nested paths like \"python3Packages.pytest\"). Only each package's bin/ directory is exposed on PATH (library attributes such as \"python3Packages.requests\" add nothing and are not importable by language runtimes). Pact's built-in pact-tools take precedence over pkgs (so entries cannot override bundled tools like git, jq, curl, nix, or ripgrep); within pkgs, earlier entries win binary name collisions. Unfree packages are not enabled. Changes take effect on the next session without restarting the daemon.",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_+-]*(\\.[A-Za-z0-9_][A-Za-z0-9_+-]*)*$"
+      },
+      "examples": [["nodejs_24", "corepack", "kubernetes-helm", "opentofu"]]
     }
   },
   "definitions": {

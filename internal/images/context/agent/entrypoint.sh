@@ -30,4 +30,17 @@ if [[ "$(id -u)" == "0" ]]; then
   exec gosu pact "$0" "$@"
 fi
 
-exec nix shell path:/opt/pact/toolset#pact-tools --no-update-lock-file --command pact-start "$@"
+nix_args=(--no-update-lock-file)
+installables=(path:/opt/pact/toolset#pact-tools)
+if [[ -n "${PACT_PKGS:-}" ]]; then
+  read -r -a extra_pkgs <<< "$PACT_PKGS"
+  if (( ${#extra_pkgs[@]} > 0 )); then
+    nix_args+=(--inputs-from path:/opt/pact/toolset)
+    for pkg in "${extra_pkgs[@]}"; do
+      installables+=("nixpkgs#$pkg")
+    done
+  fi
+fi
+unset PACT_PKGS
+
+exec nix shell "${nix_args[@]}" "${installables[@]}" --command pact-start "$@"

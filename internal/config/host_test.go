@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -919,6 +920,118 @@ permissions:
 			name:      "unsupported permissions deny rejected",
 			content:   "permissions:\n  deny:\n    commands:\n      - \"rm\"\n",
 			wantError: "not found",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tt.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("Load() error = %v, want substring %q", err, tt.wantError)
+			}
+		})
+	}
+}
+
+func TestPkgsConfigValidation(t *testing.T) {
+	t.Run("valid attrpaths preserve order", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		content := "pkgs:\n  - nodejs_24\n  - corepack\n  - kubernetes-helm\n  - opentofu\n  - python3Packages.pytest\n  - openssl.bin\n  - _1password-cli\n  - gtk+3\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{
+			"nodejs_24",
+			"corepack",
+			"kubernetes-helm",
+			"opentofu",
+			"python3Packages.pytest",
+			"openssl.bin",
+			"_1password-cli",
+			"gtk+3",
+		}
+		if !slices.Equal(cfg.Pkgs, want) {
+			t.Fatalf("Pkgs = %v, want %v", cfg.Pkgs, want)
+		}
+	})
+
+	t.Run("empty list accepted", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("pkgs: []\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Pkgs) != 0 {
+			t.Fatalf("Pkgs = %v, want empty", cfg.Pkgs)
+		}
+	})
+
+	for _, tt := range []struct {
+		name      string
+		content   string
+		wantError string
+	}{
+		{
+			name:      "empty entry",
+			content:   "pkgs:\n  - \"\"\n",
+			wantError: "pkgs[0]: package name must not be empty",
+		},
+		{
+			name:      "whitespace in entry",
+			content:   "pkgs:\n  - \"nodejs_24 corepack\"\n",
+			wantError: "pkgs[0]: invalid nixpkgs attribute path",
+		},
+		{
+			name:      "flake prefix",
+			content:   "pkgs:\n  - nixpkgs#nodejs_24\n",
+			wantError: "pkgs[0]: invalid nixpkgs attribute path",
+		},
+		{
+			name:      "leading dot",
+			content:   "pkgs:\n  - .jq\n",
+			wantError: "pkgs[0]: invalid nixpkgs attribute path",
+		},
+		{
+			name:      "trailing dot",
+			content:   "pkgs:\n  - jq.\n",
+			wantError: "pkgs[0]: invalid nixpkgs attribute path",
+		},
+		{
+			name:      "empty segment",
+			content:   "pkgs:\n  - python3Packages..pytest\n",
+			wantError: "pkgs[0]: invalid nixpkgs attribute path",
+		},
+		{
+			name:      "leading hyphen",
+			content:   "pkgs:\n  - --impure\n",
+			wantError: "pkgs[0]: invalid nixpkgs attribute path",
+		},
+		{
+			name:      "nested segment leading hyphen",
+			content:   "pkgs:\n  - python3Packages.-pytest\n",
+			wantError: "pkgs[0]: invalid nixpkgs attribute path",
+		},
+		{
+			name:      "path separator",
+			content:   "pkgs:\n  - ./flake\n",
+			wantError: "pkgs[0]: invalid nixpkgs attribute path",
+		},
+		{
+			name:      "duplicate entry",
+			content:   "pkgs:\n  - opentofu\n  - corepack\n  - opentofu\n",
+			wantError: "duplicate pkgs[2] \"opentofu\"",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

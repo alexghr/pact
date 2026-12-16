@@ -15,7 +15,7 @@ the shared Nix service and private storage. The daemon runs
 `StartTerminal`, followed by `Cleanup`. Constructors allocate or restore
 persistent resources. `StartTerminal` owns transient service startup and terminal
 execution. Config loading resolves `databasePath`, `workspaceRoot`, and `harnessStateRoot`,
-validates their layout, and validates optional `defaultHarness`.
+validates their layout, and validates optional `defaultHarness` and `pkgs`.
 `session.New` receives the configured root for managed allocation.
 `state.Open` accepts an explicit database path, creates missing catalogue parent
 directories, and applies migrations.
@@ -38,7 +38,8 @@ roots in the shared Nix store. The shared container and volume names are not
 session data or catalogue entries. Restore reuses the private state and root key,
 and validates the recorded workspace. It does not search native history or choose another conversation.
 
-`StartTerminal` loads current host configuration, starts the Git broker and
+`StartTerminal` loads current host configuration, passes any configured
+global `pkgs` to the agent container, starts the Git broker and
 private HTTP bridge, starts DinD when requested, and asks the backend to prepare native
 state/authentication mounts and a launch request. It creates the agent container
 and attaches its terminal streams. Sessions use the native terminal UI; command

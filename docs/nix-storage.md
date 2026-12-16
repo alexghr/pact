@@ -55,6 +55,40 @@ The agent inherits the initial shell's `PATH` and can use ordinary `nix shell`,
 `nix develop`, and `nix build` commands for project dependencies. Pact does not
 create session GC roots or redirect user profiles into the shared volume.
 
+## Global packages
+
+Operators can configure a top-level `pkgs` list in `config.yaml` with nixpkgs
+attribute paths (such as `nodejs_24`, `corepack`, `kubernetes-helm`, `opentofu`,
+or nested paths like `python3Packages.pytest`) to expose their `bin/` executables
+on `PATH` in every agent session. Only `bin/` is added to `PATH`: library-only attributes
+such as `python3Packages.requests` add nothing, and the container's language
+runtimes cannot import libraries from `pkgs` (for example, the agent's `python3`
+cannot import `python3Packages.pytest`, though its `pytest` CLI in `bin/` is on
+`PATH`).
+
+When `pkgs` is non-empty, `Session.StartTerminal` passes the space-separated
+list to the agent container via `PACT_PKGS`. `entrypoint.sh` appends
+`--inputs-from path:/opt/pact/toolset` and `nixpkgs#<pkg>` installables after
+`path:/opt/pact/toolset#pact-tools` in its `nix shell
+--no-update-lock-file` invocation, then unsets `PACT_PKGS`. This resolves
+packages against the pinned `nixpkgs` revision in
+`internal/images/context/agent/env/flake.lock` with pure evaluation
+(`allowUnfree = false`) and no flake registry lookup or custom cache links.
+
+The first session after enabling or changing `pkgs` (or after garbage
+collection) downloads or builds missing closures through the shared daemon,
+streaming Nix progress directly to the session terminal. Subsequent sessions
+reuse the store outputs from the shared daemon without re-downloading. Because
+`path:/opt/pact/toolset#pact-tools` precedes the `nixpkgs#<pkg>` installables
+in the same `nix shell`, `PATH` is ordered as project shells (`devenv` /
+`nix shell`) → `pact-tools` → global `pkgs` (in configured order) → base
+container paths. Bundled tools in `pact-tools` (such as `git`, `jq`, `curl`,
+`nix`, and `ripgrep`) cannot be shadowed by `pkgs`, and overlapping entries
+within `pkgs` (such as `nodejs_24` and `corepack`) coexist with earlier entries
+taking precedence. Ephemeral `pact setup` and auth-refresh containers do not
+set `PACT_PKGS`. Changes to `pkgs` take effect on the next session launch or
+cold resume without restarting `pact daemon`.
+
 ## Garbage collection
 
 Pact does not run or schedule Nix garbage collection. The daemon sets
@@ -96,6 +130,7 @@ Retire old resources manually after the sessions using them have stopped.
 
 The CI suite does not run Docker/Nix storage integration checks. Validate live
 storage changes with disposable Docker volumes: check initial and nested Nix
-shells, source builds through the daemon, shared package reuse, private state,
-read-only store mounts, daemon compatibility, and rebuilding a deleted package
-cache. Remove only the disposable resources created for validation.
+shells, source builds through the daemon, shared package reuse, global `pkgs`
+resolution and post-GC rebuild, private state, read-only store mounts,
+daemon compatibility, and rebuilding a deleted package cache. Remove only the
+disposable resources created for validation.

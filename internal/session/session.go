@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/alexghr/pact/internal/agy"
@@ -224,6 +225,9 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		"PACT_BINDING_URL="+s.bridge.AgentURL()+"/harness/binding",
 		"PACT_AUTH_URL="+s.bridge.AgentURL()+authPath,
 	)
+	if len(settings.Pkgs) > 0 {
+		agent.Env = append(agent.Env, "PACT_PKGS="+strings.Join(settings.Pkgs, " "))
+	}
 	bridgeConfig := s.bridge.ContainerConfig()
 	for _, mount := range bridgeConfig.ReadOnlyMounts {
 		agent.Mounts = append(agent.Mounts, docker.Mount{Type: docker.MountBind, Source: mount.Source, Target: mount.Target, ReadOnly: true})
