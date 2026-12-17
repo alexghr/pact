@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/alexghr/pact/internal/cli"
 	"github.com/alexghr/pact/internal/daemon"
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/session"
@@ -66,7 +67,7 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 	addConfigPathFlag(flags, &opts.configPath)
 
 	flags.BoolVar(&opts.detach, "detach", false, "Return without attaching")
-	flags.BoolVar(&opts.detach, "d", false, "Alias for --detach")
+	cli.AliasFlag(flags, "detach", "d")
 
 	flags.BoolVar(&opts.dind, "dind", false, "Give the agent a dedicated Docker-in-Docker daemon")
 	flags.BoolVar(&opts.hostNet, "hostnet", false, "Run the container on the host's network")
@@ -74,17 +75,18 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 	var rawHarness string
 	flags.StringVar(&rawHarness, "harness", "", "Agent harness (agy, claude, or pi; default: config defaultHarness or pi)")
 	flags.StringVar(&opts.model, "model", "", "Model ID (omit to use the harness default)")
-	flags.StringVar(&opts.model, "m", opts.model, "Alias for --model")
+	cli.AliasFlag(flags, "model", "m")
 
 	flags.StringVar(&opts.effort, "effort", "", "Reasoning effort (omit to use the model default)")
-	flags.StringVar(&opts.effort, "e", opts.effort, "Alias for --effort")
+	cli.AliasFlag(flags, "effort", "e")
 
 	flags.StringVar(&opts.prompt, "prompt", "", "Initial task input (not replayed on resume)")
-	flags.StringVar(&opts.prompt, "p", "", "Alias for --prompt")
+	cli.AliasFlag(flags, "prompt", "p")
 
 	flags.StringVar(&opts.workspace, "workspace", "", "Use an existing workspace directory (default: a fresh managed workspace)")
-	flags.StringVar(&opts.workspace, "w", "", "Alias for --workspace")
+	cli.AliasFlag(flags, "workspace", "w")
 	flags.StringVar(&opts.staff, "staff", "", "Start a session in the named staff member's workspace")
+	cli.AliasFlag(flags, "staff", "s")
 	flags.BoolVar(&opts.chief, "chief", false, "Start a session in the Chief's workspace")
 
 	if err := flags.Parse(args); err != nil {
@@ -98,7 +100,7 @@ func parseStartOptions(args []string, out io.Writer) (startOptions, error) {
 	var staffSet, workspaceSet bool
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "staff":
+		case "s", "staff":
 			staffSet = true
 		case "w", "workspace":
 			workspaceSet = true

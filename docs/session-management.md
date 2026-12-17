@@ -278,8 +278,8 @@ settles so containers are removed and per-target queues advance promptly:
    ends the session nor requests a wakeup.
 
 `pact inbox dismiss ID` transitions a `queued` item to `dismissed`.
-`pact inbox add --parent ID` (or `--reply ID`) links a new item to an existing
-parent item via `parent_id`. `pact inbox show --json ID` exposes `id`,
+`pact inbox add -p`/`--parent ID` (or `-r`/`--reply ID`) links a new item to an existing
+parent item via `parent_id`. `pact inbox show -j`/`--json ID` exposes `id`,
 `parentId`, `target`, `source`, `harness`, `model`, `effort`, `status`,
 `detail`, `sessionId`, `createdAt`, `acceptedAt`, `launchedAt`, `deliveredAt`,
 `event` (`kind`, `source`, `key`, `occurredAt`, `payload`, `triggerRef`) for fired
@@ -418,7 +418,7 @@ unavailable saved reference produces a backend error, rather than selecting
 another native conversation.
 
 `pact sessions list` shows Pact IDs, harnesses, execution outcomes, catalogue update times, and work summaries, defaulting to active (`starting`, `running`, `stopUnconfirmed`) sessions. Manual sessions display their normalized title; inbox-linked sessions resolve their direct inbox item and originating root item (walking `parent_id`) in batched queries and display `<target> (#<id>): <preview>` or `<target> (#<id> ← #<rootId>): <originating preview>` truncated to 80 runes. `show ID` also exposes the saved reference, linked inbox item and brief preview, and originating root item and preview when different. The JSON field for the harness is `backend`; `--json` on both `list` and `show` preserves all session fields and adds an optional `inbox` object (`id`, `parentId`, `target`, `source`, `status`, `text`, and optional `root` with the same item fields) when the session is linked to an inbox item.
-Listing supports `--workspace PATH`, `--status STATUS`, `-s`/`--since TIME`, and `-a`/`--all`. Native thread
+Listing supports `-w`/`--workspace PATH`, `--status STATUS`, `-s`/`--since TIME`, `-a`/`--all`, and `-j`/`--json`. Native thread
 listings, combined `ID:THREAD_ID` targeting, and native-title synchronization have
 been removed.
 

@@ -100,6 +100,7 @@ func exitCode(err error) int {
 func addConfigPathFlag(flags *flag.FlagSet, path *string) {
 	flags.StringVar(path, "config", config.DefaultHostPath(),
 		"Config file (default: $XDG_CONFIG_HOME/pact/config.yaml or ~/.config/pact/config.yaml)")
+	cli.AliasFlag(flags, "config", "c")
 }
 
 func loadConfig(path string) (config.HostConfig, error) {

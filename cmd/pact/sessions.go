@@ -141,22 +141,23 @@ func parseListSessionsOptions(args []string, out io.Writer) (listSessionsOptions
 
 	addConfigPathFlag(flags, &cfg.configPath)
 	flags.BoolVar(&cfg.json, "json", false, "Print machine-readable JSON")
+	cli.AliasFlag(flags, "json", "j")
 	flags.StringVar(&workspace, "workspace", "", "Filter by host workspace (default: all workspaces)")
+	cli.AliasFlag(flags, "workspace", "w")
 	flags.BoolVar(&all, "all", false, "Show all sessions, including finished ones")
-	flags.BoolVar(&all, "a", false, "Alias for --all")
+	cli.AliasFlag(flags, "all", "a")
 	flags.Func("status", "Filter by `status` (repeatable or comma-separated: starting, running, stopUnconfirmed, succeeded, failed, startupFailed, interrupted)", func(v string) error {
 		statuses = append(statuses, v)
 		return nil
 	})
-	setSince := func(v string) error {
+	flags.Func("since", "Show sessions updated since `time` (e.g. today, yesterday, 2h, 7d, YYYY-MM-DD, RFC3339)", func(v string) error {
 		if strings.TrimSpace(v) == "" {
 			return errors.New("since value must not be empty")
 		}
 		since = v
 		return nil
-	}
-	flags.Func("since", "Show sessions updated since `time` (e.g. today, yesterday, 2h, 7d, YYYY-MM-DD, RFC3339)", setSince)
-	flags.Func("s", "Alias for --since", setSince)
+	})
+	cli.AliasFlag(flags, "since", "s")
 
 	if err := flags.Parse(args); err != nil {
 		return cfg, err
@@ -200,6 +201,7 @@ func parseShowSessionOptions(args []string, out io.Writer) (showSessionOptions, 
 
 	addConfigPathFlag(flags, &cfg.configPath)
 	flags.BoolVar(&cfg.json, "json", false, "Print machine-readable JSON")
+	cli.AliasFlag(flags, "json", "j")
 
 	var rawID string
 	parseArgs := args

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 
+	"github.com/alexghr/pact/internal/cli"
 	"github.com/alexghr/pact/internal/daemon"
 )
 
@@ -56,7 +57,9 @@ func parseDaemonOptions(args []string, out io.Writer) (daemonOptions, error) {
 
 	var rawLevel, rawFormat string
 	flags.StringVar(&rawLevel, "log-level", "info", "Minimum log level (debug, info, warn, error)")
+	cli.AliasFlag(flags, "log-level", "l")
 	flags.StringVar(&rawFormat, "log-format", string(daemon.LogFormatText), "Log output format (text or json)")
+	cli.AliasFlag(flags, "log-format", "f")
 
 	if err := flags.Parse(args); err != nil {
 		return opts, err

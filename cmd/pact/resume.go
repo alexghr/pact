@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/alexghr/pact/internal/cli"
 	"github.com/alexghr/pact/internal/daemon"
 )
 
@@ -56,7 +57,7 @@ func parseResumeOptions(args []string, out io.Writer) (resumeOptions, error) {
 	addConfigPathFlag(flags, &opts.configPath)
 
 	flags.BoolVar(&opts.detach, "detach", false, "Return without attaching")
-	flags.BoolVar(&opts.detach, "d", false, "Alias for --detach")
+	cli.AliasFlag(flags, "detach", "d")
 
 	if err := flags.Parse(args); err != nil {
 		return opts, err

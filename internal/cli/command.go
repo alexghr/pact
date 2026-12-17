@@ -1,4 +1,4 @@
-// Package cli resolves Pact CLI command and subcommand aliases to canonical names.
+// Package cli provides Pact CLI command, subcommand, and flag alias helpers.
 package cli
 
 // ResolveCommand maps a top-level command or alias to its canonical name.

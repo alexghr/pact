@@ -55,11 +55,16 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	case "add":
 		usage = addInboxUsage
 		flags.StringVar(&target, "target", state.InboxTargetChief, "Target queue (chief, human, or staff name)")
+		cli.AliasFlag(flags, "target", "t")
 		flags.Func("parent", "Link to parent inbox item `ID`", setParent)
-		flags.Func("reply", "Alias for --parent", setParent)
+		cli.AliasFlag(flags, "parent", "p")
+		cli.AliasFlag(flags, "parent", "reply")
+		cli.AliasFlag(flags, "reply", "r")
 		flags.StringVar(&rawHarness, "harness", "", "Override target harness (agy, claude, or pi)")
 		flags.StringVar(&model, "model", "", "Override target model")
+		cli.AliasFlag(flags, "model", "m")
 		flags.StringVar(&effort, "effort", "", "Override target reasoning effort")
+		cli.AliasFlag(flags, "effort", "e")
 		flags.Func("request-key", "Retry a submission without adding another item", func(key string) error {
 			if key == "" {
 				return errors.New("request key must not be empty")
@@ -70,26 +75,29 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	case "list":
 		usage = listInboxUsage
 		flags.StringVar(&target, "target", "", "Filter items by target (chief, human, or staff name)")
+		cli.AliasFlag(flags, "target", "t")
 		flags.Func("parent", "Filter items by parent inbox item `ID`", setParent)
+		cli.AliasFlag(flags, "parent", "p")
 		flags.BoolVar(&all, "all", false, "Show all items, including completed, dismissed, failed, and interrupted")
-		flags.BoolVar(&all, "a", false, "Alias for --all")
+		cli.AliasFlag(flags, "all", "a")
 		flags.Func("status", "Filter by `status` (repeatable or comma-separated: queued, running, completed, dismissed, failed, interrupted)", func(v string) error {
 			statuses = append(statuses, v)
 			return nil
 		})
-		setSince := func(v string) error {
+		flags.Func("since", "Show items created since `time` (e.g. today, yesterday, 2h, 7d, YYYY-MM-DD, RFC3339)", func(v string) error {
 			if strings.TrimSpace(v) == "" {
 				return errors.New("since value must not be empty")
 			}
 			since = v
 			return nil
-		}
-		flags.Func("since", "Show items created since `time` (e.g. today, yesterday, 2h, 7d, YYYY-MM-DD, RFC3339)", setSince)
-		flags.Func("s", "Alias for --since", setSince)
+		})
+		cli.AliasFlag(flags, "since", "s")
 		flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
+		cli.AliasFlag(flags, "json", "j")
 	case "show":
 		usage = showInboxUsage
 		flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
+		cli.AliasFlag(flags, "json", "j")
 	case "dismiss":
 		usage = dismissInboxUsage
 	default:

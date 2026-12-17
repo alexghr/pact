@@ -44,6 +44,7 @@ func listTriggers(args []string) error {
 	var asJSON bool
 	addConfigPathFlag(flags, &configPath)
 	flags.BoolVar(&asJSON, "json", false, "Print machine-readable JSON")
+	cli.AliasFlag(flags, "json", "j")
 	flags.Usage = func() {
 		printUsage(flags.Output(), listTriggersUsage)
 		flags.PrintDefaults()
@@ -69,6 +70,7 @@ func publishEvent(ctx context.Context, args []string) (runErr error) {
 	addConfigPathFlag(flags, &configPath)
 	flags.StringVar(&kind, "kind", "", "Event `kind` (e.g. ci.failed)")
 	flags.StringVar(&source, "source", "", "Publisher `name` that scopes the key (e.g. home-ci)")
+	cli.AliasFlag(flags, "source", "s")
 	flags.StringVar(&key, "key", "", "Event `key`, unique within the source; republishing it returns the original ID")
 	// An explicitly empty value is an error rather than the default, so a
 	// script bug cannot consume the key with the wrong time or no payload.
@@ -87,6 +89,7 @@ func publishEvent(ctx context.Context, args []string) (runErr error) {
 		payloadFile = value
 		return nil
 	})
+	cli.AliasFlag(flags, "payload-file", "p")
 	flags.Usage = func() {
 		printUsage(flags.Output(), publishEventUsage)
 		flags.PrintDefaults()
