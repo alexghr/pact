@@ -1,0 +1,40 @@
+name: Nightly tag
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  tag:
+    name: Tag nightly
+    runs-on: nix
+    steps:
+      - uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          github-server-url: https://forge.alexghr.me
+          fetch-depth: 0
+          fetch-tags: true
+          token: ${{ secrets.NIGHTLY_TAG_TOKEN || forgejo.token }}
+
+      - name: Create and push nightly tag
+        run: |
+          set -euo pipefail
+
+          head_sha="$(git rev-parse HEAD)"
+          last_tag="$(git tag --list 'nightly-*' --sort=-creatordate | head -n1)"
+          if [[ -n "$last_tag" && "$(git rev-parse "${last_tag}^{commit}")" == "$head_sha" ]]; then
+            printf 'No new commits since %s (%s); skipping.\n' "$last_tag" "$head_sha"
+            exit 0
+          fi
+
+          tag="nightly-$(date -u +%Y%m%d)"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            printf 'Tag %s already exists and points to %s (HEAD is %s).\n' \
+              "$tag" "$(git rev-parse "${tag}^{commit}")" "$head_sha" >&2
+            exit 1
+          fi
+
+          git tag "$tag" "$head_sha"
+          git push origin "refs/tags/$tag"
+          printf 'Pushed %s -> %s\n' "$tag" "$head_sha"

@@ -1,0 +1,120 @@
+name: Nightly release
+
+on:
+  push:
+    tags:
+      - 'nightly-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing nightly-* tag to build and release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            os: ubuntu-24.04
+          - target: darwin-arm64
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Build and package
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          version="0.0.1-${short_sha}"
+
+          ./scripts/build-portable.sh --version "$version" --output dist/pact
+          mkdir -p release
+          tar -C dist -czf "release/pact-${version}-${TARGET}.tar.gz" pact
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: release/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish GitHub pre-release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Download build archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          (cd release && sha256sum *.tar.gz > SHA256SUMS)
+
+      - name: Create or update pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          version="0.0.1-${short_sha}"
+          title="Nightly ${version} (${TAG})"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber release/*
+            gh release edit "$TAG" --title "$title" --prerelease
+          else
+            gh release create "$TAG" \
+              --prerelease \
+              --title "$title" \
+              --generate-notes \
+              release/*
+          fi
+
+      - name: Prune old nightly pre-releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # Delete GitHub releases beyond the 14 most recent nightlies without
+          # deleting tags (Forgejo push mirror owns tags and would re-push them).
+          gh release list --limit 100 --json tagName,isPrerelease \
+            --jq '[.[] | select(.isPrerelease and (.tagName | startswith("nightly-")))] | .[14:] | .[].tagName' \
+            | while IFS= read -r old_tag; do
+                if [[ -n "$old_tag" ]]; then
+                  gh release delete "$old_tag" --yes
+                fi
+              done
