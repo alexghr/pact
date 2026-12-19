@@ -228,7 +228,11 @@ func (s *inboxScheduler) provision(ctx context.Context, requested config.HostCon
 		if busyErr := checkProfileWorkspaceFree(ctx, s.store, profiles, s.sessions, saved.Workspace); busyErr != nil {
 			return 0, nil, busyErr
 		}
-		run, err = restoreSessionRun(ctx, s.store, saved.ID, req.ConfigPath, workspacePermissions(profiles, saved.Workspace))
+		run, err = restoreSessionRun(ctx, s.store, saved.ID, session.RestoreOptions{
+			ConfigPath:  req.ConfigPath,
+			Profile:     profileForWorkspace(profiles, saved.Workspace),
+			Permissions: workspacePermissions(profiles, saved.Workspace),
+		})
 	default:
 		id := req.SessionID
 		if id == 0 {
@@ -302,6 +306,7 @@ func (s *inboxScheduler) prepareStart(ctx context.Context, requested config.Host
 	if err := checkProfileWorkspaceFree(ctx, s.store, profiles, s.sessions, workspace); err != nil {
 		return session.Options{}, err
 	}
+	options.Profile = profileForWorkspace(profiles, workspace)
 	options.Permissions = workspacePermissions(profiles, workspace)
 	if useProfile {
 		if err := os.MkdirAll(options.Workspace, 0o700); err != nil {

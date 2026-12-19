@@ -385,7 +385,7 @@ func TestChiefTriageDecisionsOverHostBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if optsDismiss.InboxItemID != itemDismiss.ID || optsDismiss.Backend != "agy" ||
+	if optsDismiss.InboxItemID != itemDismiss.ID || optsDismiss.Profile != state.InboxTargetChief || optsDismiss.Backend != "agy" ||
 		optsDismiss.Model != "gemini-fast" || optsDismiss.Effort != "low" ||
 		optsDismiss.Workspace != chiefWorkspace || !strings.Contains(optsDismiss.SystemPrompt, "Keep briefs crisp.") {
 		t.Fatalf("unexpected chief options: %+v", optsDismiss)
@@ -832,7 +832,7 @@ func TestStaffSchedulingConcurrencySerializationAndWorkspaceGuards(t *testing.T)
 
 		// Verify SystemPrompt and workspace option propagation directly.
 		optsCheck, err := staffSessionOptions(loadedCfg, state.InboxItem{ID: 7, Target: "bob", Text: "Ship fix"}, loadedCfg.Staff["bob"], store)
-		if err != nil || optsCheck.Workspace != loadedCfg.Staff["bob"].Workspace ||
+		if err != nil || optsCheck.Workspace != loadedCfg.Staff["bob"].Workspace || optsCheck.Profile != "bob" ||
 			optsCheck.Backend != "pi" || optsCheck.Model != "gpt-5" || optsCheck.Effort != "high" ||
 			!strings.Contains(optsCheck.SystemPrompt, "Keep diffs minimal.") || optsCheck.Prompt != "Ship fix" {
 			t.Fatalf("staffSessionOptions = (%+v, %v)", optsCheck, err)
@@ -1298,7 +1298,7 @@ func TestInboxAndManualIdleShutdownTimeouts(t *testing.T) {
 		}
 		return &session.Session{Record: saved}, nil
 	}
-	restoreSessionRun = func(runCtx context.Context, st *state.Store, id int64, _ string, _ *harness.Permissions) (*session.Session, error) {
+	restoreSessionRun = func(runCtx context.Context, st *state.Store, id int64, _ session.RestoreOptions) (*session.Session, error) {
 		saved, err := st.Session(runCtx, id)
 		if err != nil {
 			return nil, err
@@ -1675,7 +1675,7 @@ func TestInteractiveChiefTools(t *testing.T) {
 	if info, err := os.Stat(workspace); err != nil || !info.IsDir() || opts.Workspace != workspace {
 		t.Fatalf("chief workspace = %s, stat(%s) = %v, %v", opts.Workspace, workspace, info, err)
 	}
-	if opts.Backend != "agy" || opts.Model != "chief-model" || opts.Effort != "low" || opts.Title != "Chief session" ||
+	if opts.Backend != "agy" || opts.Model != "chief-model" || opts.Effort != "low" || opts.Profile != state.InboxTargetChief || opts.Title != "Chief session" ||
 		!strings.Contains(opts.SystemPrompt, "## Operator instructions\n\nKeep a release log.") ||
 		!strings.Contains(opts.SystemPrompt, "/home/pact/workspace") || strings.Contains(opts.SystemPrompt, "## Decision contract") {
 		t.Fatalf("interactive Chief profile = %+v", opts)

@@ -103,7 +103,8 @@ func TestPiBindingAndContinuation(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer binding.Close()
-	options := harness.Options{Model: "local-llama/gpt-oss-20b", Effort: "high", MCP: map[string]string{"test": mcp.URL}}
+	const sessionInfo = "# Pact session\n\n- Session ID: 42\n- Resume: `pact resume 42`"
+	options := harness.Options{Model: "local-llama/gpt-oss-20b", Effort: "high", SystemPrompt: sessionInfo, MCP: map[string]string{"test": mcp.URL}}
 	start := func() *piRPC {
 		t.Helper()
 		extension, stopPermissions, err := PrepareExtension(t.TempDir(), options, binding.URL, "")
@@ -111,10 +112,7 @@ func TestPiBindingAndContinuation(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(stopPermissions)
-		args := []string{"--mode", "rpc", "--model", options.Model, "--thinking", options.Effort, "--tools", "+codemode", "--extension", extension}
-		if options.BackendRef != "" {
-			args = append(args, "--session", options.BackendRef)
-		}
+		args := append([]string{"--mode", "rpc", "--tools", "+codemode"}, buildArgs(options, "Follow Pact rules.\n", extension, "", nil)...)
 		return startPiRPC(t, ctx, workspace, args)
 	}
 	client := start()
@@ -147,6 +145,9 @@ func TestPiBindingAndContinuation(t *testing.T) {
 	request := readRequest()
 	if !bytes.Contains(request, []byte(`"model":"gpt-oss-20b"`)) || bytes.Count(request, []byte(original)) != 1 {
 		t.Fatalf("custom provider did not receive the selected model and prompt: %s", request)
+	}
+	if bytes.Count(request, []byte("pact resume 42")) != 1 {
+		t.Fatalf("initial request system prompt count = %d, want 1: %s", bytes.Count(request, []byte("pact resume 42")), request)
 	}
 	var payload struct {
 		Temperature     float64 `json:"temperature"`
@@ -186,6 +187,9 @@ func TestPiBindingAndContinuation(t *testing.T) {
 	request = readRequest()
 	if bytes.Count(request, []byte(original)) != 1 || !bytes.Contains(request, []byte(continuation)) || bytes.Contains(request, []byte("separate native conversation")) {
 		t.Fatalf("cold resume did not restore the bound conversation: %s", request)
+	}
+	if bytes.Count(request, []byte("pact resume 42")) != 1 {
+		t.Fatalf("cold resume duplicated or dropped session info (count=%d): %s", bytes.Count(request, []byte("pact resume 42")), request)
 	}
 	client.close(t)
 	missing := harness.Options{BackendRef: filepath.Join(home, "missing.jsonl")}

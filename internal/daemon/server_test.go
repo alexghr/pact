@@ -55,7 +55,7 @@ func TestStartStaffProfile(t *testing.T) {
 		t.Fatalf("staff workspace = %s (%v), want private directory %s", opts.Workspace, info.Mode(), workspace)
 	}
 	if opts.Backend != "pi" || opts.Model != "staff-model" || opts.Effort != "high" ||
-		opts.SystemPrompt != "Review carefully." || opts.Title != "Staff Bob session" {
+		opts.Profile != "Bob" || opts.SystemPrompt != "Review carefully." || opts.Title != "Staff Bob session" {
 		t.Fatalf("staff profile options = %+v", opts)
 	}
 

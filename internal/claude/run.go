@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -56,7 +55,7 @@ func Run(ctx context.Context, options harness.Options, bindingURL, authURL, conf
 	if err != nil {
 		return err
 	}
-	args, err := buildArgs(options, strings.TrimSpace(string(instructions))+"\n\n"+options.SystemPrompt, bin, socket)
+	args, err := buildArgs(options, harness.AppendSystemPrompt(string(instructions), options.SystemPrompt), bin, socket)
 	if err != nil {
 		return err
 	}

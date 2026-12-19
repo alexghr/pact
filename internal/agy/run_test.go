@@ -85,8 +85,22 @@ func TestStageConfigRefreshesMCPInstructionsAndSkills(t *testing.T) {
 		t.Fatalf("combined GEMINI.md = %q, %v", combinedRules, err)
 	}
 
+	// Re-staging a resumed session volume replaces GEMINI.md without duplicating
+	// base instructions or session metadata.
+	const sessionMeta = "# Pact session\n\n- Session ID: 42\n- Resume: `pact resume 42`"
+	if err := stageConfig(configDir, instructions, skillsDir, sessionMeta, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := stageConfig(configDir, instructions, skillsDir, sessionMeta, nil); err != nil {
+		t.Fatal(err)
+	}
+	resumedRules, err := os.ReadFile(filepath.Join(configDir, "GEMINI.md"))
+	if err != nil || string(resumedRules) != "Follow Pact rules.\n\n"+sessionMeta+"\n" {
+		t.Fatalf("resumed GEMINI.md = %q, %v", resumedRules, err)
+	}
+
 	// Clearing MCP servers and extra system prompt restores the symlink and clears MCP entries.
-	if err := stageConfig(configDir, instructions, skillsDir, "", nil); err != nil {
+	if err := stageConfig(configDir, instructions, skillsDir, " \n\t ", nil); err != nil {
 		t.Fatal(err)
 	}
 	info, err = os.Lstat(filepath.Join(configDir, "GEMINI.md"))

@@ -34,6 +34,7 @@ type Capabilities = state.Capabilities
 
 type Options struct {
 	InboxItemID  int64                   `json:"-"`
+	Profile      string                  `json:"-"`
 	SystemPrompt string                  `json:"-"`
 	ExtraMCP     map[string]http.Handler `json:"-"`
 	Permissions  *harness.Permissions    `json:"-"`
@@ -45,6 +46,12 @@ type Options struct {
 	Prompt       string                  `json:"prompt,omitempty"`
 	ConfigPath   string                  `json:"configPath,omitempty"`
 	Capabilities Capabilities            `json:"capabilities"`
+}
+
+type RestoreOptions struct {
+	ConfigPath  string
+	Profile     string
+	Permissions *harness.Permissions
 }
 
 type Terminal struct {
@@ -63,6 +70,7 @@ type Session struct {
 	store                        *state.Store
 	nix                          Nix
 	configPath                   string
+	profile                      string
 	prompt                       string
 	systemPrompt                 string
 	extraMCP                     map[string]http.Handler
@@ -84,7 +92,7 @@ func New(ctx context.Context, store *state.Store, workspaceRoot string, options 
 	if err != nil {
 		return nil, err
 	}
-	s, err := prepare(ctx, store, record, options.ConfigPath, options.Permissions)
+	s, err := prepare(ctx, store, record, options.ConfigPath, options.Profile, options.Permissions)
 	if err != nil {
 		return nil, err
 	}
@@ -96,16 +104,16 @@ func New(ctx context.Context, store *state.Store, workspaceRoot string, options 
 	return s, nil
 }
 
-func Restore(ctx context.Context, store *state.Store, id int64, configPath string, permissions *harness.Permissions) (*Session, error) {
+func Restore(ctx context.Context, store *state.Store, id int64, options RestoreOptions) (*Session, error) {
 	record, err := restoreRecord(ctx, store, id)
 	if err != nil {
 		return nil, err
 	}
-	return prepare(ctx, store, record, configPath, permissions)
+	return prepare(ctx, store, record, options.ConfigPath, options.Profile, options.Permissions)
 }
 
-func prepare(ctx context.Context, store *state.Store, record state.Session, configPath string, permissions *harness.Permissions) (*Session, error) {
-	s := &Session{store: store, Record: record, configPath: configPath, permissions: permissions}
+func prepare(ctx context.Context, store *state.Store, record state.Session, configPath, profile string, permissions *harness.Permissions) (*Session, error) {
+	s := &Session{store: store, Record: record, configPath: configPath, profile: profile, permissions: permissions}
 	var err error
 	s.nix, err = PrepareNix(ctx)
 	if err == nil {
@@ -247,9 +255,13 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		agent.Mounts = append(agent.Mounts, docker.Mount{Type: docker.MountVolume, Source: volume, Target: dindSocketDir})
 		agent.Env = append(agent.Env, "DOCKER_HOST="+dindSocket)
 	}
+	systemPrompt, err := s.launchSystemPrompt(ctx)
+	if err != nil {
+		return err
+	}
 	options := harness.Options{
 		Model: s.Record.Settings.Model, Effort: s.Record.Settings.Effort, Prompt: s.prompt,
-		SystemPrompt: s.systemPrompt, BackendRef: s.Record.BackendRef, Permissions: permissions,
+		SystemPrompt: systemPrompt, BackendRef: s.Record.BackendRef, Permissions: permissions,
 	}
 	if len(settings.MCP) > 0 || len(s.extraMCP) > 0 {
 		options.MCP = make(map[string]string, len(settings.MCP)+len(s.extraMCP))
@@ -272,6 +284,52 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	agent.TTY, agent.Interactive = true, true
 	agent.Command = []string{"pact-agent", string(s.Record.Backend), string(request)}
 	return s.runContainer(ctx, agent, terminal)
+}
+
+func (s *Session) launchSystemPrompt(ctx context.Context) (string, error) {
+	profile := s.profile
+	var inboxID int64
+	if s.store != nil {
+		inbox, ok, err := s.store.SessionInbox(ctx, s.Record.ID)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			inboxID = inbox.ID
+			if inbox.Target != "" && inbox.Target != state.InboxTargetHuman {
+				profile = inbox.Target
+			}
+		}
+	}
+	return harness.AppendSystemPrompt(s.systemPrompt, sessionMetadataPrompt(s.Record, profile, inboxID)), nil
+}
+
+func sessionMetadataPrompt(record state.Session, profile string, inboxID int64) string {
+	var b strings.Builder
+	b.WriteString("# Pact session\n\n")
+	fmt.Fprintf(&b, "- Session ID: %d\n", record.ID)
+	fmt.Fprintf(&b, "- Resume: `pact resume %d`\n", record.ID)
+	if record.Backend != "" {
+		fmt.Fprintf(&b, "- Harness: %s\n", record.Backend)
+	}
+	switch profile {
+	case "":
+	case state.InboxTargetChief:
+		b.WriteString("- Role: chief\n")
+	default:
+		fmt.Fprintf(&b, "- Staff: %s\n", profile)
+	}
+	if title := normalizeMetadataValue(record.Title); title != "" && title != "Untitled session" {
+		fmt.Fprintf(&b, "- Title: %s\n", title)
+	}
+	if inboxID > 0 {
+		fmt.Fprintf(&b, "- Inbox item: #%d\n", inboxID)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func normalizeMetadataValue(value string) string {
+	return strings.Join(strings.Fields(value), " ")
 }
 
 func baseAgentContainer(image string, nix Nix) docker.ContainerConfig {

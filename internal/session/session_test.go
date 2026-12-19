@@ -4,9 +4,11 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/state"
 )
 
@@ -33,7 +35,7 @@ func TestManagedLaunchFailureCanResume(t *testing.T) {
 	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Restore(t.Context(), store, session.ID, "", nil); err == nil {
+	if _, err := Restore(t.Context(), store, session.ID, RestoreOptions{}); err == nil {
 		t.Fatal("resume succeeded without Docker")
 	}
 	after, err := store.Session(t.Context(), session.ID)
@@ -119,4 +121,149 @@ func TestRecoverExecutionsOutcomes(t *testing.T) {
 			t.Fatalf("%s: session = (%+v, %v), want status=%s error containing %q", tc.name, got, err, tc.wantStatus, tc.wantError)
 		}
 	}
+}
+
+func TestLaunchSystemPrompt(t *testing.T) {
+	ctx := t.Context()
+	store, err := state.Open(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	create := func(title string, backend harness.Name, inboxID int64) state.Session {
+		t.Helper()
+		rec, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: state.WorkspaceReady}, state.Session{
+			Title: title, Backend: backend,
+		}, inboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+
+	t.Run("regular untitled session omits default title", func(t *testing.T) {
+		rec := create("", "pi", 0)
+		s := &Session{store: store, Record: rec}
+		got, err := s.launchSystemPrompt(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "# Pact session\n\n- Session ID: " + strconv.FormatInt(rec.ID, 10) +
+			"\n- Resume: `pact resume " + strconv.FormatInt(rec.ID, 10) + "`\n- Harness: pi"
+		if got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("regular titled session normalizes multiline title", func(t *testing.T) {
+		rec := create("  Fix\n# Injected\tbug  ", "claude", 0)
+		s := &Session{store: store, Record: rec}
+		got, err := s.launchSystemPrompt(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(got, "- Title: Fix # Injected bug") || strings.Contains(got, "\n# Injected") {
+			t.Fatalf("unexpected multiline title prompt:\n%s", got)
+		}
+	})
+
+	t.Run("interactive chief appends session metadata after role prompt", func(t *testing.T) {
+		rec := create("Chief session", "agy", 0)
+		s := &Session{store: store, Record: rec, profile: state.InboxTargetChief, systemPrompt: "# Chief of Staff\n\nManage staff.\n"}
+		got, err := s.launchSystemPrompt(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "# Chief of Staff\n\nManage staff.\n\n# Pact session\n\n- Session ID: " + strconv.FormatInt(rec.ID, 10) +
+			"\n- Resume: `pact resume " + strconv.FormatInt(rec.ID, 10) + "`\n- Harness: agy\n- Role: chief\n- Title: Chief session"
+		if got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("interactive staff appends session metadata after staff prompt", func(t *testing.T) {
+		rec := create("Staff ada session", "pi", 0)
+		s := &Session{store: store, Record: rec, profile: "ada", systemPrompt: "Review carefully."}
+		got, err := s.launchSystemPrompt(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "Review carefully.\n\n# Pact session\n\n- Session ID: " + strconv.FormatInt(rec.ID, 10) +
+			"\n- Resume: `pact resume " + strconv.FormatInt(rec.ID, 10) + "`\n- Harness: pi\n- Staff: ada\n- Title: Staff ada session"
+		if got != want {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("inbox staff and chief sessions include inbox item and preserve it on resume", func(t *testing.T) {
+		chiefItemID, err := store.AddManualSignal(ctx, "Triage release", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimedChief, ok, err := store.ClaimInbox(ctx, state.InboxTargetChief)
+		if err != nil || !ok || claimedChief.ID != chiefItemID {
+			t.Fatalf("ClaimInbox(chief) = (%+v, %v, %v)", claimedChief, ok, err)
+		}
+		chiefRec := create("Chief triage item "+strconv.FormatInt(chiefItemID, 10), "agy", chiefItemID)
+
+		staffItemID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+			Target: "ada", Source: state.InboxSourceChief, Text: "Implement feature",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimedStaff, ok, err := store.ClaimInbox(ctx, "ada")
+		if err != nil || !ok || claimedStaff.ID != staffItemID {
+			t.Fatalf("ClaimInbox(ada) = (%+v, %v, %v)", claimedStaff, ok, err)
+		}
+		staffRec := create("Staff ada item "+strconv.FormatInt(staffItemID, 10), "claude", staffItemID)
+
+		// Initial chief triage launch.
+		chiefSess := &Session{store: store, Record: chiefRec, profile: state.InboxTargetChief, systemPrompt: "# Chief of Staff\n\nTriage."}
+		gotChief, err := chiefSess.launchSystemPrompt(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"# Chief of Staff",
+			"- Session ID: " + strconv.FormatInt(chiefRec.ID, 10),
+			"- Resume: `pact resume " + strconv.FormatInt(chiefRec.ID, 10) + "`",
+			"- Harness: agy",
+			"- Role: chief",
+			"- Inbox item: #" + strconv.FormatInt(chiefItemID, 10),
+		} {
+			if !strings.Contains(gotChief, want) {
+				t.Fatalf("chief prompt missing %q:\n%s", want, gotChief)
+			}
+		}
+
+		// Resumed staff inbox session recovers staff name and inbox item from SQLite
+		// even when RestoreOptions.Profile is empty (e.g. staff removed from config)
+		// or the workspace now maps to another staff member, and does not duplicate
+		// the session section.
+		restored, err := restoreRecord(ctx, store, staffRec.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantResumed := "# Pact session\n\n- Session ID: " + strconv.FormatInt(staffRec.ID, 10) +
+			"\n- Resume: `pact resume " + strconv.FormatInt(staffRec.ID, 10) + "`\n- Harness: claude\n- Staff: ada\n- Title: Staff ada item " +
+			strconv.FormatInt(staffItemID, 10) + "\n- Inbox item: #" + strconv.FormatInt(staffItemID, 10)
+		for _, workspaceProfile := range []string{"", "bob"} {
+			resumedStaff := &Session{store: store, Record: restored, profile: workspaceProfile}
+			gotResumed, err := resumedStaff.launchSystemPrompt(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotResumed != wantResumed {
+				t.Fatalf("resumed staff prompt (workspace profile %q):\n%s\nwant:\n%s", workspaceProfile, gotResumed, wantResumed)
+			}
+			if strings.Contains(gotResumed, "bob") {
+				t.Fatalf("resumed staff prompt leaked workspace profile bob:\n%s", gotResumed)
+			}
+			if strings.Count(gotResumed, "# Pact session") != 1 {
+				t.Fatalf("resumed prompt duplicated session section:\n%s", gotResumed)
+			}
+		}
+	})
 }

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/alexghr/pact/internal/harness"
 )
@@ -60,11 +59,16 @@ func Run(ctx context.Context, options harness.Options, instructions, bindingURL,
 		return fmt.Errorf("decode bundled Pi extensions: %w", err)
 	}
 
-	systemPrompt := instructions
-	if options.SystemPrompt != "" {
-		systemPrompt = strings.TrimRight(instructions, "\n") + "\n\n" + options.SystemPrompt
+	args := buildArgs(options, instructions, path, "/etc/pi/skills", extensions)
+	return harness.RunTerminal(ctx, "pi", args)
+}
+
+func buildArgs(options harness.Options, instructions, extensionPath, skillDir string, extensions []string) []string {
+	systemPrompt := harness.AppendSystemPrompt(instructions, options.SystemPrompt)
+	args := []string{"--extension", extensionPath, "--append-system-prompt", systemPrompt}
+	if skillDir != "" {
+		args = append(args, "--skill", skillDir)
 	}
-	args := []string{"--extension", path, "--skill", "/etc/pi/skills", "--append-system-prompt", systemPrompt}
 	for _, extension := range extensions {
 		args = append(args, "--extension", extension)
 	}
@@ -77,7 +81,7 @@ func Run(ctx context.Context, options harness.Options, instructions, bindingURL,
 	if options.BackendRef != "" {
 		args = append(args, "--session", options.BackendRef)
 	}
-	return harness.RunTerminal(ctx, "pi", args)
+	return args
 }
 
 // PrepareExtension writes the invocation-private Pi integration. The caller

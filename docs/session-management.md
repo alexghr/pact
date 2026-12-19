@@ -40,7 +40,10 @@ and validates the recorded workspace. It does not search native history or choos
 
 `StartTerminal` loads current host configuration, passes any configured
 global `pkgs` to the agent container, starts the Git broker and
-private HTTP bridge, starts DinD when requested, and asks the backend to prepare native
+private HTTP bridge, starts DinD when requested, appends a `# Pact session`
+metadata section (session ID, `pact resume` command, harness, and when present
+role/staff name, title, and linked inbox item ID) to `options.SystemPrompt` for
+both initial and resumed runs, and asks the backend to prepare native
 state/authentication mounts and a launch request. It creates the agent container
 and attaches its terminal streams. Sessions use the native terminal UI; command
 line `--prompt`/`-p` task input is submitted by the Pi extension or agy's

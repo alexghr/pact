@@ -177,8 +177,10 @@ state under `/home/pact/.gemini/`:
   }
   ```
 
-- **`config/GEMINI.md`**: Symlinked to `/opt/pact/agent-instructions.md` by default, or
-  written as a combined file appending `options.SystemPrompt` when set.
+- **`config/GEMINI.md`**: Rewritten on every execution as a combined file
+  appending `options.SystemPrompt` (which always includes Pact session metadata,
+  including on cold resume) to `/opt/pact/agent-instructions.md`, or symlinked
+  to `/opt/pact/agent-instructions.md` when `options.SystemPrompt` is empty.
 - **`config/skills`**: Symlinked to `/etc/pact/skills` so bundled skills load alongside
   repository `.agents/skills/`.
 - **`config/hooks.json`**: Generated per execution pointing all five lifecycle hooks

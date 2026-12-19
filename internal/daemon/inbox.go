@@ -304,6 +304,7 @@ func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfi
 
 	opts := session.Options{
 		InboxItemID:  item.ID,
+		Profile:      state.InboxTargetChief,
 		Workspace:    chiefWorkspacePath(cfg),
 		Title:        fmt.Sprintf("Chief triage item %d", item.ID),
 		Backend:      chiefBackend,
@@ -840,6 +841,7 @@ func staffSessionOptions(cfg config.HostConfig, item state.InboxItem, member con
 	}
 	return session.Options{
 		InboxItemID:  item.ID,
+		Profile:      item.Target,
 		Workspace:    staffWorkspacePath(cfg, item.Target, member),
 		Permissions:  new(cfg.StaffPermissions(member)),
 		Title:        fmt.Sprintf("Staff %s item %d", item.Target, item.ID),

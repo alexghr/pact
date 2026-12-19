@@ -216,7 +216,7 @@ func stageConfig(configDir, instructions, skills, extraSystemPrompt string, mcpS
 		return fmt.Errorf("stat bundled skills: %w", err)
 	}
 	geminiPath := filepath.Join(configDir, "GEMINI.md")
-	if extraSystemPrompt == "" {
+	if strings.TrimSpace(extraSystemPrompt) == "" {
 		if err := replaceSymlink(instructions, geminiPath); err != nil {
 			return fmt.Errorf("link agent instructions: %w", err)
 		}
@@ -225,7 +225,7 @@ func stageConfig(configDir, instructions, skills, extraSystemPrompt string, mcpS
 		if err != nil {
 			return fmt.Errorf("read agent instructions: %w", err)
 		}
-		combined := strings.TrimRight(string(base), "\n") + "\n\n" + strings.TrimSpace(extraSystemPrompt) + "\n"
+		combined := harness.AppendSystemPrompt(string(base), extraSystemPrompt) + "\n"
 		if err := os.RemoveAll(geminiPath); err != nil {
 			return fmt.Errorf("remove stale agent instructions: %w", err)
 		}
