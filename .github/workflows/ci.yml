@@ -45,6 +45,13 @@ jobs:
       - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
         with:
           name: devenv
+      - name: Configure Attic substituter
+        if: ${{ vars.ATTIC_PUBLIC_KEY != '' }}
+        env:
+          ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
+        run: |
+          mkdir -p ~/.config/nix
+          printf '\nextra-substituters = https://cache.alexghr.me/main\nextra-trusted-public-keys = %s\nfallback = true\n' "$ATTIC_PUBLIC_KEY" >> ~/.config/nix/nix.conf
 
       - name: Materialize devenv shell
         run: ./shell true

@@ -35,6 +35,28 @@ jobs:
         id: report
         run: ./shell p-ci-report "$RUNNER_TEMP/ci-results.json" >> "$GITHUB_OUTPUT"
 
+      - name: Push CI Nix shell to Attic
+        if: ${{ forgejo.event_name == 'push' && forgejo.ref == 'refs/heads/main' && steps.checks.outcome == 'success' }}
+        shell: bash
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${ATTIC_TOKEN:-}" ]]; then
+            printf 'ATTIC_TOKEN not set; skipping Attic push.\n'
+            exit 0
+          fi
+
+          shell_json="${RUNNER_TEMP:-/tmp}/devenv-shell.json"
+          ./devenv build --profile ci --quiet shell > "$shell_json"
+          shell_path="$(OUT_FILE="$shell_json" nix eval --impure --raw --expr '(builtins.fromJSON (builtins.readFile (builtins.getEnv "OUT_FILE"))).shell')"
+
+          attic_cfg="$(mktemp -d "${RUNNER_TEMP:-/tmp}/attic-config.XXXXXX")"
+          trap 'rm -rf "$attic_cfg"' EXIT
+          XDG_CONFIG_HOME="$attic_cfg" attic login alexghr https://cache.alexghr.me "$ATTIC_TOKEN"
+          XDG_CONFIG_HOME="$attic_cfg" attic push alexghr:main "$shell_path"
+
   report:
     name: check
     needs: run-ci
