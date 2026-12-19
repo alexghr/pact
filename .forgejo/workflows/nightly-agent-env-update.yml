@@ -1,0 +1,165 @@
+name: Nightly agent env update
+
+on:
+  schedule:
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-agent-env-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Update agent env flake
+    runs-on: nix
+    env:
+      FLAKE_DIR: internal/images/context/agent/env
+      UPDATE_BRANCH: chore/update-agent-env-flake
+    steps:
+      - name: Check out main
+        uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          github-server-url: ${{ forgejo.server_url }}
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.AGENT_ENV_UPDATE_TOKEN || forgejo.token }}
+
+      - name: Update agent env flake.lock
+        id: update
+        env:
+          SSH_SIGNING_KEY: ${{ secrets.SSH_SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${SSH_SIGNING_KEY:-}" ]]; then
+            printf 'SSH_SIGNING_KEY secret is not configured; cannot sign commit.\n' >&2
+            exit 1
+          fi
+
+          signing_key=""
+          cleanup() {
+            rm -f "$signing_key"
+            git config --unset user.signingkey 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          signing_key="$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/ssh-signing-key.XXXXXX")"
+          key_data="${SSH_SIGNING_KEY//$'\r'/}"
+          printf '%s\n' "${key_data%$'\n'}" > "$signing_key"
+          ssh-keygen -y -P "" -f "$signing_key" >/dev/null
+
+          git config user.name "alexghr-bot"
+          git config user.email "108928829+alexghr-bot@users.noreply.github.com"
+          git config gpg.format ssh
+          git config user.signingkey "$signing_key"
+          git config commit.gpgsign true
+
+          git checkout -B "$UPDATE_BRANCH"
+
+          before_sha="$(git rev-parse HEAD)"
+          nix flake update --flake "./$FLAKE_DIR" --commit-lock-file
+          after_sha="$(git rev-parse HEAD)"
+
+          if [[ "$before_sha" == "$after_sha" ]]; then
+            printf 'No flake.lock changes; skipping.\n'
+            printf 'updated=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          printf 'updated=true\n' >> "$GITHUB_OUTPUT"
+          printf 'base_sha=%s\n' "$before_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check updated flake
+        if: steps.update.outputs.updated == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix flake check "./$FLAKE_DIR" --all-systems --no-build
+
+      - name: Push branch and open or update PR
+        if: steps.update.outputs.updated == 'true'
+        env:
+          FORGEJO_TOKEN: ${{ secrets.AGENT_ENV_UPDATE_TOKEN || forgejo.token }}
+          FORGEJO_SERVER_URL: ${{ forgejo.server_url }}
+          FORGEJO_REPOSITORY: ${{ forgejo.repository }}
+          BASE_SHA: ${{ steps.update.outputs.base_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PUSH_NEEDED=true
+          push_args=()
+          remote_ref="$(git ls-remote --heads origin "$UPDATE_BRANCH")"
+          if [[ -n "$remote_ref" ]]; then
+            git fetch --no-tags origin "+refs/heads/$UPDATE_BRANCH:refs/remotes/origin/$UPDATE_BRANCH"
+            remote_sha="$(git rev-parse "refs/remotes/origin/$UPDATE_BRANCH")"
+            remote_parent="$(git rev-parse "${remote_sha}^" 2>/dev/null || true)"
+            if [[ "$remote_parent" == "$BASE_SHA" ]] \
+              && git diff --quiet "refs/remotes/origin/$UPDATE_BRANCH" HEAD; then
+              PUSH_NEEDED=false
+              printf 'Remote branch %s already matches the updated commit on current main.\n' "$UPDATE_BRANCH"
+            else
+              push_args=(--force-with-lease="refs/heads/$UPDATE_BRANCH:$remote_sha")
+            fi
+          fi
+          export PUSH_NEEDED
+
+          if [[ "$PUSH_NEEDED" == true ]]; then
+            git push "${push_args[@]}" origin "HEAD:refs/heads/$UPDATE_BRANCH"
+            printf 'Pushed %s -> %s\n' "$UPDATE_BRANCH" "$(git rev-parse HEAD)"
+          fi
+
+          nix shell --inputs-from "./$FLAKE_DIR" nixpkgs#curl nixpkgs#jq -c bash -euo pipefail -s <<'EOF'
+          api="$FORGEJO_SERVER_URL/api/v1/repos/$FORGEJO_REPOSITORY"
+          title="$(git log -1 --format=%s)"
+          body="$(git log -1 --format=%b)"
+
+          pr_number=""
+          page=1
+          while :; do
+            pulls="$(
+              curl --fail-with-body -sSL \
+                -H "Authorization: token $FORGEJO_TOKEN" \
+                -H "Accept: application/json" \
+                "$api/pulls?state=open&limit=50&page=$page"
+            )"
+            pr_number="$(jq -r --arg branch "$UPDATE_BRANCH" '
+              first(.[] | select(.head.ref == $branch and .base.ref == "main") | .number) // empty
+            ' <<< "$pulls")"
+            if [[ -n "$pr_number" ]] || [[ "$(jq 'length' <<< "$pulls")" -lt 50 ]]; then
+              break
+            fi
+            page=$((page + 1))
+          done
+
+          if [[ -n "$pr_number" ]]; then
+            if [[ "$PUSH_NEEDED" == true ]]; then
+              payload="$(jq -cn --arg title "$title" --arg body "$body" '{title: $title, body: $body}')"
+              curl --fail-with-body -sSL -X PATCH \
+                -H "Authorization: token $FORGEJO_TOKEN" \
+                -H "Accept: application/json" \
+                -H "Content-Type: application/json" \
+                -d "$payload" \
+                "$api/pulls/$pr_number" >/dev/null
+              printf 'Updated PR #%s\n' "$pr_number"
+            else
+              printf 'PR #%s is already up to date.\n' "$pr_number"
+            fi
+          else
+            payload="$(jq -cn --arg title "$title" --arg body "$body" --arg head "$UPDATE_BRANCH" '
+              {title: $title, body: $body, head: $head, base: "main"}
+            ')"
+            pr_url="$(
+              curl --fail-with-body -sSL -X POST \
+                -H "Authorization: token $FORGEJO_TOKEN" \
+                -H "Accept: application/json" \
+                -H "Content-Type: application/json" \
+                -d "$payload" \
+                "$api/pulls" \
+              | jq -r '.html_url'
+            )"
+            printf 'Opened PR: %s\n' "$pr_url"
+          fi
+          EOF
