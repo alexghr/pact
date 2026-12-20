@@ -281,7 +281,7 @@ settles so containers are removed and per-target queues advance promptly:
    The latest submission replaces any earlier one for that run. It neither
    ends the session nor requests a wakeup.
 
-`pact inbox dismiss ID` transitions a `queued` item to `dismissed`.
+`pact inbox dismiss ID [ID...]` transitions one or more `queued` items to `dismissed`.
 `pact inbox add -p`/`--parent ID` (or `-r`/`--reply ID`) links a new item to an existing
 parent item via `parent_id`. `pact inbox show -j`/`--json ID` exposes `id`,
 `parentId`, `target`, `source`, `harness`, `model`, `effort`, `status`,

@@ -572,6 +572,28 @@ func (s *Store) RecoverInbox(ctx context.Context) error {
 	return err
 }
 
+// DismissInboxItems transitions each queued inbox item in ids to dismissed.
+// Duplicate IDs are ignored after the first attempt. It continues past per-item
+// failures and returns all errors joined.
+func (s *Store) DismissInboxItems(ctx context.Context, ids []int64) error {
+	var errs []error
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		if err := s.DismissInboxItem(ctx, id); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // DismissInboxItem transitions a queued inbox item to dismissed.
 func (s *Store) DismissInboxItem(ctx context.Context, id int64) error {
 	result, err := s.db.ExecContext(ctx, `

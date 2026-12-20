@@ -782,6 +782,80 @@ func TestDismissInboxItemAndReplyParent(t *testing.T) {
 	}
 }
 
+func TestDismissInboxItems(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "store.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	enqueue := func(target, text string) int64 {
+		t.Helper()
+		id, err := store.EnqueueInbox(ctx, EnqueueInboxItem{
+			Target: target,
+			Source: InboxSourceManual,
+			Text:   text,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	id1 := enqueue(InboxTargetHuman, "one")
+	id2 := enqueue(InboxTargetHuman, "two")
+	id3 := enqueue(InboxTargetHuman, "three")
+	id4 := enqueue(InboxTargetHuman, "four")
+	id5 := enqueue(InboxTargetHuman, "five")
+	runningID := enqueue(InboxTargetChief, "active")
+
+	if _, ok, err := store.ClaimInbox(ctx, InboxTargetChief); err != nil || !ok {
+		t.Fatalf("ClaimInbox = (%v, %v)", ok, err)
+	}
+
+	// Single ID dismissal succeeds.
+	if err := store.DismissInboxItems(ctx, []int64{id1}); err != nil {
+		t.Fatalf("DismissInboxItems(single) = %v", err)
+	}
+	if item, err := store.InboxItem(ctx, id1); err != nil || item.Status != InboxStatusDismissed {
+		t.Fatalf("item %d = (%+v, %v), want dismissed", id1, item, err)
+	}
+
+	// Multiple IDs with a duplicate dismiss all queued items without error.
+	if err := store.DismissInboxItems(ctx, []int64{id2, id3, id2}); err != nil {
+		t.Fatalf("DismissInboxItems(multiple) = %v", err)
+	}
+	for _, id := range []int64{id2, id3} {
+		if item, err := store.InboxItem(ctx, id); err != nil || item.Status != InboxStatusDismissed {
+			t.Fatalf("item %d = (%+v, %v), want dismissed", id, item, err)
+		}
+	}
+
+	// Partial failure dismisses remaining queued items and reports every failing ID.
+	err = store.DismissInboxItems(ctx, []int64{id4, 99999, runningID, id1, id5})
+	if err == nil {
+		t.Fatal("DismissInboxItems(partial) succeeded, want error")
+	}
+	for _, want := range []string{
+		"unknown inbox item 99999",
+		fmt.Sprintf("inbox item %d has status %q", runningID, InboxStatusRunning),
+		fmt.Sprintf("inbox item %d has status %q", id1, InboxStatusDismissed),
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("DismissInboxItems error = %q, want substring %q", err, want)
+		}
+	}
+	for _, id := range []int64{id4, id5} {
+		if item, err := store.InboxItem(ctx, id); err != nil || item.Status != InboxStatusDismissed {
+			t.Fatalf("item %d = (%+v, %v), want dismissed", id, item, err)
+		}
+	}
+	if item, err := store.InboxItem(ctx, runningID); err != nil || item.Status != InboxStatusRunning {
+		t.Fatalf("running item %d = (%+v, %v), want running", runningID, item, err)
+	}
+}
+
 func TestInboxItemBySessionAndLatestTerminalStaffItems(t *testing.T) {
 	ctx := t.Context()
 	store, err := Open(ctx, filepath.Join(t.TempDir(), "store.sqlite"))

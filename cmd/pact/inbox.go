@@ -21,7 +21,7 @@ const (
 	addInboxUsage     = "inbox|i add|a [--config PATH] [--target TARGET] [--parent ID] [--reply ID] [--harness agy|claude|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
 	listInboxUsage    = "inbox|i list|ls [--config PATH] [--target TARGET] [--parent ID] [--status STATUS] [--since TIME] [--all] [--json]"
 	showInboxUsage    = "inbox|i show|sh [--config PATH] [--json] ID"
-	dismissInboxUsage = "inbox|i dismiss|d [--config PATH] ID"
+	dismissInboxUsage = "inbox|i dismiss|d [--config PATH] ID [ID...]"
 )
 
 func manageInbox(ctx context.Context, args []string) (runErr error) {
@@ -112,6 +112,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	}
 
 	var id int64
+	var dismissIDs []int64
 	var listFilter state.InboxFilter
 	switch command {
 	case "add":
@@ -137,12 +138,18 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		if err != nil {
 			return err
 		}
-	case "show", "dismiss":
+	case "show":
 		parsed, err := strconv.ParseInt(flags.Arg(0), 10, 64)
 		if flags.NArg() != 1 || err != nil || parsed <= 0 {
 			return errors.New("one positive inbox item ID is required")
 		}
 		id = parsed
+	case "dismiss":
+		var err error
+		dismissIDs, err = cli.ParsePositiveIDs(flags.Args())
+		if err != nil {
+			return err
+		}
 	}
 
 	cfg, err := loadConfig(configPath)
@@ -192,7 +199,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 		}
 		return view.WriteInboxShow(os.Stdout, item, children, asJSON)
 	case "dismiss":
-		return store.DismissInboxItem(ctx, id)
+		return store.DismissInboxItems(ctx, dismissIDs)
 	}
 	panic("unreachable inbox command")
 }
