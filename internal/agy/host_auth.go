@@ -81,7 +81,7 @@ func (h *HostAuth) refreshToken(ctx context.Context, current *oauth2.Token) (*oa
 	if current == nil || current.RefreshToken == "" || h.runRefresh == nil {
 		return nil, errors.New("host Antigravity refresh is unavailable")
 	}
-	if err := refreshHostLogin(ctx, h.harnessDir, h.runRefresh); err != nil {
+	if err := refreshHostLogin(ctx, h.harnessDir, h.runRefresh, refreshTimeout); err != nil {
 		return nil, err
 	}
 	tok, err := h.readValidatedToken()

@@ -20,21 +20,32 @@ import (
 const AuthPath = "/harness/claude-auth"
 
 const (
-	generationHeader = "X-Pact-Claude-Token-SHA256"
-	refreshLeeway    = 5 * time.Minute
-	refreshCooldown  = 15 * time.Second
+	generationHeader      = "X-Pact-Claude-Token-SHA256"
+	refreshLeeway         = 5 * time.Minute
+	refreshCooldown       = 15 * time.Second
+	liveRefreshTimeout    = 80 * time.Second
+	startupRefreshTimeout = 15 * time.Minute
 )
 
 // HostAuth compares the shared login with the generation Claude has actually
 // saved. A completed renewal job does not imply the response reached Claude.
 type HostAuth struct {
 	dummy string
+	renew func(context.Context) (workerSeed, error)
 	jobs  *oauth.Coalescer[workerSeed]
 }
 
 type workerGenerationKey struct{}
 
 func (h *HostAuth) Close() { h.jobs.Close() }
+
+// startupSeed loads or renews credentials before a worker container starts,
+// using a startup-sized timeout so cold agent environment builds can finish.
+func (h *HostAuth) startupSeed(ctx context.Context) (workerSeed, error) {
+	startupCtx, cancel := context.WithTimeout(ctx, startupRefreshTimeout)
+	defer cancel()
+	return h.renew(startupCtx)
+}
 
 func (h *HostAuth) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+h.dummy)) != 1 {
@@ -85,7 +96,7 @@ func newHostAuth(harnessDir, dummy string, run func(context.Context, func(*docke
 		}
 		return seed, nil
 	}
-	h.jobs = oauth.NewCoalescer(80*time.Second, func(ctx context.Context) (result workerSeed, renewErr error) {
+	h.renew = func(ctx context.Context) (result workerSeed, renewErr error) {
 		unlock, err := oauth.LockFile(ctx, filepath.Join(harnessDir, "auth.lock"))
 		if err != nil {
 			return workerSeed{}, err
@@ -137,7 +148,8 @@ func newHostAuth(harnessDir, dummy string, run func(context.Context, func(*docke
 		}
 		lastFailure = time.Time{}
 		return project(renewed, generation == "")
-	})
+	}
+	h.jobs = oauth.NewCoalescer(liveRefreshTimeout, h.renew)
 	return h
 }
 

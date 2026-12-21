@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alexghr/pact/internal/chief"
@@ -2618,5 +2619,192 @@ func TestScheduleQueuesFreshChiefTurn(t *testing.T) {
 	tick(at(17, 7, 30))
 	if items := queued(); len(items) != 0 {
 		t.Fatalf("disabled schedule queued %+v", items)
+	}
+}
+
+func TestChiefStartupAndTriageTimeouts(t *testing.T) {
+	ctx := t.Context()
+	chiefWorkspace := filepath.Join(t.TempDir(), "chief")
+	if err := os.MkdirAll(chiefWorkspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, cfg, store := newInboxTestEnv(t, &config.Chief{Harness: "pi", Workspace: chiefWorkspace})
+	loadedCfg, err := loadInboxConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := newTestInboxScheduler(loadedCfg, store)
+
+	// 1. Slow cold bootstrap exceeding chiefTriageTimeout (5m) stays alive within
+	//    chiefStartupTimeout (15m), receives a fresh 5m triage window once the
+	//    harness reports ready, and commits its decision cleanly.
+	coldItem := claimChiefInbox(t, ctx, store, "Cold start triage")
+	coldHandler, _, err := scheduler.prepareTriage(ctx, loadedCfg, coldItem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coldHandler.Close()
+
+	var coldRunErr error
+	synctest.Test(t, func(t *testing.T) {
+		runCtx, cancelRun := context.WithCancelCause(t.Context())
+		defer cancelRun(nil)
+
+		live := newLiveSession()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			coldRunErr = awaitChiefRun(runCtx, cancelRun, chiefStartupTimeout, chiefTriageTimeout, func(launchCtx context.Context) (*liveSession, error) {
+				go func() {
+					select {
+					case <-live.shutdown:
+					case <-launchCtx.Done():
+						live.mu.Lock()
+						live.err = context.Cause(launchCtx)
+						live.mu.Unlock()
+					}
+					close(live.done)
+				}()
+				return live, nil
+			})
+		}()
+		synctest.Wait()
+
+		if _, err := live.report(harness.Activity{Sequence: 1, Revision: 1, State: harness.ActivityUnknown}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Minute) // Longer than chiefTriageTimeout (5m), within chiefStartupTimeout (15m).
+		synctest.Wait()
+		if runCtx.Err() != nil {
+			t.Fatalf("cold bootstrap cancelled before startupTimeout: %v", context.Cause(runCtx))
+		}
+		if _, err := live.report(harness.Activity{Sequence: 2, Revision: 2, State: harness.ActivityWorking}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(4 * time.Minute) // Within fresh 5m triage window.
+		synctest.Wait()
+		if runCtx.Err() != nil {
+			t.Fatalf("triage cancelled early after bootstrap: %v", context.Cause(runCtx))
+		}
+		close(live.shutdown)
+		<-done
+	})
+	if coldRunErr != nil {
+		t.Fatalf("cold bootstrap runErr = %v, want nil", coldRunErr)
+	}
+	if body := postChiefToolDirect(coldHandler, "complete", map[string]any{"summary": "cold start succeeded"}); strings.Contains(body, `"isError":true`) {
+		t.Fatalf("complete after cold start = %s", body)
+	}
+	scheduler.finishTriage(ctx, ctx, coldHandler, coldItem.ID, coldRunErr)
+	if got, err := store.InboxItem(ctx, coldItem.ID); err != nil || got.Status != state.InboxStatusCompleted {
+		t.Fatalf("cold start item = (%+v, %v), want completed", got, err)
+	}
+
+	// 2. Exceeding chiefStartupTimeout cancels with errChiefStartupTimeout
+	//    (wrapping session.ErrStartupTimeout and DeadlineExceeded), ignores a
+	//    late readiness report, and records the startup timeout detail.
+	timedOutItem := claimChiefInbox(t, ctx, store, "Stuck cold bootstrap")
+	stuckHandler, _, err := scheduler.prepareTriage(ctx, loadedCfg, timedOutItem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stuckHandler.Close()
+
+	var stuckCause, stuckRunErr error
+	synctest.Test(t, func(t *testing.T) {
+		runCtx, cancelRun := context.WithCancelCause(t.Context())
+		defer cancelRun(nil)
+
+		live := newLiveSession()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			stuckRunErr = awaitChiefRun(runCtx, cancelRun, chiefStartupTimeout, chiefTriageTimeout, func(launchCtx context.Context) (*liveSession, error) {
+				go func() {
+					<-launchCtx.Done()
+					// Simulate a late activity report arriving while container teardown runs.
+					_, _ = live.report(harness.Activity{Sequence: 2, Revision: 2, State: harness.ActivityWorking})
+					live.mu.Lock()
+					live.err = context.Cause(launchCtx)
+					live.mu.Unlock()
+					close(live.done)
+				}()
+				return live, nil
+			})
+		}()
+		synctest.Wait()
+
+		if _, err := live.report(harness.Activity{Sequence: 1, Revision: 1, State: harness.ActivityUnknown}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(chiefStartupTimeout)
+		<-done
+		stuckCause = context.Cause(runCtx)
+	})
+	if !errors.Is(stuckCause, errChiefStartupTimeout) || !errors.Is(stuckCause, session.ErrStartupTimeout) || !errors.Is(stuckCause, context.DeadlineExceeded) {
+		t.Fatalf("startup timeout cause = %v, want errChiefStartupTimeout + session.ErrStartupTimeout + DeadlineExceeded", stuckCause)
+	}
+	stuckRunCtx, cancelStuck := context.WithCancelCause(ctx)
+	cancelStuck(stuckCause)
+	scheduler.finishTriage(ctx, stuckRunCtx, stuckHandler, timedOutItem.ID, stuckRunErr)
+	gotFailed, err := store.InboxItem(ctx, timedOutItem.ID)
+	if err != nil || !strings.Contains(gotFailed.Detail, "chief startup timed out") {
+		t.Fatalf("startup-timed-out inbox item = (%+v, %v), want startup timeout detail", gotFailed, err)
+	}
+
+	// 3. Post-boot triage exceeding chiefTriageTimeout cancels with
+	//    errChiefTriageTimeout (wrapping DeadlineExceeded, not ErrStartupTimeout)
+	//    and records failed.
+	slowTriage := claimChiefInbox(t, ctx, store, "Slow post-boot triage")
+	triageHandler, _, err := scheduler.prepareTriage(ctx, loadedCfg, slowTriage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer triageHandler.Close()
+
+	var triageCause, triageRunErr error
+	synctest.Test(t, func(t *testing.T) {
+		runCtx, cancelRun := context.WithCancelCause(t.Context())
+		defer cancelRun(nil)
+
+		live := newLiveSession()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			triageRunErr = awaitChiefRun(runCtx, cancelRun, chiefStartupTimeout, chiefTriageTimeout, func(launchCtx context.Context) (*liveSession, error) {
+				go func() {
+					<-launchCtx.Done()
+					live.mu.Lock()
+					live.err = context.Cause(launchCtx)
+					live.mu.Unlock()
+					close(live.done)
+				}()
+				return live, nil
+			})
+		}()
+		synctest.Wait()
+
+		time.Sleep(2 * time.Minute)
+		if _, err := live.report(harness.Activity{Sequence: 1, Revision: 1, State: harness.ActivityWorking}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(chiefTriageTimeout - time.Second)
+		synctest.Wait()
+		if runCtx.Err() != nil {
+			t.Fatalf("triage cancelled before triageTimeout: %v", context.Cause(runCtx))
+		}
+		time.Sleep(time.Second)
+		<-done
+		triageCause = context.Cause(runCtx)
+	})
+	if !errors.Is(triageCause, errChiefTriageTimeout) || !errors.Is(triageCause, context.DeadlineExceeded) || errors.Is(triageCause, session.ErrStartupTimeout) {
+		t.Fatalf("triage timeout cause = %v, want errChiefTriageTimeout + DeadlineExceeded (not ErrStartupTimeout)", triageCause)
+	}
+	triageRunCtx, cancelTriage := context.WithCancelCause(ctx)
+	cancelTriage(triageCause)
+	scheduler.finishTriage(ctx, triageRunCtx, triageHandler, slowTriage.ID, triageRunErr)
+	gotTriage, err := store.InboxItem(ctx, slowTriage.ID)
+	if err != nil || gotTriage.Status != state.InboxStatusFailed || gotTriage.Detail != "chief triage timed out" {
+		t.Fatalf("post-boot timed out inbox item = (%+v, %v), want failed", gotTriage, err)
 	}
 }

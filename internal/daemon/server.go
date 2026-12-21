@@ -641,6 +641,8 @@ type liveSession struct {
 	input     chan []byte
 	output    []byte
 	client    chan []byte
+	ready     chan struct{}
+	readyOnce sync.Once
 	done      chan struct{}
 	err       error
 	container string
@@ -678,10 +680,17 @@ var (
 
 func newLiveSession() *liveSession {
 	return &liveSession{
-		input: make(chan []byte, 64), done: make(chan struct{}), shutdown: make(chan struct{}),
+		input: make(chan []byte, 64), ready: make(chan struct{}), done: make(chan struct{}), shutdown: make(chan struct{}),
 		activeCalls: make(map[uint64]activeCall),
 		idleTimeout: manualIdleTimeout, shutdownTimeout: 20 * time.Second,
 	}
+}
+
+func (s *liveSession) markReady() {
+	if s.ready == nil {
+		return
+	}
+	s.readyOnce.Do(func() { close(s.ready) })
 }
 
 func (s *liveSession) sessionLog() *slog.Logger {
@@ -785,6 +794,7 @@ func (s *liveSession) runTerminal(ctx context.Context, size docker.TerminalSize,
 		},
 	}
 	if trackActivity {
+		terminal.AgentReady = s.markReady
 		terminal.Report, terminal.BeginCall = s.report, s.beginCall
 	}
 	err := start(ctx, terminal)

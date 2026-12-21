@@ -26,7 +26,7 @@ func TestSessionBindingOnlyChangesBoundSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(sessionBinding(store, first.ExecutionID))
+	server := httptest.NewServer(sessionBinding(store, first.ExecutionID, nil))
 	defer server.Close()
 	for _, ref := range []string{"initial", "native-new"} {
 		res, err := server.Client().Post(server.URL, "application/json", strings.NewReader(`{"backendRef":"`+ref+`"}`))

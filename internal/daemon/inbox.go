@@ -20,8 +20,14 @@ import (
 )
 
 const (
-	chiefTriageTimeout = 5 * time.Minute
-	recentInboxLimit   = 10
+	chiefStartupTimeout = 15 * time.Minute
+	chiefTriageTimeout  = 5 * time.Minute
+	recentInboxLimit    = 10
+)
+
+var (
+	errChiefStartupTimeout = fmt.Errorf("chief %w", session.ErrStartupTimeout)
+	errChiefTriageTimeout  = errors.New("chief triage timed out")
 )
 
 type inboxScheduler struct {
@@ -258,20 +264,43 @@ func (s *inboxScheduler) triageItem(ctx context.Context, cfg config.HostConfig, 
 	}
 	defer handler.Close()
 
-	triageCtx, cancelTriage := context.WithTimeoutCause(ctx, chiefTriageTimeout, fmt.Errorf("chief triage timed out after %s: %w", chiefTriageTimeout, context.DeadlineExceeded))
-	defer cancelTriage()
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
 
-	current, err := s.launchInboxSession(triageCtx, opts, state.InboxTargetChief)
+	runErr := awaitChiefRun(runCtx, cancelRun, chiefStartupTimeout, chiefTriageTimeout, func(launchCtx context.Context) (*liveSession, error) {
+		return s.launchInboxSession(launchCtx, opts, state.InboxTargetChief)
+	})
+	s.finishTriage(ctx, runCtx, handler, item.ID, runErr)
+}
+
+func awaitChiefRun(runCtx context.Context, cancelRun context.CancelCauseFunc, startupTimeout, triageTimeout time.Duration, launch func(context.Context) (*liveSession, error)) error {
+	startupTimer := time.AfterFunc(startupTimeout, func() {
+		cancelRun(fmt.Errorf("%w after %s: %w", errChiefStartupTimeout, startupTimeout, context.DeadlineExceeded))
+	})
+	defer startupTimer.Stop()
+
+	current, err := launch(runCtx)
 	if err != nil {
-		s.finishTriage(ctx, triageCtx, handler, item.ID, err)
-		return
+		return err
 	}
 
-	<-current.done
+	select {
+	case <-current.ready:
+		if startupTimer.Stop() {
+			triageTimer := time.AfterFunc(triageTimeout, func() {
+				cancelRun(fmt.Errorf("%w after %s: %w", errChiefTriageTimeout, triageTimeout, context.DeadlineExceeded))
+			})
+			defer triageTimer.Stop()
+		}
+		<-current.done
+	case <-current.done:
+		startupTimer.Stop()
+	}
+
 	current.mu.Lock()
 	runErr := current.err
 	current.mu.Unlock()
-	s.finishTriage(ctx, triageCtx, handler, item.ID, runErr)
+	return runErr
 }
 
 func (s *inboxScheduler) prepareTriage(ctx context.Context, cfg config.HostConfig, item state.InboxItem) (*chief.Handler, session.Options, error) {
@@ -793,10 +822,14 @@ func finishUndecidedTriage(daemonCtx, triageCtx context.Context, store *state.St
 		return
 	}
 
+	cause := context.Cause(triageCtx)
 	detail := "chief exited without recording a decision"
-	if triageCtx.Err() != nil {
+	switch {
+	case errors.Is(cause, errChiefStartupTimeout):
+		detail = strings.TrimSuffix(cause.Error(), ": "+context.DeadlineExceeded.Error())
+	case errors.Is(cause, errChiefTriageTimeout) || triageCtx.Err() != nil:
 		detail = "chief triage timed out"
-	} else if runErr != nil {
+	case runErr != nil:
 		detail = runErr.Error()
 	}
 	attrs := []slog.Attr{

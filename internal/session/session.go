@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/alexghr/pact/internal/agy"
@@ -28,6 +29,14 @@ import (
 	"github.com/alexghr/pact/internal/pi"
 	"github.com/alexghr/pact/internal/state"
 	"github.com/alexghr/pact/internal/version"
+)
+
+var ErrStartupTimeout = errors.New("startup timed out")
+
+const (
+	startupPending int32 = iota
+	startupReady
+	startupEnded
 )
 
 type Capabilities = state.Capabilities
@@ -56,10 +65,11 @@ type RestoreOptions struct {
 
 type Terminal struct {
 	docker.Streams
-	Size      docker.TerminalSize
-	Ready     func(string)
-	Report    func(harness.Activity) (harness.Control, error)
-	BeginCall func(string) (func(), bool)
+	Size       docker.TerminalSize
+	Ready      func(string)
+	AgentReady func()
+	Report     func(harness.Activity) (harness.Control, error)
+	BeginCall  func(string) (func(), bool)
 }
 
 // Session represents one execution of retained Pact state. Cleanup removes
@@ -70,6 +80,7 @@ type Session struct {
 	store                        *state.Store
 	nix                          Nix
 	configPath                   string
+	inboxItemID                  int64
 	profile                      string
 	prompt                       string
 	systemPrompt                 string
@@ -83,6 +94,8 @@ type Session struct {
 	backendCleanup               func() error
 	dindCleanup                  func() error
 	cancel                       context.CancelCauseFunc
+	hasActivityBridge            bool
+	startupState                 atomic.Int32
 	started, interrupted, closed bool
 	cleanupErr                   error
 }
@@ -96,6 +109,7 @@ func New(ctx context.Context, store *state.Store, workspaceRoot string, options 
 	if err != nil {
 		return nil, err
 	}
+	s.inboxItemID = options.InboxItemID
 	s.prompt = options.Prompt
 	s.systemPrompt = options.SystemPrompt
 	if len(options.ExtraMCP) > 0 {
@@ -120,6 +134,10 @@ func prepare(ctx context.Context, store *state.Store, record state.Session, conf
 		err = prepareStorage(ctx, store, record.Storage)
 	}
 	if err != nil {
+		s.interrupted = isInterrupted(ctx)
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
 		return nil, fmt.Errorf("prepare session %d: %w", record.ID, errors.Join(err, s.Cleanup(err, "")))
 	}
 	s.Record.Storage.Provisioned = true
@@ -132,8 +150,10 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	parent := ctx
 	ctx, s.cancel = context.WithCancelCause(ctx)
+	markAgentReady, stopReadiness := s.configureReadiness(ctx, &terminal)
 	defer func() {
-		s.interrupted = parent.Err() != nil
+		stopReadiness()
+		s.interrupted = isInterrupted(parent)
 		if cause := context.Cause(ctx); cause != nil && !errors.Is(runErr, cause) {
 			runErr = errors.Join(runErr, cause)
 		}
@@ -212,7 +232,7 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	s.authClose = auth.Close
 	servers = append(servers, hostbridge.Server{Path: authPath, Handler: auth},
 		hostbridge.Server{Path: gitbroker.HandlerPath, Handler: s.broker},
-		hostbridge.Server{Path: "/harness/binding", Handler: sessionBinding(s.store, s.Record.ExecutionID)})
+		hostbridge.Server{Path: "/harness/binding", Handler: sessionBinding(s.store, s.Record.ExecutionID, markAgentReady)})
 	s.bridge, err = hostbridge.Start(servers)
 	if err != nil {
 		return err
@@ -283,7 +303,47 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 	}
 	agent.TTY, agent.Interactive = true, true
 	agent.Command = []string{"pact-agent", string(s.Record.Backend), string(request)}
-	return s.runContainer(ctx, agent, terminal)
+	err = s.runContainer(ctx, agent, terminal)
+	if err == nil && s.inboxItemID > 0 && s.hasActivityBridge && s.startupState.Load() != startupReady && !isInterrupted(parent) {
+		return errors.New("agent exited before reporting ready")
+	}
+	return err
+}
+
+func (s *Session) configureReadiness(ctx context.Context, terminal *Terminal) (func(), func()) {
+	stopLatch := context.AfterFunc(ctx, func() {
+		s.startupState.CompareAndSwap(startupPending, startupEnded)
+	})
+	markReady := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if s.startupState.CompareAndSwap(startupPending, startupReady) && terminal.AgentReady != nil {
+			terminal.AgentReady()
+		}
+	}
+	if terminal.Report != nil {
+		s.hasActivityBridge = true
+		report := terminal.Report
+		terminal.Report = func(activity harness.Activity) (harness.Control, error) {
+			if activity.State != harness.ActivityUnknown {
+				markReady()
+			}
+			return report(activity)
+		}
+	}
+	if terminal.BeginCall != nil {
+		beginCall := terminal.BeginCall
+		terminal.BeginCall = func(label string) (func(), bool) {
+			markReady()
+			return beginCall(label)
+		}
+	}
+	stop := func() {
+		stopLatch()
+		s.startupState.CompareAndSwap(startupPending, startupEnded)
+	}
+	return markReady, stop
 }
 
 func (s *Session) launchSystemPrompt(ctx context.Context) (string, error) {
@@ -397,6 +457,7 @@ func (s *Session) Cleanup(runErr error, stopReason state.StopReason) error {
 		return s.cleanupErr
 	}
 	s.closed = true
+	s.startupState.CompareAndSwap(startupPending, startupEnded)
 	if s.cancel != nil {
 		s.cancel(nil)
 	}
@@ -427,11 +488,25 @@ func (s *Session) Cleanup(runErr error, stopReason state.StopReason) error {
 		s.cleanupErr = errors.Join(s.cleanupErr, s.backendCleanup())
 	}
 	outcome := errors.Join(runErr, s.cleanupErr)
+	agentReady := s.startupState.Load() == startupReady
+	if errors.Is(outcome, ErrStartupTimeout) {
+		agentReady = false
+	}
+	if outcome == nil && s.inboxItemID > 0 && s.hasActivityBridge && !agentReady && removeErr == nil && !s.interrupted {
+		outcome = errors.New("agent exited before reporting ready")
+	}
 	status := state.Succeeded
 	if outcome != nil {
-		status = state.StartupFailed
-		if s.started {
+		agentStarted := s.started
+		if s.hasActivityBridge {
+			agentStarted = s.started && agentReady
+		} else if errors.Is(outcome, ErrStartupTimeout) {
+			agentStarted = false
+		}
+		if agentStarted {
 			status = state.Failed
+		} else {
+			status = state.StartupFailed
 		}
 	}
 	if removeErr != nil {
@@ -447,6 +522,10 @@ func (s *Session) Cleanup(runErr error, stopReason state.StopReason) error {
 	defer finishCancel()
 	s.cleanupErr = errors.Join(s.cleanupErr, s.store.FinishExecution(finishCtx, s.Record.ExecutionID, status, exitCode(outcome), message, stopReason))
 	return s.cleanupErr
+}
+
+func isInterrupted(ctx context.Context) bool {
+	return ctx.Err() != nil && !errors.Is(context.Cause(ctx), context.DeadlineExceeded)
 }
 
 func exitCode(err error) int {

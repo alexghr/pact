@@ -118,7 +118,7 @@ func Setup(ctx context.Context, harnessDir string, run func(context.Context, fun
 // PrepareContainer mounts a private snapshot of the setup preferences and worker login.
 func PrepareContainer(ctx context.Context, c *docker.ContainerConfig, volume, harnessDir, dummy string, run func(context.Context, func(*docker.ContainerConfig)) error) (*HostAuth, func() error, error) {
 	auth := newHostAuth(harnessDir, dummy, run)
-	seed, err := auth.jobs.Value(ctx)
+	seed, err := auth.startupSeed(ctx)
 	if err != nil {
 		auth.Close()
 		return nil, nil, fmt.Errorf("no usable Claude Code subscription login; run pact setup claude: %w", err)

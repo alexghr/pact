@@ -56,7 +56,10 @@ It tolerates partial startup and repeated calls. Persistent workspace files,
 private agent state and the shared daemon remain available.
 
 `running` describes attached process startup. Outcomes are `succeeded`, `failed`,
-`startupFailed`, `interrupted`, or `stopUnconfirmed`. Cleanup and final
+`startupFailed`, `interrupted`, or `stopUnconfirmed`. A run that fails or times
+out before the harness reports ready (including image builds, initial auth
+refresh, and container `nix shell` bootstrapping) records `startupFailed`, not
+`failed` or `interrupted`. Cleanup and final
 bookkeeping have bounded contexts independent of cancellation.
 
 Before starting the agent container, Pact records its ID and Docker engine.
@@ -243,8 +246,12 @@ settles so containers are removed and per-target queues advance promptly:
    - `dismiss` (required `reason`): mutually exclusive with `complete`,
      `dispatch`, and `needs_human_input`; marks the `chief` item `dismissed`
      and stores the reason in `detail`.
-   - Exiting or timing out without recording a decision marks the `chief` item
-     `failed` (or `interrupted` on daemon shutdown) with zero partial children.
+   - Chief triage uses a two-phase timeout: a 15-minute startup window covers
+     environment preparation, image builds, initial OAuth refresh, and container
+     `nix shell` bootstrapping until the harness reports ready, followed by a
+     5-minute triage window once booted. Exiting or timing out without recording
+     a decision marks the `chief` item `failed` (or `interrupted` on daemon
+     shutdown) with zero partial children.
 2. **Staff scheduler (`target = "<staff>"`)**: Polls `QueuedStaffTargets` before
    reloading `config.yaml` (skipping disk reads when idle). For each configured
    staff member with queued items, no live session on their canonical workspace,

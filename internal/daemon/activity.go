@@ -80,6 +80,9 @@ func (s *liveSession) report(activity harness.Activity) (harness.Control, error)
 		return harness.Control{}, err
 	}
 	s.sequence = activity.Sequence
+	if activity.State != harness.ActivityUnknown {
+		s.markReady()
+	}
 	if s.checkTimer != nil {
 		s.checkTimer.Stop()
 	}
@@ -225,6 +228,7 @@ func (s *liveSession) beginCall(label string) (func(), bool) {
 	if s.checking || s.stopping {
 		return nil, false
 	}
+	s.markReady()
 	s.idleSince = time.Time{}
 	if s.activeCalls == nil {
 		s.activeCalls = make(map[uint64]activeCall)

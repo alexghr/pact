@@ -20,17 +20,18 @@ import (
 )
 
 const (
-	workspaceDir        = "/home/pact/workspace"
-	stateDir            = "/home/pact/.gemini"
-	cliStateDir         = stateDir + "/antigravity-cli"
-	loginFile           = "antigravity-cli/antigravity-oauth-token"
-	onboardingFile      = "cache/onboarding.json"
-	settingsMountPath   = "/opt/pact/agy-settings.json"
-	onboardingMountPath = "/opt/pact/agy-onboarding.json"
-	setupSettingsJSON   = `{"trustedWorkspaces":["/home/pact/workspace"]}`
-	dummyRefreshPrefix  = "pact-refresh-"
-	refreshLeeway       = 5 * time.Minute
-	refreshTimeout      = 60 * time.Second
+	workspaceDir          = "/home/pact/workspace"
+	stateDir              = "/home/pact/.gemini"
+	cliStateDir           = stateDir + "/antigravity-cli"
+	loginFile             = "antigravity-cli/antigravity-oauth-token"
+	onboardingFile        = "cache/onboarding.json"
+	settingsMountPath     = "/opt/pact/agy-settings.json"
+	onboardingMountPath   = "/opt/pact/agy-onboarding.json"
+	setupSettingsJSON     = `{"trustedWorkspaces":["/home/pact/workspace"]}`
+	dummyRefreshPrefix    = "pact-refresh-"
+	refreshLeeway         = 5 * time.Minute
+	refreshTimeout        = 60 * time.Second
+	startupRefreshTimeout = 15 * time.Minute
 )
 
 var errIncompleteOnboarding = errors.New("incomplete Antigravity onboarding; run pact setup agy and complete onboarding before exiting")
@@ -163,7 +164,7 @@ func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, state
 	now := time.Now()
 	if !oauth.TokenValidAt(&login.Token, now, refreshLeeway) {
 		if login.Token.RefreshToken != "" {
-			if err := refreshHostLogin(ctx, harnessDir, runRefresh); err != nil {
+			if err := refreshHostLogin(ctx, harnessDir, runRefresh, startupRefreshTimeout); err != nil {
 				return nil, nil, err
 			}
 			login, err = readHostLogin(tokenPath)
@@ -201,11 +202,11 @@ func PrepareContainer(ctx context.Context, config *docker.ContainerConfig, state
 	return newHostAuth(harnessDir, login.Method, runRefresh), func() error { return os.RemoveAll(snapshots) }, nil
 }
 
-func refreshHostLogin(ctx context.Context, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error) (runErr error) {
+func refreshHostLogin(ctx context.Context, harnessDir string, runRefresh func(context.Context, func(*docker.ContainerConfig)) error, timeout time.Duration) (runErr error) {
 	defer func() {
 		runErr = errors.Join(runErr, cleanHarnessDir(harnessDir))
 	}()
-	refreshCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	refreshCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	if err := runRefresh(refreshCtx, func(cfg *docker.ContainerConfig) {

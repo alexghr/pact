@@ -1,13 +1,19 @@
 package session
 
 import (
+	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/alexghr/pact/internal/config"
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/state"
 )
@@ -266,4 +272,217 @@ func TestLaunchSystemPrompt(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStartupTimeoutAndPreReadyCleanupStatus(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.InitEmptyConfig(configPath); err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.Open(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	newSession := func() *Session {
+		t.Helper()
+		rec, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: state.WorkspaceReady}, state.Session{Backend: harness.Pi}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &Session{store: store, Record: rec, configPath: configPath}
+	}
+
+	// 1. A startup timeout cause (wrapping ErrStartupTimeout and DeadlineExceeded)
+	//    must record startupFailed rather than interrupted.
+	timeoutSess := newSession()
+	timeoutCtx, cancelTimeout := context.WithCancelCause(ctx)
+	cancelTimeout(fmt.Errorf("chief %w after 15m0s: %w", ErrStartupTimeout, context.DeadlineExceeded))
+	runErr := timeoutSess.StartTerminal(timeoutCtx, Terminal{
+		Report: func(harness.Activity) (harness.Control, error) { return harness.Control{}, nil },
+	})
+	if err := timeoutSess.Cleanup(runErr, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Session(ctx, timeoutSess.Record.ID); err != nil || got.Status != state.StartupFailed {
+		t.Fatalf("timeout startup session = (%+v, %v), want startupFailed", got, err)
+	}
+
+	// 2. Daemon cancellation (non-deadline) records interrupted.
+	cancelSess := newSession()
+	cancelCtx, cancelDaemon := context.WithCancel(ctx)
+	cancelDaemon()
+	runErr = cancelSess.StartTerminal(cancelCtx, Terminal{
+		Report: func(harness.Activity) (harness.Control, error) { return harness.Control{}, nil },
+	})
+	if err := cancelSess.Cleanup(runErr, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Session(ctx, cancelSess.Record.ID); err != nil || got.Status != state.Interrupted {
+		t.Fatalf("cancelled startup session = (%+v, %v), want interrupted", got, err)
+	}
+
+	// 3. Container started with activity bridge: failing before agent ready
+	//    records startupFailed; failing after agent ready records failed.
+	preReady := newSession()
+	preReady.started = true
+	preReady.hasActivityBridge = true
+	if err := preReady.Cleanup(errors.New("nix shell exited 1"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Session(ctx, preReady.Record.ID); err != nil || got.Status != state.StartupFailed {
+		t.Fatalf("pre-ready container failure = (%+v, %v), want startupFailed", got, err)
+	}
+
+	postReady := newSession()
+	postReady.started = true
+	postReadyTerm := Terminal{
+		Report: func(harness.Activity) (harness.Control, error) { return harness.Control{}, nil },
+	}
+	_, stopPostReady := postReady.configureReadiness(ctx, &postReadyTerm)
+	if _, err := postReadyTerm.Report(harness.Activity{Sequence: 1, Revision: 1, State: harness.ActivityWorking}); err != nil {
+		t.Fatal(err)
+	}
+	stopPostReady()
+	if err := postReady.Cleanup(errors.New("agent crashed"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Session(ctx, postReady.Record.ID); err != nil || got.Status != state.Failed {
+		t.Fatalf("post-ready container failure = (%+v, %v), want failed", got, err)
+	}
+
+	// 4. Automated inbox runs that exit cleanly (exit 0) before readiness must
+	//    record startupFailed and not complete undelivered staff work, while
+	//    preserving interruption, unconfirmed-stop, and manual-session behavior.
+	newStaffRun := func(text string) (*Session, int64) {
+		t.Helper()
+		itemID, err := store.EnqueueInbox(ctx, state.EnqueueInboxItem{
+			Target: "ada", Source: state.InboxSourceChief, Text: text,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed, ok, err := store.ClaimInbox(ctx, "ada")
+		if err != nil || !ok || claimed.ID != itemID {
+			t.Fatalf("ClaimInbox(ada) = (%+v, %v, %v)", claimed, ok, err)
+		}
+		rec, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: state.WorkspaceReady}, state.Session{Backend: harness.Pi}, itemID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.StartExecution(ctx, rec.ExecutionID); err != nil {
+			t.Fatal(err)
+		}
+		return &Session{
+			store:             store,
+			Record:            rec,
+			configPath:        configPath,
+			inboxItemID:       itemID,
+			started:           true,
+			hasActivityBridge: true,
+		}, itemID
+	}
+
+	cleanPreReady, cleanItemID := newStaffRun("Undelivered clean exit")
+	if err := cleanPreReady.Cleanup(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Session(ctx, cleanPreReady.Record.ID); err != nil || got.Status != state.StartupFailed {
+		t.Fatalf("pre-ready clean exit session = (%+v, %v), want startupFailed", got, err)
+	}
+	if got, err := store.InboxItem(ctx, cleanItemID); err != nil || got.Status != state.InboxStatusFailed || got.DeliveredAt != 0 {
+		t.Fatalf("pre-ready clean exit inbox item = (%+v, %v), want failed with delivered_at=0", got, err)
+	}
+
+	interruptedPreReady, interruptedItemID := newStaffRun("Interrupted before ready")
+	interruptedPreReady.interrupted = true
+	if err := interruptedPreReady.Cleanup(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Session(ctx, interruptedPreReady.Record.ID); err != nil || got.Status != state.Interrupted {
+		t.Fatalf("interrupted pre-ready clean exit session = (%+v, %v), want interrupted", got, err)
+	}
+	if got, err := store.InboxItem(ctx, interruptedItemID); err != nil || got.Status != state.InboxStatusInterrupted {
+		t.Fatalf("interrupted pre-ready clean exit inbox item = (%+v, %v), want interrupted", got, err)
+	}
+
+	unconfirmedPreReady, unconfirmedItemID := newStaffRun("Unconfirmed stop before ready")
+	unconfirmedPreReady.containerID = "missing-container"
+	if err := unconfirmedPreReady.Cleanup(nil, ""); err == nil {
+		t.Fatal("Cleanup with unreachable Docker remove unexpectedly succeeded")
+	}
+	if got, err := store.Session(ctx, unconfirmedPreReady.Record.ID); err != nil || got.Status != state.StopUnconfirmed {
+		t.Fatalf("unconfirmed pre-ready session = (%+v, %v), want stopUnconfirmed", got, err)
+	}
+	if got, err := store.InboxItem(ctx, unconfirmedItemID); err != nil || got.Status != state.InboxStatusRunning {
+		t.Fatalf("unconfirmed pre-ready inbox item = (%+v, %v), want running", got, err)
+	}
+
+	manualPreReady := newSession()
+	manualPreReady.started = true
+	manualPreReady.hasActivityBridge = true
+	if err := manualPreReady.Cleanup(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Session(ctx, manualPreReady.Record.ID); err != nil || got.Status != state.Succeeded {
+		t.Fatalf("manual pre-ready clean exit session = (%+v, %v), want succeeded", got, err)
+	}
+
+	// 5. Late readiness signals (binding or activity) arriving after the startup
+	//    timeout cancels the run must not reclassify the execution as failed.
+	lateSess := newSession()
+	lateSess.started = true
+	lateCtx, cancelLate := context.WithCancelCause(ctx)
+	var readyCalls int
+	lateTerm := Terminal{
+		AgentReady: func() { readyCalls++ },
+		Report:     func(harness.Activity) (harness.Control, error) { return harness.Control{}, nil },
+	}
+	markReady, stopLate := lateSess.configureReadiness(lateCtx, &lateTerm)
+	bindingServer := httptest.NewServer(sessionBinding(store, lateSess.Record.ExecutionID, markReady))
+	defer bindingServer.Close()
+
+	startupTimeoutErr := fmt.Errorf("chief %w after 15m0s: %w", ErrStartupTimeout, context.DeadlineExceeded)
+	cancelLate(startupTimeoutErr)
+	stopLate()
+
+	resp, err := http.Post(bindingServer.URL, "application/json", strings.NewReader(`{"backendRef":"late-conv","initialPrompt":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("binding status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+	}
+	if _, err := lateTerm.Report(harness.Activity{Sequence: 1, Revision: 1, State: harness.ActivityWorking}); err != nil {
+		t.Fatal(err)
+	}
+	if readyCalls != 0 {
+		t.Fatalf("AgentReady called %d times after startup timeout, want 0", readyCalls)
+	}
+	if err := lateSess.Cleanup(context.Cause(lateCtx), ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Session(ctx, lateSess.Record.ID); err != nil || got.Status != state.StartupFailed {
+		t.Fatalf("late-ready startup timeout session = (%+v, %v), want startupFailed", got, err)
+	}
+
+	// Even if a readiness signal won the race right as the startup timer fired,
+	// ErrStartupTimeout remains authoritative over post-boot classification.
+	racedSess := newSession()
+	racedSess.started = true
+	racedSess.hasActivityBridge = true
+	racedSess.startupState.Store(startupReady)
+	if err := racedSess.Cleanup(startupTimeoutErr, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Session(ctx, racedSess.Record.ID); err != nil || got.Status != state.StartupFailed {
+		t.Fatalf("raced startup timeout session = (%+v, %v), want startupFailed", got, err)
+	}
 }
