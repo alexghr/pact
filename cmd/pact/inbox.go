@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	addInboxUsage     = "inbox|i add|a [--config PATH] [--target TARGET] [--parent ID] [--reply ID] [--harness agy|claude|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] TEXT"
+	addInboxUsage     = "inbox|i add|a [--config PATH] [--target TARGET] [--parent ID] [--reply ID] [--harness agy|claude|pi] [--model MODEL] [--effort LEVEL] [--request-key KEY] (--file PATH|- | TEXT)"
 	listInboxUsage    = "inbox|i list|ls [--config PATH] [--target TARGET] [--parent ID] [--status STATUS] [--since TIME] [--all] [--json]"
 	showInboxUsage    = "inbox|i show|sh [--config PATH] [--json] ID"
 	dismissInboxUsage = "inbox|i dismiss|d [--config PATH] ID [ID...]"
@@ -37,7 +37,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	}
 
 	flags := flag.NewFlagSet("pact inbox "+command, flag.ContinueOnError)
-	var configPath, requestKey, target, rawHarness, model, effort, since, usage string
+	var configPath, requestKey, target, rawHarness, model, effort, filePath, text, since, usage string
 	var harnessName harness.Name
 	var parentID int64
 	var statuses []string
@@ -72,6 +72,14 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			requestKey = key
 			return nil
 		})
+		flags.Func("file", "Read prompt text from `path`, or - for standard input", func(path string) error {
+			if path == "" {
+				return errors.New("file path must not be empty")
+			}
+			filePath = path
+			return nil
+		})
+		cli.AliasFlag(flags, "file", "f")
 	case "list":
 		usage = listInboxUsage
 		flags.StringVar(&target, "target", "", "Filter items by target (chief, human, or staff name)")
@@ -116,9 +124,6 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 	var listFilter state.InboxFilter
 	switch command {
 	case "add":
-		if flags.NArg() != 1 {
-			return errors.New("one inbox item text argument is required")
-		}
 		if !state.IsValidInboxTarget(target) {
 			return fmt.Errorf("invalid target %q (expected chief, human, or staff name)", target)
 		}
@@ -128,6 +133,14 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			if err != nil {
 				return err
 			}
+		}
+		var err error
+		text, err = cli.ResolveInboxText(filePath, flags.Args(), os.Stdin)
+		if err != nil {
+			return err
+		}
+		if err := state.ValidateInboxText(text); err != nil {
+			return err
 		}
 	case "list":
 		if flags.NArg() != 0 {
@@ -168,7 +181,7 @@ func manageInbox(ctx context.Context, args []string) (runErr error) {
 			ParentID:   parentID,
 			Target:     target,
 			Source:     state.InboxSourceManual,
-			Text:       flags.Arg(0),
+			Text:       text,
 			RequestKey: requestKey,
 			Harness:    harnessName,
 			Model:      model,

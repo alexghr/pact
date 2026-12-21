@@ -246,6 +246,14 @@ func IsValidInboxTarget(target string) bool {
 	return config.ValidateStaffName(target) == nil
 }
 
+// ValidateInboxText checks that text is nonempty and valid UTF-8.
+func ValidateInboxText(text string) error {
+	if strings.TrimSpace(text) == "" || !utf8.ValidString(text) {
+		return errors.New("inbox item text must be nonempty and valid UTF-8")
+	}
+	return nil
+}
+
 func isClaimableTarget(target string) bool {
 	return IsValidInboxTarget(target) && target != InboxTargetHuman
 }
@@ -254,8 +262,8 @@ func normalizeEnqueueItem(item EnqueueInboxItem) (EnqueueInboxItem, error) {
 	if item.ParentID < 0 {
 		return EnqueueInboxItem{}, errors.New("parent ID must not be negative")
 	}
-	if strings.TrimSpace(item.Text) == "" || !utf8.ValidString(item.Text) {
-		return EnqueueInboxItem{}, errors.New("inbox item text must be nonempty and valid UTF-8")
+	if err := ValidateInboxText(item.Text); err != nil {
+		return EnqueueInboxItem{}, err
 	}
 	if item.Target == "" {
 		item.Target = InboxTargetChief

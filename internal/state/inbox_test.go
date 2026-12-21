@@ -699,6 +699,14 @@ func TestEnumParsingAndStoreBoundaries(t *testing.T) {
 	if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Source: InboxSourceManual, Harness: "codex", Text: "bad harness"}); err == nil {
 		t.Error("EnqueueInbox accepted invalid harness")
 	}
+	for _, bad := range []string{"", " \t\n ", string([]byte{0xff, 0xfe})} {
+		if err := ValidateInboxText(bad); err == nil {
+			t.Errorf("ValidateInboxText(%q) succeeded, want error", bad)
+		}
+		if _, err := store.EnqueueInbox(ctx, EnqueueInboxItem{Target: "bob", Source: InboxSourceManual, Text: bad}); err == nil {
+			t.Errorf("EnqueueInbox(%q) succeeded, want error", bad)
+		}
+	}
 
 	sess, err := store.CreateSession(ctx, Workspace{Path: t.TempDir(), Owner: "uid:1", Status: WorkspaceReady}, Session{Backend: "pi"}, 0)
 	if err != nil {

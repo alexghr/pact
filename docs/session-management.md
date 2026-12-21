@@ -283,7 +283,8 @@ settles so containers are removed and per-target queues advance promptly:
 
 `pact inbox dismiss ID [ID...]` transitions one or more `queued` items to `dismissed`.
 `pact inbox add -p`/`--parent ID` (or `-r`/`--reply ID`) links a new item to an existing
-parent item via `parent_id`. `pact inbox show -j`/`--json ID` exposes `id`,
+parent item via `parent_id`, and `-f`/`--file PATH|-` reads prompt text from a file or
+standard input instead of a positional argument. `pact inbox show -j`/`--json ID` exposes `id`,
 `parentId`, `target`, `source`, `harness`, `model`, `effort`, `status`,
 `detail`, `sessionId`, `createdAt`, `acceptedAt`, `launchedAt`, `deliveredAt`,
 `event` (`kind`, `source`, `key`, `occurredAt`, `payload`, `triggerRef`) for fired
