@@ -23,7 +23,9 @@ jobs:
           github-server-url: ${{ forgejo.server_url }}
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.AGENT_ENV_UPDATE_TOKEN || forgejo.token }}
+          ssh-key: ${{ secrets.SSH_SIGNING_KEY }}
+          ssh-user: forgejo
+          ssh-known-hosts: forge.alexghr.me ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKyf9c+3WI1bIG0w1o83UCSE4lbhpUEqahjZUPTJKgoL
 
       - name: Update agent env flake.lock
         id: update
@@ -34,7 +36,7 @@ jobs:
           set -euo pipefail
 
           if [[ -z "${SSH_SIGNING_KEY:-}" ]]; then
-            printf 'SSH_SIGNING_KEY secret is not configured; cannot sign commit.\n' >&2
+            printf 'SSH_SIGNING_KEY secret is not configured; cannot sign or push commit.\n' >&2
             exit 1
           fi
 
@@ -42,6 +44,7 @@ jobs:
           cleanup() {
             rm -f "$signing_key"
             git config --unset user.signingkey 2>/dev/null || true
+            git config --unset commit.gpgsign 2>/dev/null || true
           }
           trap cleanup EXIT
 
@@ -81,7 +84,7 @@ jobs:
       - name: Push branch and open or update PR
         if: steps.update.outputs.updated == 'true'
         env:
-          FORGEJO_TOKEN: ${{ secrets.AGENT_ENV_UPDATE_TOKEN || forgejo.token }}
+          FORGEJO_TOKEN: ${{ forgejo.token }}
           FORGEJO_SERVER_URL: ${{ forgejo.server_url }}
           FORGEJO_REPOSITORY: ${{ forgejo.repository }}
           BASE_SHA: ${{ steps.update.outputs.base_sha }}

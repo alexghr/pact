@@ -12,14 +12,24 @@ jobs:
     steps:
       - uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          github-server-url: https://forge.alexghr.me
+          github-server-url: ${{ forgejo.server_url }}
           fetch-depth: 0
           fetch-tags: true
-          token: ${{ secrets.NIGHTLY_TAG_TOKEN || forgejo.token }}
+          ssh-key: ${{ secrets.SSH_SIGNING_KEY }}
+          ssh-user: forgejo
+          ssh-known-hosts: forge.alexghr.me ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKyf9c+3WI1bIG0w1o83UCSE4lbhpUEqahjZUPTJKgoL
 
       - name: Create and push nightly tag
+        env:
+          SSH_SIGNING_KEY: ${{ secrets.SSH_SIGNING_KEY }}
+        shell: bash
         run: |
           set -euo pipefail
+
+          if [[ -z "${SSH_SIGNING_KEY:-}" ]]; then
+            printf 'SSH_SIGNING_KEY secret is not configured; cannot sign or push tag.\n' >&2
+            exit 1
+          fi
 
           head_sha="$(git rev-parse HEAD)"
           last_tag="$(git tag --list 'nightly-*' --sort=-creatordate | head -n1)"
@@ -35,6 +45,23 @@ jobs:
             exit 1
           fi
 
-          git tag "$tag" "$head_sha"
+          signing_key=""
+          cleanup() {
+            rm -f "$signing_key"
+            git config --unset user.signingkey 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          signing_key="$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/ssh-signing-key.XXXXXX")"
+          key_data="${SSH_SIGNING_KEY//$'\r'/}"
+          printf '%s\n' "${key_data%$'\n'}" > "$signing_key"
+          ssh-keygen -y -P "" -f "$signing_key" >/dev/null
+
+          git config user.name "alexghr-bot"
+          git config user.email "108928829+alexghr-bot@users.noreply.github.com"
+          git config gpg.format ssh
+          git config user.signingkey "$signing_key"
+
+          git tag -s "$tag" -m "$tag" "$head_sha"
           git push origin "refs/tags/$tag"
           printf 'Pushed %s -> %s\n' "$tag" "$head_sha"
