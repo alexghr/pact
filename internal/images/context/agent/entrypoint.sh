@@ -13,6 +13,13 @@ if [[ "$(id -u)" == "0" ]]; then
     usermod --non-unique --uid "$HOST_UID" --gid "$host_gid" pact
   fi
 
+  {
+    if [[ -n "${PACT_NIX_SUBSTITUTERS:-}" ]]; then
+      printf 'extra-substituters = %s\n' "$PACT_NIX_SUBSTITUTERS"
+    fi
+  } > /etc/nix/pact.conf
+  unset PACT_NIX_SUBSTITUTERS
+
   pact_group="$(id --group --name pact)"
   chown pact:"$pact_group" /home/pact /etc/pact /etc/pi
   if [[ -n "${PACT_AGENT_STATE_DIR:-}" ]]; then

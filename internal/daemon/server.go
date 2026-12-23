@@ -760,6 +760,7 @@ func (s *liveSession) runSetup(ctx context.Context, setup *session.Setup, size d
 	log := s.sessionLog()
 	log.Info("setup started")
 	err := s.runTerminal(ctx, size, false, setup.StartTerminal)
+	setup.Close()
 	if err != nil {
 		log.Error("setup ended with error", "err", err)
 	} else {

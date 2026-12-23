@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/alexghr/pact/internal/docker"
 	"github.com/alexghr/pact/internal/state"
@@ -55,4 +56,7 @@ func configureStorage(nix Nix, config *docker.ContainerConfig) {
 		docker.Mount{Type: docker.MountVolume, Source: nix.Volume, Target: "/nix", ReadOnly: true, NoCopy: true},
 	)
 	config.Env = append(config.Env, "NIX_REMOTE=daemon")
+	if len(nix.Config.Substituters) > 0 {
+		config.Env = append(config.Env, "PACT_NIX_SUBSTITUTERS="+strings.Join(nix.Config.Substituters, " "))
+	}
 }

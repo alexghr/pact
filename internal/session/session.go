@@ -128,8 +128,16 @@ func Restore(ctx context.Context, store *state.Store, id int64, options RestoreO
 
 func prepare(ctx context.Context, store *state.Store, record state.Session, configPath, profile string, permissions *harness.Permissions) (*Session, error) {
 	s := &Session{store: store, Record: record, configPath: configPath, profile: profile, permissions: permissions}
+	var nixCfg config.Nix
 	var err error
-	s.nix, err = PrepareNix(ctx)
+	if configPath != "" {
+		var settings config.HostConfig
+		settings, err = config.Load(configPath)
+		nixCfg = settings.Nix
+	}
+	if err == nil {
+		s.nix, err = prepareNix(ctx, nixCfg)
+	}
 	if err == nil {
 		err = prepareStorage(ctx, store, record.Storage)
 	}
@@ -208,6 +216,8 @@ func (s *Session) StartTerminal(ctx context.Context, terminal Terminal) (runErr 
 		http.Handler
 		Close()
 	}
+	// s.nix holds its daemon reservation until Cleanup finishes removing the
+	// agent container and draining auth refreshes.
 	runRefresh := func(ctx context.Context, configure func(*docker.ContainerConfig)) error {
 		return runAgentCommand(ctx, image, s.nix, configure)
 	}
@@ -487,6 +497,9 @@ func (s *Session) Cleanup(runErr error, stopReason state.StopReason) error {
 	if s.backendCleanup != nil {
 		s.cleanupErr = errors.Join(s.cleanupErr, s.backendCleanup())
 	}
+	// Release the shared Nix reservation only after the agent container is
+	// removed and any in-flight auth-refresh containers have drained.
+	s.nix.close()
 	outcome := errors.Join(runErr, s.cleanupErr)
 	agentReady := s.startupState.Load() == startupReady
 	if errors.Is(outcome, ErrStartupTimeout) {

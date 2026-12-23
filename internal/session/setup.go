@@ -34,7 +34,7 @@ func NewSetup(ctx context.Context, cfg config.HostConfig, backend harness.Name) 
 	case harness.Claude:
 		dir = cfg.ClaudeDir
 	}
-	nix, err := PrepareNix(ctx)
+	nix, err := prepareNix(ctx, cfg.Nix)
 	if err != nil {
 		return nil, err
 	}
@@ -45,12 +45,18 @@ func NewSetup(ctx context.Context, cfg config.HostConfig, backend harness.Name) 
 	}, nil
 }
 
+// Close releases the shared Nix reservation held for this setup run.
+func (s *Setup) Close() {
+	s.nix.close()
+}
+
 // StartTerminal runs interactive harness setup in a daemon-managed agent container.
 func (s *Setup) StartTerminal(ctx context.Context, terminal Terminal) error {
 	if s.started {
 		return errors.New("setup run has already started")
 	}
 	s.started = true
+	defer s.Close()
 
 	image, err := images.BuildAgentImage(ctx)
 	if err != nil {

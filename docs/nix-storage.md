@@ -89,6 +89,63 @@ taking precedence. Ephemeral `pact setup` and auth-refresh containers do not
 set `PACT_PKGS`. Changes to `pkgs` take effect on the next session launch or
 cold resume without restarting `pact daemon`.
 
+## Custom binary caches
+
+Operators can configure additional Nix binary caches globally under `nix` in
+`config.yaml`:
+
+```yaml
+nix:
+  substituters:
+    - https://cache.example.com/main
+    - https://devenv.cachix.org
+  trustedPublicKeys:
+    - cache.example.com-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    - devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
+```
+
+Entries append to Nix's built-in `https://cache.nixos.org/` defaults via
+`extra-substituters` and `extra-trusted-public-keys` in `/etc/nix/pact.conf`
+(loaded from `/etc/nix/nix.conf` with `!include /etc/nix/pact.conf`).
+Substituters must be absolute `http://` or `https://` URLs without whitespace,
+control characters, URL userinfo, or `#` fragments (optional Nix store query
+parameters such as `?priority=30` are accepted). Trusted public keys must have
+the `<name>:<base64>` format encoding a 32-byte Ed25519 key. Key names (the
+prefix before `:`) must be unique: Nix indexes trusted public keys by name, so
+key rotation requires distinct names (for example, `cache.example.com-1` and
+`cache.example.com-2`). Validation errors report only the field index and
+reason without echoing rejected values.
+
+Because all sessions share one `pact-nix` daemon and `/nix/store`, binary cache
+trust is global rather than per-profile or per-session:
+
+- `pact-nix` receives both `PACT_NIX_SUBSTITUTERS` and
+  `PACT_NIX_TRUSTED_PUBLIC_KEYS` and writes both into `/etc/nix/pact.conf`
+  before starting `nix-daemon` (then unsets the variables).
+- Agent containers (including `pact setup` and auth-refresh runs) receive only
+  `PACT_NIX_SUBSTITUTERS`, written by the root entrypoint to
+  `/etc/nix/pact.conf` before dropping privileges to `pact`. Keeping
+  `extra-trusted-public-keys` daemon-only avoids `nix-daemon` warnings for
+  untrusted clients, while mirroring `extra-substituters` keeps
+  `nix config show` accurate and prevents client `--option extra-substituters`
+  calls (such as `devenv`) from dropping globally configured caches.
+
+`pact-nix` records a SHA-256 fingerprint of `nix` in its
+`me.alexghr.pact.nix-config` container label. Daemon reconciliation is
+serialized across session launches, cold resumes, and `pact setup`, and each
+run reserves the prepared Nix configuration until its agent/setup container
+and any auth-refresh containers have been removed. When `nix` changes, the next
+session launch, cold resume, or `pact setup` verifies that no in-process
+session or setup reservation is active and no other container uses the
+`pact-nix` volume (re-checking after ensuring the Nix image is built). If idle,
+Pact removes only the inspected `pact-nix` container ID (preserving the
+`pact-nix` volume) and recreates it with the updated cache settings without
+restarting `pact daemon`. If another run or container is active, launch stops
+with an error instead of interrupting active sessions.
+
+Only public HTTP(S) pull access is supported; authenticated private caches
+(such as `netrc` or host-proxied pull tokens) are not implemented.
+
 ## Garbage collection
 
 Pact does not run or schedule Nix garbage collection. The daemon sets
@@ -131,6 +188,7 @@ Retire old resources manually after the sessions using them have stopped.
 The CI suite does not run Docker/Nix storage integration checks. Validate live
 storage changes with disposable Docker volumes: check initial and nested Nix
 shells, source builds through the daemon, shared package reuse, global `pkgs`
-resolution and post-GC rebuild, private state, read-only store mounts,
-daemon compatibility, and rebuilding a deleted package cache. Remove only the
+resolution and post-GC rebuild, custom `nix` binary cache substitution and
+idle-only daemon reconfiguration, private state, read-only store mounts, daemon
+compatibility, and rebuilding a deleted package cache. Remove only the
 disposable resources created for validation.

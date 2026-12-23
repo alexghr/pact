@@ -15,7 +15,7 @@ the shared Nix service and private storage. The daemon runs
 `StartTerminal`, followed by `Cleanup`. Constructors allocate or restore
 persistent resources. `StartTerminal` owns transient service startup and terminal
 execution. Config loading resolves `databasePath`, `workspaceRoot`, and `harnessStateRoot`,
-validates their layout, and validates optional `defaultHarness` and `pkgs`.
+validates their layout, and validates optional `defaultHarness`, `pkgs`, and `nix`.
 `session.New` receives the configured root for managed allocation.
 `state.Open` accepts an explicit database path, creates missing catalogue parent
 directories, and applies migrations.

@@ -85,7 +85,8 @@
         "pattern": "^[A-Za-z0-9_][A-Za-z0-9_+-]*(\\.[A-Za-z0-9_][A-Za-z0-9_+-]*)*$"
       },
       "examples": [["nodejs_24", "corepack", "kubernetes-helm", "opentofu"]]
-    }
+    },
+    "nix": { "$ref": "#/definitions/nix" }
   },
   "definitions": {
     "harness": {
@@ -502,6 +503,35 @@
           "type": "boolean",
           "default": false,
           "description": "Set to true to pause this schedule without deleting it. Re-enabling counts as a change so missed occurrences are not replayed."
+        }
+      }
+    },
+    "nix": {
+      "title": "Nix binary cache configuration",
+      "description": "Additional Nix binary caches configured globally for Pact's shared pact-nix daemon and agent sessions. Entries append to Nix's built-in cache.nixos.org defaults via extra-substituters and extra-trusted-public-keys. Applies to all sessions sharing pact-nix; changes take effect on the next session launch or cold resume when no other containers are using the pact-nix volume.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "substituters": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Additional HTTP(S) Nix binary cache URLs appended via extra-substituters (in priority order). Must be absolute http:// or https:// URLs without whitespace, control characters, userinfo, or '#' fragments. Optional Nix store query parameters such as ?priority=30 are allowed.",
+          "items": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https?://[^\\s#@/?]+(?:[/?][^\\s#]*)?$"
+          },
+          "examples": [["https://cache.example.com/main", "https://devenv.cachix.org"]]
+        },
+        "trustedPublicKeys": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Additional Nix binary cache public keys (<name>:<base64-ed25519-key>) appended via extra-trusted-public-keys on the shared pact-nix daemon. Key names (the prefix before ':') must be unique because Nix indexes trusted keys by name; key rotation requires distinct names (for example, cache.example.com-1 and cache.example.com-2).",
+          "items": {
+            "type": "string",
+            "pattern": "^[^:\\s#]+:[A-Za-z0-9+/]{43}=?$"
+          },
+          "examples": [["cache.example.com-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]]
         }
       }
     }

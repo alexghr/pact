@@ -83,7 +83,7 @@ func RemoveContainer(ctx context.Context, id string, force, volumes bool) error 
 }
 
 func ContainersUsingVolume(ctx context.Context, volume string) ([]string, error) {
-	ids, err := output(ctx, "container", "ls", "--all", "--filter", "volume="+volume, "--format", "{{.ID}}")
+	ids, err := output(ctx, "container", "ls", "--all", "--no-trunc", "--filter", "volume="+volume, "--format", "{{.ID}}")
 	return strings.Fields(ids), err
 }
 

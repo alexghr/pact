@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/alexghr/pact/internal/config"
+	"github.com/alexghr/pact/internal/docker"
 	"github.com/alexghr/pact/internal/harness"
 	"github.com/alexghr/pact/internal/state"
 )
@@ -484,5 +485,182 @@ func TestStartupTimeoutAndPreReadyCleanupStatus(t *testing.T) {
 	}
 	if got, err := store.Session(ctx, racedSess.Record.ID); err != nil || got.Status != state.StartupFailed {
 		t.Fatalf("raced startup timeout session = (%+v, %v), want startupFailed", got, err)
+	}
+}
+
+func TestNixCacheConfigAndAgentIsolation(t *testing.T) {
+	// Empty and nil slices represent the same daemon configuration and must not
+	// trigger spurious pact-nix recreation.
+	if got, want := nixConfigHash(config.Nix{}), nixConfigHash(config.Nix{
+		Substituters:      []string{},
+		TrustedPublicKeys: []string{},
+	}); got != want {
+		t.Fatalf("nil vs empty nixConfigHash differed: %q != %q", got, want)
+	}
+
+	// Reordering substituters changes cache priority and must invalidate the hash.
+	orderA := nixConfigHash(config.Nix{Substituters: []string{"https://a.example.com", "https://b.example.com"}})
+	orderB := nixConfigHash(config.Nix{Substituters: []string{"https://b.example.com", "https://a.example.com"}})
+	if orderA == orderB {
+		t.Fatalf("reordered substituters produced identical hash %q", orderA)
+	}
+
+	// Moving a value across fields must not collide.
+	inSubs := nixConfigHash(config.Nix{Substituters: []string{"https://a.example.com"}})
+	inKeys := nixConfigHash(config.Nix{TrustedPublicKeys: []string{"https://a.example.com"}})
+	if inSubs == inKeys {
+		t.Fatalf("distinct nix fields produced identical hash %q", inSubs)
+	}
+
+	// Agent containers receive extra-substituters so client overrides preserve
+	// global caches, but must never receive extra-trusted-public-keys (which
+	// causes nix-daemon to warn for untrusted clients).
+	nixCfg := config.Nix{
+		Substituters:      []string{"https://cache.example.com/main", "https://devenv.cachix.org"},
+		TrustedPublicKeys: []string{"cache.example.com-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+	}
+	var agent docker.ContainerConfig
+	configureStorage(Nix{Volume: "pact-nix", Config: nixCfg}, &agent)
+
+	wantSubEnv := "PACT_NIX_SUBSTITUTERS=https://cache.example.com/main https://devenv.cachix.org"
+	foundSub := false
+	for _, env := range agent.Env {
+		if env == wantSubEnv {
+			foundSub = true
+		}
+		if strings.HasPrefix(env, "PACT_NIX_TRUSTED_PUBLIC_KEYS=") {
+			t.Fatalf("agent container received daemon-only trusted public keys env: %q", env)
+		}
+	}
+	if !foundSub {
+		t.Fatalf("agent container env %v missing %q", agent.Env, wantSubEnv)
+	}
+
+	// Idle detection excludes pact-nix itself and reports other volume users.
+	selfID := strings.Repeat("a", 64)
+	otherID := strings.Repeat("b", 64)
+	if others := otherVolumeContainers([]string{selfID}, selfID); len(others) != 0 {
+		t.Fatalf("otherVolumeContainers(only self) = %v, want empty", others)
+	}
+	if others := otherVolumeContainers([]string{selfID, otherID}, selfID); len(others) != 1 || others[0] != otherID {
+		t.Fatalf("otherVolumeContainers(self + other) = %v, want [%s]", others, otherID)
+	}
+}
+
+func TestNixCoordinatorSerializationAndReservations(t *testing.T) {
+	ctx := t.Context()
+	coord := newNixCoordinator()
+	hashA := nixConfigHash(config.Nix{Substituters: []string{"https://a.example.com"}})
+	hashB := nixConfigHash(config.Nix{Substituters: []string{"https://b.example.com"}})
+
+	// 1. Concurrent preparations serialize on reconcile; a contender with a
+	//    different config is rejected once the first reserves hashA.
+	entered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	firstErr := make(chan error, 1)
+	var leaseA1 func()
+	go func() {
+		var err error
+		leaseA1, err = coord.acquire(ctx, hashA, func(context.Context) error {
+			close(entered)
+			<-releaseFirst
+			return nil
+		})
+		firstErr <- err
+	}()
+	<-entered
+
+	// Waiting for reconciliation respects context cancellation.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := coord.acquire(cancelCtx, hashB, func(context.Context) error {
+		t.Error("cancelled acquire ran prepare")
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled acquire err = %v, want context.Canceled", err)
+	}
+
+	contenderDone := make(chan error, 1)
+	contenderPrepared := false
+	go func() {
+		_, err := coord.acquire(ctx, hashB, func(context.Context) error {
+			contenderPrepared = true
+			return nil
+		})
+		contenderDone <- err
+	}()
+
+	close(releaseFirst)
+	if err := <-firstErr; err != nil {
+		t.Fatalf("first acquire err = %v", err)
+	}
+	if err := <-contenderDone; err == nil || !strings.Contains(err.Error(), "active session or setup") {
+		t.Fatalf("conflicting acquire err = %v, want active session or setup error", err)
+	}
+	if contenderPrepared {
+		t.Fatal("conflicting acquire ran prepare while hashA was reserved")
+	}
+
+	// 2. A second reservation for the same config succeeds; double-releasing the
+	//    first must not clear the second reservation.
+	leaseA2, err := coord.acquire(ctx, hashA, func(context.Context) error { return nil })
+	if err != nil {
+		t.Fatalf("matching acquire err = %v", err)
+	}
+	leaseA1()
+	leaseA1()
+	if _, err := coord.acquire(ctx, hashB, func(context.Context) error {
+		t.Error("conflicting acquire ran prepare while second hashA reservation was held")
+		return nil
+	}); err == nil {
+		t.Fatal("conflicting acquire succeeded while second hashA reservation was held")
+	}
+
+	// 3. Releasing all reservations allows switching to hashB, and a failed
+	//    prepare leaves no stale reservation behind.
+	leaseA2()
+	if _, err := coord.acquire(ctx, hashB, func(context.Context) error {
+		return errors.New("boom")
+	}); err == nil {
+		t.Fatal("failing prepare unexpectedly succeeded")
+	}
+	if coord.activeCount() != 0 {
+		t.Fatalf("activeCount after failed prepare = %d, want 0", coord.activeCount())
+	}
+
+	leaseB, err := coord.acquire(ctx, hashB, func(context.Context) error { return nil })
+	if err != nil {
+		t.Fatalf("acquire hashB after idle err = %v", err)
+	}
+
+	// 4. Session.Cleanup and Setup.Close release reservations idempotently.
+	store, err := state.Open(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	rec, err := store.CreateSession(ctx, state.Workspace{Path: t.TempDir(), Status: state.WorkspaceReady}, state.Session{Backend: harness.Pi}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseB2, err := coord.acquire(ctx, hashB, func(context.Context) error { return nil })
+	if err != nil {
+		t.Fatalf("second hashB acquire err = %v", err)
+	}
+	sess := &Session{store: store, Record: rec, nix: Nix{release: leaseB}}
+	setup := &Setup{nix: Nix{release: leaseB2}}
+	if err := sess.Cleanup(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Cleanup(nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	if coord.activeCount() != 1 {
+		t.Fatalf("activeCount after session cleanup = %d, want 1 (setup still active)", coord.activeCount())
+	}
+	setup.Close()
+	setup.Close()
+	if coord.activeCount() != 0 {
+		t.Fatalf("activeCount after setup close = %d, want 0", coord.activeCount())
 	}
 }

@@ -1047,3 +1047,233 @@ func TestPkgsConfigValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestNixConfigValidation(t *testing.T) {
+	validKey1 := "cache.example.com-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	validKey2 := "devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw="
+	validKeyUnpadded := "main:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+	t.Run("valid substituters and trusted public keys preserve order", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		content := "nix:\n" +
+			"  substituters:\n" +
+			"    - https://cache.example.com/main\n" +
+			"    - https://devenv.cachix.org\n" +
+			"    - https://cache.example.com/alt?priority=30\n" +
+			"    - http://127.0.0.1:8080/cache\n" +
+			"    - http://[::1]:8080/cache\n" +
+			"  trustedPublicKeys:\n" +
+			"    - " + validKey1 + "\n" +
+			"    - " + validKey2 + "\n" +
+			"    - " + validKeyUnpadded + "\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSubs := []string{
+			"https://cache.example.com/main",
+			"https://devenv.cachix.org",
+			"https://cache.example.com/alt?priority=30",
+			"http://127.0.0.1:8080/cache",
+			"http://[::1]:8080/cache",
+		}
+		wantKeys := []string{validKey1, validKey2, validKeyUnpadded}
+		if !slices.Equal(cfg.Nix.Substituters, wantSubs) {
+			t.Fatalf("Nix.Substituters = %v, want %v", cfg.Nix.Substituters, wantSubs)
+		}
+		if !slices.Equal(cfg.Nix.TrustedPublicKeys, wantKeys) {
+			t.Fatalf("Nix.TrustedPublicKeys = %v, want %v", cfg.Nix.TrustedPublicKeys, wantKeys)
+		}
+	})
+
+	for _, tt := range []struct {
+		name    string
+		content string
+	}{
+		{name: "empty nix object", content: "nix: {}\n"},
+		{name: "empty lists", content: "nix:\n  substituters: []\n  trustedPublicKeys: []\n"},
+		{name: "substituter without key", content: "nix:\n  substituters:\n    - https://mirror.example.com\n"},
+		{name: "key without substituter", content: "nix:\n  trustedPublicKeys:\n    - " + validKey1 + "\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tt.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name         string
+		content      string
+		wantError    string
+		forbidOutput []string
+	}{
+		{
+			name:      "empty substituter",
+			content:   "nix:\n  substituters:\n    - \"\"\n",
+			wantError: "nix.substituters[0]: substituter URL must not be empty",
+		},
+		{
+			name:         "file scheme substituter",
+			content:      "nix:\n  substituters:\n    - file:///tmp/cache\n",
+			wantError:    "nix.substituters[0]: invalid substituter URL",
+			forbidOutput: []string{"file:///tmp/cache"},
+		},
+		{
+			name:         "ssh scheme substituter",
+			content:      "nix:\n  substituters:\n    - ssh://builder@host\n",
+			wantError:    "nix.substituters[0]: invalid substituter URL",
+			forbidOutput: []string{"builder@host"},
+		},
+		{
+			name:      "missing host",
+			content:   "nix:\n  substituters:\n    - https://:443/main\n",
+			wantError: "nix.substituters[0]: invalid substituter URL",
+		},
+		{
+			name:      "opaque URL",
+			content:   "nix:\n  substituters:\n    - https:cache.example.com/main\n",
+			wantError: "nix.substituters[0]: invalid substituter URL",
+		},
+		{
+			name:         "userinfo credentials rejected without leaking secret",
+			content:      "nix:\n  substituters:\n    - https://cacheuser:super-secret-pass@cache.example.com/main\n",
+			wantError:    "nix.substituters[0]: invalid substituter URL",
+			forbidOutput: []string{"cacheuser", "super-secret-pass", "cache.example.com"},
+		},
+		{
+			name:         "fragment rejected without leaking query token",
+			content:      "nix:\n  substituters:\n    - https://cache.example.com/main?token=topsecret#frag\n",
+			wantError:    "nix.substituters[0]: invalid substituter URL",
+			forbidOutput: []string{"topsecret", "cache.example.com", "frag"},
+		},
+		{
+			name:      "trailing hash comment rejected",
+			content:   "nix:\n  substituters:\n    - https://cache.example.com/main#\n",
+			wantError: "nix.substituters[0]: invalid substituter URL",
+		},
+		{
+			name:         "whitespace injection in substituter",
+			content:      "nix:\n  substituters:\n    - \"https://cache.example.com https://evil.example.com\"\n",
+			wantError:    "nix.substituters[0]: invalid substituter URL",
+			forbidOutput: []string{"evil.example.com"},
+		},
+		{
+			name:         "newline injection in substituter",
+			content:      "nix:\n  substituters:\n    - \"https://cache.example.com\\ntrusted-users = *\"\n",
+			wantError:    "nix.substituters[0]: invalid substituter URL",
+			forbidOutput: []string{"trusted-users"},
+		},
+		{
+			name:         "duplicate substituter omits URL",
+			content:      "nix:\n  substituters:\n    - https://cache.example.com/main?token=dupsecret\n    - https://cache.example.com/main?token=dupsecret\n",
+			wantError:    "duplicate nix.substituters[1] (matches nix.substituters[0])",
+			forbidOutput: []string{"dupsecret", "cache.example.com"},
+		},
+		{
+			name:      "empty trusted public key",
+			content:   "nix:\n  trustedPublicKeys:\n    - \"\"\n",
+			wantError: "nix.trustedPublicKeys[0]: trusted public key must not be empty",
+		},
+		{
+			name:         "missing colon in key",
+			content:      "nix:\n  trustedPublicKeys:\n    - AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+			wantError:    "nix.trustedPublicKeys[0]: invalid trusted public key",
+			forbidOutput: []string{"AAAAAAAAAAA"},
+		},
+		{
+			name:      "empty key name",
+			content:   "nix:\n  trustedPublicKeys:\n    - \":AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n",
+			wantError: "nix.trustedPublicKeys[0]: invalid trusted public key",
+		},
+		{
+			name:      "empty key material",
+			content:   "nix:\n  trustedPublicKeys:\n    - \"main:\"\n",
+			wantError: "nix.trustedPublicKeys[0]: invalid trusted public key",
+		},
+		{
+			name:      "whitespace in key name",
+			content:   "nix:\n  trustedPublicKeys:\n    - \"main key:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n",
+			wantError: "nix.trustedPublicKeys[0]: invalid trusted public key",
+		},
+		{
+			name:      "hash comment in key name",
+			content:   "nix:\n  trustedPublicKeys:\n    - \"main#comment:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n",
+			wantError: "nix.trustedPublicKeys[0]: invalid trusted public key",
+		},
+		{
+			name:      "newline injection in key base64",
+			content:   "nix:\n  trustedPublicKeys:\n    - \"main:AAAAAAAAAAAAAAAAAAAAAA\\nAAAAAAAAAAAAAAAAAAAAA=\"\n",
+			wantError: "nix.trustedPublicKeys[0]: invalid trusted public key",
+		},
+		{
+			name:         "invalid base64",
+			content:      "nix:\n  trustedPublicKeys:\n    - \"main:not-base64-secret!!!\"\n",
+			wantError:    "nix.trustedPublicKeys[0]: invalid trusted public key",
+			forbidOutput: []string{"not-base64-secret"},
+		},
+		{
+			name:         "short decoded key length",
+			content:      "nix:\n  trustedPublicKeys:\n    - \"main:AAAA\"\n",
+			wantError:    "nix.trustedPublicKeys[0]: invalid trusted public key",
+			forbidOutput: []string{"AAAA"},
+		},
+		{
+			name:         "pasted 64-byte Nix private key rejected without leaking secret",
+			content:      "nix:\n  trustedPublicKeys:\n    - \"cache.example.com-1:c2VjcmV0LWtleS1tYXRlcmlhbC1zaG91bGQtbmV2ZXItbGVhay0xMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Ng==\"\n",
+			wantError:    "nix.trustedPublicKeys[0]: invalid trusted public key",
+			forbidOutput: []string{"cache.example.com-1", "c2VjcmV0LWtleS1tYXRlcmlhb"},
+		},
+		{
+			name:         "pasted PEM private key rejected without leaking secret",
+			content:      "nix:\n  trustedPublicKeys:\n    - \"-----BEGIN PRIVATE KEY-----\\nSUPERSECRETKEYBODY\\n-----END PRIVATE KEY-----\"\n",
+			wantError:    "nix.trustedPublicKeys[0]: invalid trusted public key",
+			forbidOutput: []string{"BEGIN PRIVATE KEY", "SUPERSECRETKEYBODY"},
+		},
+		{
+			name:         "duplicate identical trusted public key",
+			content:      "nix:\n  trustedPublicKeys:\n    - " + validKey1 + "\n    - " + validKey1 + "\n",
+			wantError:    "duplicate nix.trustedPublicKeys[1] key name (matches nix.trustedPublicKeys[0]; key rotation requires distinct names)",
+			forbidOutput: []string{"AAAAAAAAAAA"},
+		},
+		{
+			name: "distinct keys sharing the same key name rejected",
+			content: "nix:\n  trustedPublicKeys:\n" +
+				"    - cache.example.com-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" +
+				"    - cache.example.com-1:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\n",
+			wantError:    "duplicate nix.trustedPublicKeys[1] key name (matches nix.trustedPublicKeys[0]; key rotation requires distinct names)",
+			forbidOutput: []string{"AAAAAAAAAAA", "BBBBBBBBBBB"},
+		},
+		{
+			name:      "unknown field under nix",
+			content:   "nix:\n  unknownField: true\n",
+			wantError: "not found",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tt.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("Load() error = %v, want substring %q", err, tt.wantError)
+			}
+			for _, secret := range tt.forbidOutput {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("Load() error leaked rejected input %q: %v", secret, err)
+				}
+			}
+		})
+	}
+}

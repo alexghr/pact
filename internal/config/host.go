@@ -3,6 +3,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +22,7 @@ import (
 	"time"
 	// Schedule timezones must resolve on hosts without a zoneinfo database.
 	_ "time/tzdata"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/alexghr/pact/internal/harness"
@@ -37,6 +41,7 @@ type HostConfig struct {
 	Staff            map[string]Staff     `yaml:"staff,omitempty"`
 	Triggers         map[string]Trigger   `yaml:"triggers,omitempty"`
 	Pkgs             []string             `yaml:"pkgs,omitempty"`
+	Nix              Nix                  `yaml:"nix,omitempty"`
 	DatabasePath     string               `yaml:"databasePath,omitempty"`
 	WorkspaceRoot    string               `yaml:"workspaceRoot,omitempty"`
 	HarnessStateRoot string               `yaml:"harnessStateRoot,omitempty"`
@@ -160,6 +165,13 @@ type Git struct {
 	SSHKey         string   `yaml:"sshKey"`
 	KnownHosts     string   `yaml:"knownHosts,omitempty"`
 	AllowedRemotes []string `yaml:"allowedRemotes,omitempty"`
+}
+
+// Nix configures additional binary caches for Pact's shared pact-nix daemon
+// and agent sessions, extending Nix's built-in cache.nixos.org defaults.
+type Nix struct {
+	Substituters      []string `yaml:"substituters,omitempty"`
+	TrustedPublicKeys []string `yaml:"trustedPublicKeys,omitempty"`
 }
 
 // RuntimeDir selects Pact's per-user directory under XDG_RUNTIME_DIR, falling
@@ -328,6 +340,29 @@ func Load(path string) (HostConfig, error) {
 			return HostConfig{}, fmt.Errorf("duplicate pkgs[%d] %q", i, pkg)
 		}
 		seenPkgs[pkg] = struct{}{}
+	}
+
+	seenSubstituters := make(map[string]int, len(cfg.Nix.Substituters))
+	for i, raw := range cfg.Nix.Substituters {
+		if err := ValidateNixSubstituter(raw); err != nil {
+			return HostConfig{}, fmt.Errorf("nix.substituters[%d]: %w", i, err)
+		}
+		if prev, exists := seenSubstituters[raw]; exists {
+			return HostConfig{}, fmt.Errorf("duplicate nix.substituters[%d] (matches nix.substituters[%d])", i, prev)
+		}
+		seenSubstituters[raw] = i
+	}
+
+	seenPublicKeyNames := make(map[string]int, len(cfg.Nix.TrustedPublicKeys))
+	for i, key := range cfg.Nix.TrustedPublicKeys {
+		if err := ValidateNixPublicKey(key); err != nil {
+			return HostConfig{}, fmt.Errorf("nix.trustedPublicKeys[%d]: %w", i, err)
+		}
+		name, _, _ := strings.Cut(key, ":")
+		if prev, exists := seenPublicKeyNames[name]; exists {
+			return HostConfig{}, fmt.Errorf("duplicate nix.trustedPublicKeys[%d] key name (matches nix.trustedPublicKeys[%d]; key rotation requires distinct names)", i, prev)
+		}
+		seenPublicKeyNames[name] = i
 	}
 
 	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" || cfg.HarnessStateRoot == "" || cfg.OAuthDir == "" {
@@ -529,6 +564,58 @@ func ValidatePkg(name string) error {
 		return fmt.Errorf("invalid nixpkgs attribute path %q (expected dot-separated segments of ASCII letters, digits, '_', '-', or '+', without flake prefixes)", name)
 	}
 	return nil
+}
+
+// ValidateNixSubstituter reports whether raw is an absolute HTTP(S) Nix binary
+// cache URL without whitespace, control characters, userinfo, or '#' fragments.
+// Errors omit raw so rejected credentials cannot reach running agents on live
+// config reloads.
+func ValidateNixSubstituter(raw string) error {
+	if raw == "" {
+		return errors.New("substituter URL must not be empty")
+	}
+	if strings.Contains(raw, "#") || hasSpaceOrControl(raw) {
+		return errors.New("invalid substituter URL (must be an absolute HTTP(S) URL without whitespace, control characters, userinfo, or '#')")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" || u.Opaque != "" {
+		return errors.New("invalid substituter URL (must be an absolute HTTP(S) URL without whitespace, control characters, userinfo, or '#')")
+	}
+	return nil
+}
+
+// ValidateNixPublicKey reports whether key has the Nix public key format
+// "<name>:<base64>" encoding a 32-byte Ed25519 public key without whitespace,
+// control characters, or '#' comments. Errors omit key so rejected private key
+// material cannot reach running agents on live config reloads.
+func ValidateNixPublicKey(key string) error {
+	if key == "" {
+		return errors.New("trusted public key must not be empty")
+	}
+	if strings.Contains(key, "#") || hasSpaceOrControl(key) {
+		return errors.New("invalid trusted public key (expected <name>:<base64> without whitespace, control characters, or '#')")
+	}
+	name, encoded, ok := strings.Cut(key, ":")
+	if !ok || name == "" || encoded == "" {
+		return errors.New("invalid trusted public key (expected <name>:<base64>)")
+	}
+	var decoded []byte
+	var err error
+	if strings.Contains(encoded, "=") {
+		decoded, err = base64.StdEncoding.DecodeString(encoded)
+	} else {
+		decoded, err = base64.RawStdEncoding.DecodeString(encoded)
+	}
+	if err != nil || len(decoded) != ed25519.PublicKeySize {
+		return errors.New("invalid trusted public key (expected base64-encoded 32-byte Ed25519 public key)")
+	}
+	return nil
+}
+
+func hasSpaceOrControl(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0
 }
 
 // ValidateMCPName reports whether name is a valid, non-reserved MCP server
