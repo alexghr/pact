@@ -132,7 +132,7 @@ func (t Trigger) NextOccurrence(now time.Time) time.Time {
 
 const (
 	MaxTriggerNameLen     = 32
-	MaxTriggerPromptRunes = 500
+	MaxTriggerPromptRunes = 4000
 	// MaxEventNameLen bounds event kind and source names.
 	MaxEventNameLen = 64
 )

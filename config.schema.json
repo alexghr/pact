@@ -446,8 +446,8 @@
         },
         "prompt": {
           "type": "string",
-          "maxLength": 500,
-          "description": "Optional guidance (at most 500 characters) included in Chief's signal text when this trigger matches.",
+          "maxLength": 4000,
+          "description": "Optional guidance (at most 4000 characters) included in Chief's signal text when this trigger matches.",
           "examples": ["Decide whether the review needs follow-up."]
         },
         "disabled": {
@@ -481,9 +481,9 @@
         "prompt": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 500,
+          "maxLength": 4000,
           "pattern": "\\S",
-          "description": "Required instruction (1–500 characters) queued for Chief when this schedule fires.",
+          "description": "Required instruction (1–4000 characters) queued for Chief when this schedule fires.",
           "examples": ["Tidy the desk notes and archive finished work."]
         },
         "harness": {
