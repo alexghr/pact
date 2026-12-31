@@ -172,6 +172,7 @@ type Git struct {
 type Nix struct {
 	Substituters      []string `yaml:"substituters,omitempty"`
 	TrustedPublicKeys []string `yaml:"trustedPublicKeys,omitempty"`
+	NetrcFile         string   `yaml:"netrcFile,omitempty"`
 }
 
 // RuntimeDir selects Pact's per-user directory under XDG_RUNTIME_DIR, falling
@@ -363,6 +364,13 @@ func Load(path string) (HostConfig, error) {
 			return HostConfig{}, fmt.Errorf("duplicate nix.trustedPublicKeys[%d] key name (matches nix.trustedPublicKeys[%d]; key rotation requires distinct names)", i, prev)
 		}
 		seenPublicKeyNames[name] = i
+	}
+
+	if cfg.Nix.NetrcFile != "" {
+		cfg.Nix.NetrcFile, err = resolvePath(path, cfg.Nix.NetrcFile)
+		if err != nil {
+			return HostConfig{}, fmt.Errorf("resolve nix.netrcFile: %w", err)
+		}
 	}
 
 	if cfg.DatabasePath == "" || cfg.WorkspaceRoot == "" || cfg.HarnessStateRoot == "" || cfg.OAuthDir == "" {
@@ -830,13 +838,17 @@ func (cfg HostConfig) validatePaths(configPath string) error {
 	if err != nil {
 		return fmt.Errorf("resolve workspaceRoot: %w", err)
 	}
-	for _, target := range []struct{ name, path string }{
+	targets := []struct{ name, path string }{
 		{"databasePath", cfg.DatabasePath},
 		{"harnessStateRoot", cfg.HarnessStateRoot},
 		{"oauthDir", cfg.OAuthDir},
 		{"config directory", filepath.Dir(configPath)},
 		{"config file", configPath},
-	} {
+	}
+	if cfg.Nix.NetrcFile != "" {
+		targets = append(targets, struct{ name, path string }{"nix.netrcFile", cfg.Nix.NetrcFile})
+	}
+	for _, target := range targets {
 		path, err := CanonicalPath(target.path)
 		if err != nil {
 			return fmt.Errorf("resolve %s: %w", target.name, err)

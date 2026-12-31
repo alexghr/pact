@@ -1,9 +1,12 @@
 package docker
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/csv"
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -59,6 +62,44 @@ func RunContainer(ctx context.Context, config ContainerConfig, streams Streams) 
 
 func StartContainer(ctx context.Context, id string) error {
 	_, err := output(ctx, "start", id)
+	return err
+}
+
+// CopyFile streams content as a single root-owned regular file to targetPath
+// inside containerID without writing a host temporary file.
+func CopyFile(ctx context.Context, containerID, targetPath string, content []byte, mode int64) error {
+	if !path.IsAbs(targetPath) {
+		return fmt.Errorf("container target path %q must be absolute", targetPath)
+	}
+	clean := path.Clean(targetPath)
+	name := path.Base(clean)
+	if name == "/" || name == "." || name == ".." {
+		return fmt.Errorf("container target path %q must name a file", targetPath)
+	}
+
+	var archive bytes.Buffer
+	tw := tar.NewWriter(&archive)
+	header := &tar.Header{
+		Name:     name,
+		Typeflag: tar.TypeReg,
+		Mode:     mode,
+		Size:     int64(len(content)),
+		Uid:      0,
+		Gid:      0,
+		Uname:    "root",
+		Gname:    "root",
+	}
+	if err := tw.WriteHeader(header); err != nil {
+		return fmt.Errorf("write tar header for %s: %w", clean, err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		return fmt.Errorf("write tar content for %s: %w", clean, err)
+	}
+	if err := tw.Close(); err != nil {
+		return fmt.Errorf("finalize tar archive for %s: %w", clean, err)
+	}
+
+	_, err := outputWithInput(ctx, &archive, "cp", "-", containerID+":"+path.Dir(clean))
 	return err
 }
 

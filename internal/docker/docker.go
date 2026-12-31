@@ -111,7 +111,13 @@ func labelsArgs(labels map[string]string) []string {
 }
 
 func output(ctx context.Context, args ...string) (string, error) {
-	data, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	return outputWithInput(ctx, nil, args...)
+}
+
+func outputWithInput(ctx context.Context, stdin io.Reader, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Stdin = stdin
+	data, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("docker %s: %w: %s", args[0], err, strings.TrimSpace(string(data)))
 	}

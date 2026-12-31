@@ -532,6 +532,11 @@
             "pattern": "^[^:\\s#]+:[A-Za-z0-9+/]{43}=?$"
           },
           "examples": [["cache.example.com-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]]
+        },
+        "netrcFile": {
+          "type": "string",
+          "description": "Optional path to a host netrc file providing credentials for authenticated private Nix binary caches. Relative paths resolve against the config directory; ~/ expands to the host user's home. Must not be inside workspaceRoot. Copied only into the shared pact-nix daemon at /etc/nix/netrc (mode 0400) and never exposed to agent containers.",
+          "examples": ["~/.config/nix/netrc"]
         }
       }
     }

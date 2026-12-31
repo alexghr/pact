@@ -102,6 +102,7 @@ nix:
   trustedPublicKeys:
     - cache.example.com-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
     - devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
+  netrcFile: ~/.config/nix/netrc
 ```
 
 Entries append to Nix's built-in `https://cache.nixos.org/` defaults via
@@ -116,35 +117,45 @@ key rotation requires distinct names (for example, `cache.example.com-1` and
 `cache.example.com-2`). Validation errors report only the field index and
 reason without echoing rejected values.
 
-Because all sessions share one `pact-nix` daemon and `/nix/store`, binary cache
-trust is global rather than per-profile or per-session:
+`netrcFile` is optional and points to a host regular file (symlinks are
+followed; relative paths resolve against the config directory and `~/` expands
+to the host user's home; the file must not be inside `workspaceRoot` and must
+not exceed 1 MiB) containing credentials for authenticated private caches
+(such as a private Attic cache).
 
-- `pact-nix` receives both `PACT_NIX_SUBSTITUTERS` and
-  `PACT_NIX_TRUSTED_PUBLIC_KEYS` and writes both into `/etc/nix/pact.conf`
+Because all sessions share one `pact-nix` daemon and `/nix/store`, binary cache
+trust and pull credentials are global rather than per-profile or per-session:
+
+- `pact-nix` receives `PACT_NIX_SUBSTITUTERS`, `PACT_NIX_TRUSTED_PUBLIC_KEYS`,
+  and (when `netrcFile` is set) `PACT_NIX_NETRC_FILE=/etc/nix/netrc`. Before
+  starting the container, Pact copies the host file's contents directly into
+  `pact-nix` at `/etc/nix/netrc` (`root:root`, mode `0400`) via an in-memory
+  `docker cp` tar stream (avoiding host bind mounts, temp files, and env-var
+  exposure). The daemon entrypoint writes `extra-substituters`,
+  `extra-trusted-public-keys`, and `netrc-file` into `/etc/nix/pact.conf`
   before starting `nix-daemon` (then unsets the variables).
 - Agent containers (including `pact setup` and auth-refresh runs) receive only
   `PACT_NIX_SUBSTITUTERS`, written by the root entrypoint to
   `/etc/nix/pact.conf` before dropping privileges to `pact`. Keeping
-  `extra-trusted-public-keys` daemon-only avoids `nix-daemon` warnings for
-  untrusted clients, while mirroring `extra-substituters` keeps
+  `extra-trusted-public-keys` and `netrc-file` daemon-only avoids `nix-daemon`
+  warnings for untrusted clients and ensures private cache pull tokens never
+  enter agent containers, while mirroring `extra-substituters` keeps
   `nix config show` accurate and prevents client `--option extra-substituters`
   calls (such as `devenv`) from dropping globally configured caches.
 
-`pact-nix` records a SHA-256 fingerprint of `nix` in its
-`me.alexghr.pact.nix-config` container label. Daemon reconciliation is
-serialized across session launches, cold resumes, and `pact setup`, and each
-run reserves the prepared Nix configuration until its agent/setup container
-and any auth-refresh containers have been removed. When `nix` changes, the next
-session launch, cold resume, or `pact setup` verifies that no in-process
-session or setup reservation is active and no other container uses the
-`pact-nix` volume (re-checking after ensuring the Nix image is built). If idle,
-Pact removes only the inspected `pact-nix` container ID (preserving the
-`pact-nix` volume) and recreates it with the updated cache settings without
-restarting `pact daemon`. If another run or container is active, launch stops
-with an error instead of interrupting active sessions.
-
-Only public HTTP(S) pull access is supported; authenticated private caches
-(such as `netrc` or host-proxied pull tokens) are not implemented.
+`pact-nix` records a SHA-256 fingerprint of `nix` (including the contents of
+`netrcFile`, when configured) in its `me.alexghr.pact.nix-config` container
+label. Daemon reconciliation is serialized across session launches, cold
+resumes, and `pact setup`, and each run reserves the prepared Nix configuration
+until its agent/setup container and any auth-refresh containers have been
+removed. When `nix` or the contents of `netrcFile` change, the next session
+launch, cold resume, or `pact setup` verifies that no in-process session or
+setup reservation is active and no other container uses the `pact-nix` volume
+(re-checking after ensuring the Nix image is built). If idle, Pact removes only
+the inspected `pact-nix` container ID (preserving the `pact-nix` volume) and
+recreates it with the updated cache settings without restarting `pact daemon`.
+If another run or container is active, launch stops with an error instead of
+interrupting active sessions.
 
 ## Garbage collection
 

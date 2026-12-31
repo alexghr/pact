@@ -1090,6 +1090,55 @@ func TestNixConfigValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("netrcFile resolves relative and home paths and rejects workspaceRoot containment", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "config.yaml")
+		if err := os.WriteFile(cfgPath, []byte("nix:\n  netrcFile: netrc\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load(relative netrcFile) error = %v", err)
+		}
+		if want := filepath.Join(cfgDir, "netrc"); cfg.Nix.NetrcFile != want {
+			t.Fatalf("Nix.NetrcFile = %q, want %q", cfg.Nix.NetrcFile, want)
+		}
+
+		if err := os.WriteFile(cfgPath, []byte("nix:\n  netrcFile: ~/.config/nix/netrc\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err = Load(cfgPath)
+		if err != nil {
+			t.Fatalf("Load(home netrcFile) error = %v", err)
+		}
+		if want := filepath.Join(home, ".config", "nix", "netrc"); cfg.Nix.NetrcFile != want {
+			t.Fatalf("Nix.NetrcFile = %q, want %q", cfg.Nix.NetrcFile, want)
+		}
+
+		wsRoot := t.TempDir()
+		inside := filepath.Join(wsRoot, "netrc")
+		if err := os.WriteFile(inside, []byte("machine cache.example.com\npassword tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkOutside := filepath.Join(t.TempDir(), "netrc-link")
+		if err := os.Symlink(inside, linkOutside); err != nil {
+			t.Fatal(err)
+		}
+		for _, candidate := range []string{inside, linkOutside} {
+			content := "workspaceRoot: " + wsRoot + "\nnix:\n  netrcFile: " + candidate + "\n"
+			if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(cfgPath); err == nil || !strings.Contains(err.Error(), "nix.netrcFile") {
+				t.Fatalf("Load(netrcFile=%s inside workspaceRoot) error = %v, want nix.netrcFile containment error", candidate, err)
+			}
+		}
+	})
+
 	for _, tt := range []struct {
 		name    string
 		content string

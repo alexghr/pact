@@ -491,34 +491,104 @@ func TestStartupTimeoutAndPreReadyCleanupStatus(t *testing.T) {
 func TestNixCacheConfigAndAgentIsolation(t *testing.T) {
 	// Empty and nil slices represent the same daemon configuration and must not
 	// trigger spurious pact-nix recreation.
-	if got, want := nixConfigHash(config.Nix{}), nixConfigHash(config.Nix{
+	if got, want := nixConfigHash(config.Nix{}, nixNetrc{}), nixConfigHash(config.Nix{
 		Substituters:      []string{},
 		TrustedPublicKeys: []string{},
-	}); got != want {
+	}, nixNetrc{}); got != want {
 		t.Fatalf("nil vs empty nixConfigHash differed: %q != %q", got, want)
 	}
 
 	// Reordering substituters changes cache priority and must invalidate the hash.
-	orderA := nixConfigHash(config.Nix{Substituters: []string{"https://a.example.com", "https://b.example.com"}})
-	orderB := nixConfigHash(config.Nix{Substituters: []string{"https://b.example.com", "https://a.example.com"}})
+	orderA := nixConfigHash(config.Nix{Substituters: []string{"https://a.example.com", "https://b.example.com"}}, nixNetrc{})
+	orderB := nixConfigHash(config.Nix{Substituters: []string{"https://b.example.com", "https://a.example.com"}}, nixNetrc{})
 	if orderA == orderB {
 		t.Fatalf("reordered substituters produced identical hash %q", orderA)
 	}
 
 	// Moving a value across fields must not collide.
-	inSubs := nixConfigHash(config.Nix{Substituters: []string{"https://a.example.com"}})
-	inKeys := nixConfigHash(config.Nix{TrustedPublicKeys: []string{"https://a.example.com"}})
+	inSubs := nixConfigHash(config.Nix{Substituters: []string{"https://a.example.com"}}, nixNetrc{})
+	inKeys := nixConfigHash(config.Nix{TrustedPublicKeys: []string{"https://a.example.com"}}, nixNetrc{})
 	if inSubs == inKeys {
 		t.Fatalf("distinct nix fields produced identical hash %q", inSubs)
 	}
 
-	// Agent containers receive extra-substituters so client overrides preserve
-	// global caches, but must never receive extra-trusted-public-keys (which
-	// causes nix-daemon to warn for untrusted clients).
+	// Adding, removing, or rotating netrc contents invalidates the daemon hash,
+	// while relocating an identical netrc file does not.
+	noNetrc := nixConfigHash(config.Nix{}, nixNetrc{})
+	netrcA := nixConfigHash(config.Nix{NetrcFile: "/tmp/a"}, nixNetrc{present: true, content: []byte("machine cache.example.com\npassword tok-a\n")})
+	netrcAMoved := nixConfigHash(config.Nix{NetrcFile: "/tmp/b"}, nixNetrc{present: true, content: []byte("machine cache.example.com\npassword tok-a\n")})
+	netrcB := nixConfigHash(config.Nix{NetrcFile: "/tmp/a"}, nixNetrc{present: true, content: []byte("machine cache.example.com\npassword tok-b\n")})
+	if noNetrc == netrcA || netrcA == netrcB {
+		t.Fatalf("netrc hash failed to distinguish absent/rotated credentials: none=%q a=%q b=%q", noNetrc, netrcA, netrcB)
+	}
+	if netrcA != netrcAMoved {
+		t.Fatalf("relocated identical netrc produced different hash: %q != %q", netrcA, netrcAMoved)
+	}
+
+	// readNixNetrc follows symlinks (such as agenix secrets) and rejects
+	// missing files, directories, and oversized files.
+	if got, err := readNixNetrc(""); err != nil || got.present {
+		t.Fatalf("readNixNetrc(\"\") = (%+v, %v), want absent without error", got, err)
+	}
+	dir := t.TempDir()
+	realNetrc := filepath.Join(dir, "real-netrc")
+	wantBytes := []byte("machine cache.example.com\npassword secret-token\n")
+	if err := os.WriteFile(realNetrc, wantBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkNetrc := filepath.Join(dir, "netrc-link")
+	if err := os.Symlink(realNetrc, linkNetrc); err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range []string{realNetrc, linkNetrc} {
+		got, err := readNixNetrc(candidate)
+		if err != nil || !got.present || string(got.content) != string(wantBytes) {
+			t.Fatalf("readNixNetrc(%q) = (%+v, %v), want present %q", candidate, got, err, wantBytes)
+		}
+	}
+	if _, err := readNixNetrc(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("readNixNetrc(missing) succeeded, want error")
+	}
+	if _, err := readNixNetrc(dir); err == nil {
+		t.Fatal("readNixNetrc(directory) succeeded, want error")
+	}
+	oversized := filepath.Join(dir, "oversized")
+	if err := os.WriteFile(oversized, make([]byte, maxNixNetrcBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readNixNetrc(oversized); err == nil {
+		t.Fatal("readNixNetrc(oversized) succeeded, want error")
+	}
+
+	// Daemon env references only the fixed container netrc path when present,
+	// never exposing the host path or token value.
 	nixCfg := config.Nix{
 		Substituters:      []string{"https://cache.example.com/main", "https://devenv.cachix.org"},
 		TrustedPublicKeys: []string{"cache.example.com-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+		NetrcFile:         realNetrc,
 	}
+	daemonEnvWithNetrc := nixDaemonEnv(nixCfg, true)
+	foundNetrcEnv := false
+	for _, env := range daemonEnvWithNetrc {
+		if env == "PACT_NIX_NETRC_FILE="+nixNetrcContainerPath {
+			foundNetrcEnv = true
+		}
+		if strings.Contains(env, realNetrc) || strings.Contains(env, "secret-token") {
+			t.Fatalf("daemon env leaked host netrc path or secret: %q", env)
+		}
+	}
+	if !foundNetrcEnv {
+		t.Fatalf("daemon env %v missing PACT_NIX_NETRC_FILE=%s", daemonEnvWithNetrc, nixNetrcContainerPath)
+	}
+	for _, env := range nixDaemonEnv(nixCfg, false) {
+		if strings.HasPrefix(env, "PACT_NIX_NETRC_FILE=") {
+			t.Fatalf("daemon env set PACT_NIX_NETRC_FILE when netrc is absent: %q", env)
+		}
+	}
+
+	// Agent containers receive extra-substituters so client overrides preserve
+	// global caches, but must never receive extra-trusted-public-keys (which
+	// causes nix-daemon to warn for untrusted clients) or netrc credentials.
 	var agent docker.ContainerConfig
 	configureStorage(Nix{Volume: "pact-nix", Config: nixCfg}, &agent)
 
@@ -528,12 +598,17 @@ func TestNixCacheConfigAndAgentIsolation(t *testing.T) {
 		if env == wantSubEnv {
 			foundSub = true
 		}
-		if strings.HasPrefix(env, "PACT_NIX_TRUSTED_PUBLIC_KEYS=") {
-			t.Fatalf("agent container received daemon-only trusted public keys env: %q", env)
+		if strings.HasPrefix(env, "PACT_NIX_TRUSTED_PUBLIC_KEYS=") || strings.HasPrefix(env, "PACT_NIX_NETRC_FILE=") {
+			t.Fatalf("agent container received daemon-only Nix env: %q", env)
 		}
 	}
 	if !foundSub {
 		t.Fatalf("agent container env %v missing %q", agent.Env, wantSubEnv)
+	}
+	for _, mount := range agent.Mounts {
+		if mount.Source == realNetrc || mount.Target == nixNetrcContainerPath {
+			t.Fatalf("agent container received netrc mount: %+v", mount)
+		}
 	}
 
 	// Idle detection excludes pact-nix itself and reports other volume users.
@@ -550,8 +625,8 @@ func TestNixCacheConfigAndAgentIsolation(t *testing.T) {
 func TestNixCoordinatorSerializationAndReservations(t *testing.T) {
 	ctx := t.Context()
 	coord := newNixCoordinator()
-	hashA := nixConfigHash(config.Nix{Substituters: []string{"https://a.example.com"}})
-	hashB := nixConfigHash(config.Nix{Substituters: []string{"https://b.example.com"}})
+	hashA := nixConfigHash(config.Nix{Substituters: []string{"https://a.example.com"}}, nixNetrc{})
+	hashB := nixConfigHash(config.Nix{Substituters: []string{"https://b.example.com"}}, nixNetrc{})
 
 	// 1. Concurrent preparations serialize on reconcile; a contender with a
 	//    different config is rejected once the first reserves hashA.

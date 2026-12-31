@@ -16,7 +16,14 @@ fi
   if [[ -n "${PACT_NIX_TRUSTED_PUBLIC_KEYS:-}" ]]; then
     printf 'extra-trusted-public-keys = %s\n' "$PACT_NIX_TRUSTED_PUBLIC_KEYS"
   fi
+  if [[ -n "${PACT_NIX_NETRC_FILE:-}" ]]; then
+    if [[ ! -r "$PACT_NIX_NETRC_FILE" ]]; then
+      printf 'configured Nix netrc file is missing or unreadable: %s\n' "$PACT_NIX_NETRC_FILE" >&2
+      exit 1
+    fi
+    printf 'netrc-file = %s\n' "$PACT_NIX_NETRC_FILE"
+  fi
 } > /etc/nix/pact.conf
-unset PACT_NIX_SUBSTITUTERS PACT_NIX_TRUSTED_PUBLIC_KEYS
+unset PACT_NIX_SUBSTITUTERS PACT_NIX_TRUSTED_PUBLIC_KEYS PACT_NIX_NETRC_FILE
 
 exec nix-daemon
