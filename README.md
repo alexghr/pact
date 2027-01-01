@@ -10,7 +10,7 @@ Pact can run the following harnesses:
 ## Getting started
 
 1. Read the Core Design so you know what to expect
-2. Set up a git identity for the agents
+2. Set up a git identity for the agents ([why Pact separates agent and human identities](https://www.alexghr.me/blog/coding-agent-identity/))
 3. Run the daemon (`pact daemon`)
 4. Start sessions (`pact start`) or send tasks to the Chief of Staff (`pact inbox add`)
 
@@ -164,4 +164,9 @@ Pact mounts no credentials into agent containers so CLIs like `gh`, `aws`, `kube
 > Pact injects real access tokens for Antigravity/Claude to respect their ToU. Refresh tokens are not projected into containers.
 
 Pact tracks inbox lineages (ie inbox item 1 is parent of inbox item 2, etc) and caps how many times the Chief can wake itself up automatically (a maximum of 3 hops).
+
+## Design notes
+
+- [I stopped letting coding agents pretend to be me](https://www.alexghr.me/blog/coding-agent-identity/) — why agents run with separate Git identities and host-brokered signing
+- [Nix for AI agent sandboxes](https://www.alexghr.me/blog/nix-agent-sandbox/) — how Pact uses Nix to build reproducible agent container environments
 
